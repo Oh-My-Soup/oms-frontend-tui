@@ -2,6 +2,7 @@
 //! (`packages/coding-agent/src/ui/styles/status/top.ts`).
 
 use crate::theme::{OmsTheme, RgbColor, SymbolTable, ThinkingEffort};
+use crate::tsp::sanitize_terminal_text;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::Span;
 use unicode_width::UnicodeWidthStr;
@@ -83,7 +84,8 @@ pub fn format_workspace_cwd(
     home_dir: Option<&str>,
     symbols: &SymbolTable,
 ) -> (&'static str, String) {
-    let trimmed = cwd.trim();
+    let clean_cwd = sanitize_terminal_text(cwd).replace(['\n', '\t'], " ");
+    let trimmed = clean_cwd.trim();
     if trimmed == "/tmp" || trimmed.starts_with("/tmp/") {
         return (symbols.scratch_folder, trimmed.to_owned());
     }
@@ -92,9 +94,10 @@ pub fn format_workspace_cwd(
     let home = home_dir
         .filter(|h| !h.is_empty())
         .or(env_home.as_deref())
-        .map(|h| h.trim_end_matches('/'));
+        .map(|h| sanitize_terminal_text(h).replace(['\n', '\t'], " "))
+        .map(|h| h.trim_end_matches('/').to_owned());
 
-    let short = if let Some(h) = home {
+    let short = if let Some(h) = home.as_deref() {
         if !h.is_empty() && trimmed == h {
             "~".to_owned()
         } else if !h.is_empty() && trimmed.starts_with(&format!("{h}/")) {
@@ -288,7 +291,8 @@ fn build_left_group_spans(
 
     // 2. Effort pie + model piece
     let pie = sym.effort_pie(input.thinking_effort);
-    let model_full = format!("{pie} {}", input.model_label.trim());
+    let clean_model = sanitize_terminal_text(input.model_label).replace(['\n', '\t'], " ");
+    let model_full = format!("{pie} {}", clean_model.trim());
     let model_w = UnicodeWidthStr::width(model_full.as_str());
     let model_style = Style::default()
         .fg(theme.status_line_model.to_ratatui())
@@ -304,7 +308,8 @@ fn build_left_group_spans(
 
     let git_piece = input
         .git_branch
-        .map(str::trim)
+        .map(|b| sanitize_terminal_text(b).replace(['\n', '\t'], " "))
+        .map(|b| b.trim().to_owned())
         .filter(|b| !b.is_empty())
         .map(|branch| {
             let txt = format!(" {} {branch}", sym.git);

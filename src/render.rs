@@ -67,17 +67,25 @@ pub fn render_oh_my_soup_frame(frame: &mut Frame<'_>, state: &TuiAppState) {
         .map(|start| state.chrome.now_ms.saturating_sub(start) / 1_000)
         .unwrap_or(0);
 
+    let clean_model = sanitize_terminal_text(&state.chrome.model_label);
+    let clean_cwd = sanitize_terminal_text(&state.chrome.cwd_display);
+    let clean_git_branch = state
+        .chrome
+        .git_branch
+        .as_deref()
+        .map(sanitize_terminal_text);
+
     let border_rgb = composer_border_color(
         &theme,
         state.composer.text(),
         state.chrome.thinking_effort,
     );
     let status_input = StatusBarInput {
-        model_label: &state.chrome.model_label,
+        model_label: &clean_model,
         thinking_effort: state.chrome.thinking_effort,
-        cwd_display: &state.chrome.cwd_display,
+        cwd_display: &clean_cwd,
         home_dir: state.chrome.home_dir.as_deref(),
-        git_branch: state.chrome.git_branch.as_deref(),
+        git_branch: clean_git_branch.as_deref(),
         git_dirty: state.chrome.git_dirty,
         context_used_tokens: state.chrome.context_used_tokens,
         context_window_tokens: state.chrome.context_window_tokens,
@@ -88,16 +96,6 @@ pub fn render_oh_my_soup_frame(frame: &mut Frame<'_>, state: &TuiAppState) {
         unused_gauge_color: border_rgb,
     };
 
-    // 1. Slash popup (under composer when active)
-    let max_popup = total_height.saturating_sub(4).min(8);
-    let popup_lines = if state.composer.is_slash_popup_open() && max_popup > 0 {
-        render_slash_popup(&theme, &state.composer, width, max_popup)
-    } else {
-        Vec::new()
-    };
-    let popup_h = popup_lines.len().min(total_height);
-
-    // 2. Composer
     let composer_out = render_composer(
         &theme,
         state.chrome.composer_shape,
@@ -105,21 +103,48 @@ pub fn render_oh_my_soup_frame(frame: &mut Frame<'_>, state: &TuiAppState) {
         &status_input,
         width,
     );
-    let composer_h = composer_out
-        .lines
-        .len()
-        .min(total_height.saturating_sub(popup_h));
 
-    // 3. Dock (ApprovalDialog or Working shimmer row)
-    let dock_budget = total_height.saturating_sub(popup_h + composer_h);
-    let dock_lines = if state.approval_modal.is_some() {
-        render_dock_approval_dialog(&theme, state, width)
-    } else if turn_running {
-        render_dock_working_row(&theme, state, width)
+    let (popup_lines, popup_h, dock_lines, dock_h, composer_h) = if awaiting_approval {
+        // R16 security invariant: when an Approval Dialog is active and capturing
+        // physical keyboard shortcuts (`y`/`s`/`n`/`Enter`/`Esc`), reserve dock
+        // height BEFORE allocating composer rows so tiny terminals (e.g. 4x4)
+        // never hide the active approval prompt behind the composer or slash popup.
+        let min_reserved = total_height.min(3);
+        let composer_want = composer_out.lines.len();
+        let dock_budget = total_height
+            .saturating_sub(composer_want)
+            .max(min_reserved)
+            .min(total_height);
+        let dock_lines = render_dock_approval_dialog(&theme, state, width, dock_budget);
+        let dock_h = dock_lines.len().min(total_height);
+        let composer_h = composer_want.min(total_height.saturating_sub(dock_h));
+        (Vec::new(), 0usize, dock_lines, dock_h, composer_h)
     } else {
-        Vec::new()
+        // 1. Slash popup (under composer when active)
+        let max_popup = total_height.saturating_sub(4).min(8);
+        let popup_lines = if state.composer.is_slash_popup_open() && max_popup > 0 {
+            render_slash_popup(&theme, &state.composer, width, max_popup)
+        } else {
+            Vec::new()
+        };
+        let popup_h = popup_lines.len().min(total_height);
+
+        // 2. Composer
+        let composer_h = composer_out
+            .lines
+            .len()
+            .min(total_height.saturating_sub(popup_h));
+
+        // 3. Dock (Working shimmer row)
+        let dock_budget = total_height.saturating_sub(popup_h + composer_h);
+        let dock_lines = if turn_running {
+            render_dock_working_row(&theme, state, width)
+        } else {
+            Vec::new()
+        };
+        let dock_h = dock_lines.len().min(dock_budget);
+        (popup_lines, popup_h, dock_lines, dock_h, composer_h)
     };
-    let dock_h = dock_lines.len().min(dock_budget);
 
     // 4. Shell transcript takes remaining top rows
     let transcript_h = total_height.saturating_sub(popup_h + composer_h + dock_h);
@@ -142,8 +167,13 @@ pub fn render_oh_my_soup_frame(frame: &mut Frame<'_>, state: &TuiAppState) {
 
     if dock_h > 0 {
         let dock_rect = Rect::new(area.x, cur_y, area.width, dock_h as u16);
-        let start = dock_lines.len().saturating_sub(dock_h);
-        render_raw_lines(frame.buffer_mut(), dock_rect, &dock_lines[start..]);
+        let slice = if awaiting_approval {
+            &dock_lines[..dock_h]
+        } else {
+            let start = dock_lines.len().saturating_sub(dock_h);
+            &dock_lines[start..]
+        };
+        render_raw_lines(frame.buffer_mut(), dock_rect, slice);
         cur_y += dock_h as u16;
     }
 
@@ -196,13 +226,19 @@ fn build_oh_my_soup_transcript_lines(
     let mut lines: Vec<Line<'static>> = Vec::new();
 
     if state.chrome.show_welcome {
+        let clean_version = sanitize_terminal_text(&state.chrome.version);
+        let clean_custom_tip = state
+            .chrome
+            .custom_tip
+            .as_deref()
+            .map(sanitize_terminal_text);
         let welcome = render_welcome_card(
             theme,
             width,
             &WelcomeCardSpec {
-                version: &state.chrome.version,
+                version: &clean_version,
                 tip_index: state.chrome.tip_index,
-                custom_tip: state.chrome.custom_tip.as_deref(),
+                custom_tip: clean_custom_tip.as_deref(),
                 intro_started_at_ms: state.chrome.intro_started_at_ms,
                 now_ms: state.chrome.now_ms,
             },
@@ -914,15 +950,19 @@ fn render_dock_working_row(
 }
 
 /// Render the dock `ApprovalDialog` rounded card (`styles/panels/approval-dialog.ts` + `common.ts`).
+///
+/// Always renders a visible, actionable approval prompt even on ultra-small terminals (e.g. `4×4`)
+/// so active `R16` approval keybindings are never hidden from the operator.
 fn render_dock_approval_dialog(
     theme: &OmsTheme,
     state: &TuiAppState,
     width: usize,
+    max_height: usize,
 ) -> Vec<Line<'static>> {
     let Some(modal) = &state.approval_modal else {
         return Vec::new();
     };
-    if width < 12 {
+    if width == 0 || max_height == 0 {
         return Vec::new();
     }
 
@@ -941,32 +981,68 @@ fn render_dock_approval_dialog(
     let muted_style = Style::default().fg(theme.muted.to_ratatui()).bg(term_bg);
     let text_style = Style::default().fg(theme.text.to_ratatui()).bg(term_bg);
     let dim_style = Style::default().fg(theme.dim.to_ratatui()).bg(term_bg);
+    let deny_style = Style::default()
+        .fg(theme.error.to_ratatui())
+        .bg(term_bg)
+        .add_modifier(Modifier::BOLD);
 
     let req = &modal.request;
+    let clean_tool = sanitize_terminal_text(&req.binding.tool_id);
+    let clean_id = sanitize_terminal_text(&req.approval_id);
+    let clean_summary = sanitize_terminal_text(&req.summary);
+
+    // Ultra-narrow fallback (`width < 12`, e.g. `4×4` terminal)
+    if width < 12 {
+        let mut compact = Vec::new();
+        let header = clip_to_cols(&format!("APPR {clean_tool}"), width);
+        compact.push(Line::from(Span::styled(header, title_style)));
+
+        if max_height >= 4 {
+            compact.push(Line::from(Span::styled(
+                clip_to_cols(&clean_tool, width),
+                text_style,
+            )));
+        }
+        if max_height >= 3 {
+            let (sel_txt, sel_style) = match modal.selected {
+                ApprovalModalSelection::ApproveOnce => (">YES", title_style),
+                ApprovalModalSelection::ApproveForScope => (">SES", title_style),
+                ApprovalModalSelection::Deny => (">NO", deny_style),
+            };
+            compact.push(Line::from(Span::styled(
+                clip_to_cols(sel_txt, width),
+                sel_style,
+            )));
+        }
+        if max_height >= 2 {
+            compact.push(Line::from(Span::styled(
+                clip_to_cols("y/n?", width),
+                dim_style,
+            )));
+        }
+        compact.truncate(max_height);
+        return compact;
+    }
+
     let inner = width.saturating_sub(4).max(1);
 
     // Top border: `╭─── 🛡 Approve <tool_id> (<approval_id>) ──────╮`
     let lead = format!("{}{}", box_g.top_left, box_g.horizontal.repeat(3));
     let lead_w = UnicodeWidthStr::width(lead.as_str());
     let right_w = UnicodeWidthStr::width(box_g.top_right);
-    let title_raw = format!(
-        " {} Approve {} ({}) ",
-        sym.shield,
-        sanitize_terminal_text(&req.binding.tool_id),
-        sanitize_terminal_text(&req.approval_id)
-    );
+    let title_raw = format!(" {} Approve {} ({}) ", sym.shield, clean_tool, clean_id);
     let title_clipped = clip_to_cols(&title_raw, width.saturating_sub(lead_w + right_w));
     let title_w = UnicodeWidthStr::width(title_clipped.as_str());
     let fill_top = width.saturating_sub(lead_w + title_w + right_w);
 
-    let mut rows = vec![Line::from(vec![
+    let top_row = Line::from(vec![
         Span::styled(lead, border_style),
         Span::styled(title_clipped, title_style),
         Span::styled(
             format!("{}{}", box_g.horizontal.repeat(fill_top), box_g.top_right),
             border_style,
         ),
-    ])];
+    ]);
 
     let boxed_row = |content: &str, style: Style| -> Line<'static> {
         let clipped = clip_to_cols(content, inner);
@@ -979,11 +1055,34 @@ fn render_dock_approval_dialog(
         ])
     };
 
+    // Height-constrained compact fallback when terminal has fewer than 10 rows
+    if max_height < 10 {
+        let mut rows = vec![top_row];
+        if max_height >= 4 {
+            rows.push(boxed_row(&clean_summary, accent_style));
+        }
+        if max_height >= 2 {
+            let (sel_label, sel_style) = match modal.selected {
+                ApprovalModalSelection::ApproveOnce => ("Allow once", title_style),
+                ApprovalModalSelection::ApproveForScope => ("Allow for session", title_style),
+                ApprovalModalSelection::Deny => ("Deny", deny_style),
+            };
+            rows.push(boxed_row(
+                &format!("{} {sel_label}", sym.nav_cursor),
+                sel_style,
+            ));
+        }
+        if max_height >= 3 {
+            rows.push(boxed_row("y approve · s scope · esc deny", dim_style));
+        }
+        rows.truncate(max_height);
+        return rows;
+    }
+
+    let mut rows = vec![top_row];
+
     // Accented summary & binding details
-    rows.push(boxed_row(
-        &sanitize_terminal_text(&req.summary),
-        accent_style,
-    ));
+    rows.push(boxed_row(&clean_summary, accent_style));
 
     let caps_summary = if req.requested_capabilities.is_empty() {
         "none".to_owned()
@@ -1021,14 +1120,7 @@ fn render_dock_approval_dialog(
     ];
     for (choice_id, label, is_deny) in choices {
         if modal.selected == choice_id {
-            let tone = if is_deny {
-                Style::default()
-                    .fg(theme.error.to_ratatui())
-                    .bg(term_bg)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                title_style
-            };
+            let tone = if is_deny { deny_style } else { title_style };
             rows.push(boxed_row(&format!("{} {label}", sym.nav_cursor), tone));
         } else {
             rows.push(boxed_row(&format!("  {label}"), text_style));

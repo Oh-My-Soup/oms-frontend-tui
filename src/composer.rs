@@ -4,6 +4,7 @@
 
 use crate::status_bar::{render_status_bar, StatusAttachment, StatusBarInput};
 use crate::theme::{OmsTheme, RgbColor, SymbolPreset, ThinkingEffort};
+use crate::tsp::sanitize_terminal_text;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use serde::{Deserialize, Serialize};
@@ -598,7 +599,21 @@ pub fn render_composer(
 
     let sym = theme.symbols();
     let box_g = sym.box_round;
-    let border_rgb = composer_border_color(theme, editor.text(), status_input.thinking_effort);
+    let raw_text = editor.text();
+    let clean_text = sanitize_terminal_text(raw_text);
+    let clean_cursor_byte = if clean_text.len() == raw_text.len() {
+        editor.cursor_byte()
+    } else {
+        let mut raw_cursor = editor.cursor_byte().min(raw_text.len());
+        while raw_cursor > 0 && !raw_text.is_char_boundary(raw_cursor) {
+            raw_cursor -= 1;
+        }
+        sanitize_terminal_text(&raw_text[..raw_cursor])
+            .len()
+            .min(clean_text.len())
+    };
+
+    let border_rgb = composer_border_color(theme, &clean_text, status_input.thinking_effort);
     let mut status_in = status_input.clone();
     status_in.unused_gauge_color = border_rgb;
 
@@ -621,7 +636,7 @@ pub fn render_composer(
     };
 
     let (wrapped_rows, caret_row, caret_col) =
-        wrap_editor_lines_with_cursor(editor.text(), editor.cursor_byte(), content_width);
+        wrap_editor_lines_with_cursor(&clean_text, clean_cursor_byte, content_width);
 
     let mut lines: Vec<Line<'static>> = Vec::new();
 
@@ -840,7 +855,7 @@ fn wrap_editor_lines_with_cursor(
             current_w = 0;
             continue;
         }
-        let ch_w = UnicodeWidthChar::width(ch).unwrap_or(0).max(1);
+        let ch_w = UnicodeWidthChar::width(ch).unwrap_or(0);
         if current_w + ch_w > width && !current.is_empty() {
             rows.push(std::mem::take(&mut current));
             current_w = 0;

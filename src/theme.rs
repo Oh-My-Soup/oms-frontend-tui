@@ -25,6 +25,9 @@ impl RgbColor {
     /// Parse `#rrggbb` or `#rgb` hex color string.
     pub fn from_hex(raw: &str) -> Option<Self> {
         let hex = raw.trim().strip_prefix('#').unwrap_or(raw.trim());
+        if !hex.is_ascii() {
+            return None;
+        }
         match hex.len() {
             6 => {
                 let r = u8::from_str_radix(&hex[0..2], 16).ok()?;

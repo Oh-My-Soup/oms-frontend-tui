@@ -2,6 +2,7 @@
 //! (`packages/coding-agent/src/ui/welcome/pixel-logo.ts`, `logo.ts`, `styles/welcome/welcome.ts`, `tips.txt`).
 
 use crate::theme::{OmsTheme, RgbColor};
+use crate::tsp::sanitize_terminal_text;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
@@ -217,7 +218,8 @@ pub fn render_welcome_card(
     let progress = elapsed as f64 / INTRO_MS as f64;
     let bowl_lines = render_soup_bowl_lines(theme, intro_shine_at(progress));
 
-    let clean_ver = spec.version.trim().trim_start_matches('v');
+    let clean_ver_raw = sanitize_terminal_text(spec.version).replace(['\n', '\t'], " ");
+    let clean_ver = clean_ver_raw.trim().trim_start_matches('v');
     let version_text = format!("v{clean_ver}");
     let version_width = UnicodeWidthStr::width(version_text.as_str());
     let lockup_width = SOUP_LOGO_WIDTH + LOCKUP_GAP + WORDMARK_WIDTH.max(version_width);
@@ -270,15 +272,15 @@ pub fn render_welcome_card(
 
     if width >= TIP_MIN_COLUMNS {
         let raw_tip = match spec.custom_tip {
-            Some(t) => t,
-            None => WELCOME_TIPS[spec.tip_index % WELCOME_TIPS.len()],
+            Some(t) => sanitize_terminal_text(t),
+            None => WELCOME_TIPS[spec.tip_index % WELCOME_TIPS.len()].to_owned(),
         };
         let phase = if spec.intro_started_at_ms.is_some() {
             (spec.now_ms as f64 / NEW_GLOW_MS as f64).rem_euclid(1.0)
         } else {
             0.0
         };
-        let tip_lines = render_centered_tip_lines(theme, raw_tip, width, room.min(TIP_MEASURE), phase);
+        let tip_lines = render_centered_tip_lines(theme, &raw_tip, width, room.min(TIP_MEASURE), phase);
         if !tip_lines.is_empty() {
             out.push(Line::from(""));
             out.extend(tip_lines);

@@ -160,9 +160,10 @@ struct WireFrameEnvelope {
     payload: Value,
 }
 
-/// Strip ANSI escape sequences (CSI, OSC, APC, DCS, PM, SOS, 2-byte ESC) as well as
-/// unsafe C0/C1 control characters so untrusted tool/model/user text can NEVER inject
-/// terminal control or APC breakout sequences.
+/// Strip ANSI escape sequences (CSI, OSC, APC, DCS, PM, SOS, 2-byte ESC),
+/// Unicode bidirectional override/isolate/control codepoints, and unsafe C0/C1
+/// control characters so untrusted tool/model/user text can NEVER inject terminal
+/// control, APC breakout, or Trojan Source / approval-spoofing sequences.
 ///
 /// Preserves printable UTF-8 text plus horizontal tab (`\t`) and newline (`\n`).
 pub fn sanitize_terminal_text(input: &str) -> String {
@@ -215,6 +216,8 @@ pub fn sanitize_terminal_text(input: &str) -> String {
             }
             // Safe whitespace
             '\n' | '\t' => out.push(ch),
+            // Drop Unicode bidirectional override/isolate/mark controls
+            c if is_bidi_control(c) => {}
             // Drop remaining C0 controls (`0x00..=0x1f`), DEL (`0x7f`), and C1 controls (`0x80..=0x9f`)
             c if c.is_control() => {}
             // Safe Unicode scalar
@@ -223,6 +226,18 @@ pub fn sanitize_terminal_text(input: &str) -> String {
     }
 
     out
+}
+
+#[inline]
+fn is_bidi_control(c: char) -> bool {
+    matches!(
+        c,
+        '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{061C}'
+    )
 }
 
 fn consume_string_sequence<I: Iterator<Item = char>>(
@@ -404,6 +419,7 @@ pub fn decode_tsp_frame_with_limit(
 pub struct TspFrameDecoder {
     buffer: String,
     max_body_bytes: usize,
+    max_buffer_bytes: usize,
 }
 
 impl Default for TspFrameDecoder {
@@ -418,11 +434,36 @@ impl TspFrameDecoder {
         Self {
             buffer: String::new(),
             max_body_bytes,
+            max_buffer_bytes: max_body_bytes.saturating_add(64),
         }
+    }
+
+    /// Override the maximum internal buffer capacity (at least `max_body_bytes + 64`).
+    pub fn with_max_buffer_bytes(mut self, max_buffer_bytes: usize) -> Self {
+        self.max_buffer_bytes = max_buffer_bytes.max(self.max_body_bytes.saturating_add(64));
+        self
+    }
+
+    /// Maximum buffered bytes accepted before failing closed.
+    pub fn max_buffer_bytes(&self) -> usize {
+        self.max_buffer_bytes
+    }
+
+    /// Current buffered bytes retained across partial chunks.
+    pub fn buffered_len(&self) -> usize {
+        self.buffer.len()
     }
 
     /// Push incoming UTF-8 stream text and extract all complete TSP frames.
     pub fn push(&mut self, chunk: &str) -> Result<Vec<TspFrame>, TspError> {
+        let projected_len = self.buffer.len().saturating_add(chunk.len());
+        if projected_len > self.max_buffer_bytes {
+            self.buffer.clear();
+            return Err(TspError::PayloadTooLarge {
+                size: projected_len,
+                limit: self.max_buffer_bytes,
+            });
+        }
         self.buffer.push_str(chunk);
         let mut frames = Vec::new();
 
@@ -448,17 +489,25 @@ impl TspFrameDecoder {
 
             let search_from = TSP_APC_PREFIX.len();
             let Some(rel_end) = self.buffer[search_from..].find(TSP_ST_SUFFIX) else {
-                if self.buffer.len() > self.max_body_bytes + 64 {
-                    self.buffer.clear();
-                    return Err(TspError::PayloadTooLarge {
-                        size: self.max_body_bytes + 65,
-                        limit: self.max_body_bytes,
-                    });
+                // If another `TSP_APC_PREFIX` arrived after a stray unclosed prefix,
+                // resync immediately to the latest prefix so stray bytes do not consume budget.
+                if let Some(nested_rel) = self.buffer[search_from..].rfind(TSP_APC_PREFIX) {
+                    let resync_start = search_from + nested_rel;
+                    self.buffer.drain(..resync_start);
                 }
                 break;
             };
 
-            let end = search_from + rel_end + TSP_ST_SUFFIX.len();
+            let st_pos = search_from + rel_end;
+            let end = st_pos + TSP_ST_SUFFIX.len();
+            // If a stray unclosed `TSP_APC_PREFIX` precedes a valid frame before `ST`,
+            // resync to the last `TSP_APC_PREFIX` before `end` so valid frames are not lost.
+            if let Some(nested_rel) = self.buffer[search_from..st_pos].rfind(TSP_APC_PREFIX) {
+                let resync_start = search_from + nested_rel;
+                self.buffer.drain(..resync_start);
+                continue;
+            }
+
             let raw_frame = self.buffer[..end].to_owned();
             self.buffer.drain(..end);
             frames.push(decode_tsp_frame_with_limit(&raw_frame, self.max_body_bytes)?);

@@ -17,9 +17,12 @@ use oms_contracts::{EngineEvent, ExecutionContextScope, TurnId};
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
 use std::io::{self, Stdout};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use tokio::sync::mpsc;
+use tokio::time::MissedTickBehavior;
 
 /// Errors emitted by [`InteractiveTuiSession`] and [`TerminalGuard`].
 #[derive(Debug, Error)]
@@ -442,26 +445,99 @@ impl InteractiveTuiSession {
         Ok(())
     }
 
-    async fn event_loop(
+    /// Drive the non-blocking frame/key select loop against an explicit `Backend` and async key stream.
+    ///
+    /// Selects between `tokio::time::interval(self.frame_interval)` and incoming keys, draining
+    /// all queued keys per frame without ever blocking the Tokio worker thread.
+    pub async fn run_with_key_channel<B: ratatui::backend::Backend>(
         &mut self,
-        terminal: &mut Terminal<CrosstermBackend<Stdout>>,
+        terminal: &mut Terminal<B>,
+        key_rx: &mut mpsc::Receiver<io::Result<KeyEvent>>,
     ) -> Result<(), InteractiveSessionError> {
+        let mut ticker = tokio::time::interval(self.frame_interval);
+        ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+
         loop {
             let now = wall_clock_ms();
             self.drain_pending_updates(now);
-
             terminal.draw(|frame| render_oh_my_soup_frame(frame, &self.state))?;
 
-            if event::poll(self.frame_interval)? {
-                if let Event::Key(key) = event::read()? {
-                    if self.handle_key_event(key).await? {
-                        return Ok(());
+            tokio::select! {
+                _ = ticker.tick() => {}
+                maybe_key = key_rx.recv() => {
+                    match maybe_key {
+                        Some(Ok(key)) => {
+                            if self.handle_key_event(key).await? {
+                                return Ok(());
+                            }
+                        }
+                        Some(Err(err)) => return Err(InteractiveSessionError::Io(err)),
+                        None => return Ok(()),
                     }
                 }
             }
 
-            tokio::task::yield_now().await;
+            // Drain all queued key events accumulated for this frame without blocking.
+            while let Ok(item) = key_rx.try_recv() {
+                match item {
+                    Ok(key) => {
+                        if self.handle_key_event(key).await? {
+                            return Ok(());
+                        }
+                    }
+                    Err(err) => return Err(InteractiveSessionError::Io(err)),
+                }
+            }
         }
+    }
+
+    async fn event_loop(
+        &mut self,
+        terminal: &mut Terminal<CrosstermBackend<Stdout>>,
+    ) -> Result<(), InteractiveSessionError> {
+        struct PumpStopGuard(Arc<AtomicBool>);
+        impl Drop for PumpStopGuard {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let _stop_guard = PumpStopGuard(Arc::clone(&stop_flag));
+        let (key_tx, mut key_rx) = mpsc::channel::<io::Result<KeyEvent>>(256);
+
+        let pump_stop = Arc::clone(&stop_flag);
+        let poll_timeout = self.frame_interval.min(Duration::from_millis(25));
+        let pump_handle = tokio::task::spawn_blocking(move || {
+            while !pump_stop.load(Ordering::Relaxed) {
+                match event::poll(poll_timeout) {
+                    Ok(true) => match event::read() {
+                        Ok(Event::Key(key)) => {
+                            if key_tx.blocking_send(Ok(key)).is_err() {
+                                break;
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(err) => {
+                            let _ = key_tx.blocking_send(Err(err));
+                            break;
+                        }
+                    },
+                    Ok(false) => {}
+                    Err(err) => {
+                        let _ = key_tx.blocking_send(Err(err));
+                        break;
+                    }
+                }
+            }
+        });
+
+        let loop_res = self.run_with_key_channel(terminal, &mut key_rx).await;
+
+        stop_flag.store(true, Ordering::Relaxed);
+        drop(key_rx);
+        let _ = pump_handle.await;
+        loop_res
     }
 }
 

@@ -7,10 +7,12 @@ use oms_contracts::{
     ToolProgressUpdate, ToolResultBlock, TurnId,
 };
 use oms_frontend_tui::{
-    buffer_to_string, decode_tsp_frame, encode_tsp_frame, render_to_test_buffer,
-    sanitize_terminal_text, ApprovalChannelError, ApprovalChoice, CreditGate, SurfaceRegion,
+    buffer_to_string, decode_tsp_frame, encode_tsp_frame, render_composer,
+    render_oh_my_soup_to_test_buffer, render_to_test_buffer, sanitize_terminal_text,
+    ApprovalChannelError, ApprovalChoice, ComposerEditor, ComposerShapeId, CreditGate,
+    InteractiveTuiSession, OmsTheme, RgbColor, StatusBarInput, SurfaceRegion, ThinkingEffort,
     TrustedTuiApprovalChannel, TspError, TspFrame, TspFrameDecoder, TspVerb, TuiAppState,
-    UntrustedUiEvent, TSP_APC_PREFIX, TSP_ST_SUFFIX,
+    UiChromeConfig, UntrustedUiEvent, TSP_APC_PREFIX, TSP_ST_SUFFIX,
 };
 use oms_sdk::TrustedApprovalChannel;
 use serde_json::json;
@@ -415,4 +417,233 @@ async fn trusted_approval_channel_blocks_untrusted_frontend_forgery_r16() {
         }
         other => panic!("expected ApprovedForScope, got {other:?}"),
     }
+}
+
+#[test]
+fn h13_from_hex_rejects_non_ascii_3_and_6_byte_strings_without_panic() {
+    // `#€` has 3 UTF-8 bytes (`0xE2 0x82 0xAC`); `#ééé` has 6 UTF-8 bytes (`0xC3 0xA9` * 3).
+    assert_eq!(RgbColor::from_hex("#€"), None);
+    assert_eq!(RgbColor::from_hex("€"), None);
+    assert_eq!(RgbColor::from_hex("#ééé"), None);
+    assert_eq!(RgbColor::from_hex("ééé"), None);
+    assert_eq!(RgbColor::from_hex("#a€"), None);
+    assert_eq!(RgbColor::from_hex("#ff00é"), None);
+
+    // Valid ASCII hex colors continue to parse identically.
+    assert_eq!(RgbColor::from_hex("#abc"), Some(RgbColor::new(0xaa, 0xbb, 0xcc)));
+    assert_eq!(
+        RgbColor::from_hex("#1a2b3c"),
+        Some(RgbColor::new(0x1a, 0x2b, 0x3c))
+    );
+}
+
+#[test]
+fn h14_bidi_controls_and_chrome_osc52_tsp_escapes_are_stripped() {
+    // 1. All Unicode Bidi override/isolate/control codepoints must be stripped.
+    let bidi_payload = concat!(
+        "safe",
+        "\u{202A}\u{202B}\u{202C}\u{202D}\u{202E}",
+        "\u{2066}\u{2067}\u{2068}\u{2069}",
+        "\u{200E}\u{200F}\u{061C}",
+        "text"
+    );
+    assert_eq!(sanitize_terminal_text(bidi_payload), "safetext");
+
+    // 2. Approval dialog strips Bidi spoofing in summary, tool_id, and approval_id.
+    let mut state = TuiAppState::oh_my_soup();
+    let mut req = sample_approval_request("appr-\u{202E}1");
+    req.binding.tool_id = "fs_\u{2066}write\u{2069}".to_owned();
+    req.summary = "Write \u{202E}gpj.txt\u{202C} safely".to_owned();
+    state.show_approval_modal(req);
+    let modal_snap = buffer_to_string(&render_oh_my_soup_to_test_buffer(&state, 100, 24));
+    assert!(!modal_snap.contains('\u{202E}'), "RLO leaked into approval dialog");
+    assert!(!modal_snap.contains('\u{2066}'), "LRI leaked into approval dialog");
+    assert!(!modal_snap.contains('\u{2069}'), "PDI leaked into approval dialog");
+    assert!(!modal_snap.contains('\u{202C}'), "PDF leaked into approval dialog");
+    assert!(modal_snap.contains("Approve fs_write (appr-1)"), "{modal_snap}");
+
+    // 3. Chrome fields (`cwd_display`, `git_branch`, `model_label`, `version`, `custom_tip`)
+    //    and composer draft text must strip OSC 52 and TSP APC injection sequences.
+    let mut state = TuiAppState::oh_my_soup();
+    state.chrome.cwd_display = "/repo/\x1b]52;c;ZXZpbA==\x07dir".to_owned();
+    state.chrome.git_branch = Some("main\x1b_tsp;close;{}\x1b\\\u{202E}".to_owned());
+    state.chrome.model_label = "model\x1b[31m-x\x1b[0m".to_owned();
+    state.chrome.version = "0.2.0\x1b]52;c;dmVy\x07".to_owned();
+    state.chrome.custom_tip = Some("tip \x1b_tsp;frame;{}\x1b\\ clean".to_owned());
+    state.composer.set_text("hello \x1b]52;c;Y29tcA==\x07\x1b_tsp;close;{}\x1b\\world");
+
+    let snap = buffer_to_string(&render_oh_my_soup_to_test_buffer(&state, 120, 36));
+    assert!(!snap.contains('\x1b'), "raw ESC leaked into rendered frame:\n{snap}");
+    assert!(!snap.contains('\x07'), "raw BEL leaked into rendered frame:\n{snap}");
+    assert!(!snap.contains('\u{202E}'), "RLO leaked into rendered frame:\n{snap}");
+    assert!(!snap.contains("ZXZpbA=="), "OSC 52 payload leaked from cwd_display:\n{snap}");
+    assert!(!snap.contains("dmVy"), "OSC 52 payload leaked from version:\n{snap}");
+    assert!(!snap.contains("Y29tcA=="), "OSC 52 payload leaked from composer:\n{snap}");
+    assert!(snap.contains("/repo/dir"), "{snap}");
+    assert!(snap.contains("main"), "{snap}");
+    assert!(snap.contains("model-x"), "{snap}");
+    assert!(snap.contains("v0.2.0"), "{snap}");
+    assert!(snap.contains("hello world"), "{snap}");
+}
+
+#[test]
+fn m5_tsp_decoder_enforces_pre_push_cap_and_resyncs_after_stray_prefix() {
+    // 1. Pre-push cap rejects oversized chunk before mutating/growing internal buffer.
+    let mut decoder = TspFrameDecoder::new(64);
+    let cap = decoder.max_buffer_bytes();
+    let oversized = "x".repeat(cap + 1);
+    let err = decoder
+        .push(&oversized)
+        .expect_err("oversized chunk must fail closed before push_str");
+    assert_eq!(
+        err,
+        TspError::PayloadTooLarge {
+            size: cap + 1,
+            limit: cap
+        }
+    );
+    assert_eq!(decoder.buffered_len(), 0);
+
+    // 2. Stray unclosed `TSP_APC_PREFIX` before a valid frame resyncs cleanly without losing the frame.
+    let valid_frame = TspFrame::for_region(
+        TspVerb::Frame,
+        SurfaceRegion::Main,
+        json!({ "recovered": true }),
+    );
+    let encoded_valid = encode_tsp_frame(&valid_frame).expect("encode valid frame");
+
+    let mut decoder = TspFrameDecoder::new(512);
+    let corrupted_stream = format!(
+        "noise {TSP_APC_PREFIX}stray_unclosed_1 {TSP_APC_PREFIX}stray_unclosed_2 {encoded_valid}"
+    );
+    let decoded = decoder
+        .push(&corrupted_stream)
+        .expect("decoder must resync to last TSP_APC_PREFIX before ST");
+    assert_eq!(decoded, vec![valid_frame.clone()]);
+
+    // 3. Also verify resync works when the stray prefix arrives in an earlier chunk.
+    let mut chunked_decoder = TspFrameDecoder::new(512);
+    assert!(chunked_decoder
+        .push(&format!("{TSP_APC_PREFIX}abandoned_partial_body"))
+        .unwrap()
+        .is_empty());
+    let decoded2 = chunked_decoder
+        .push(&encoded_valid)
+        .expect("resync across chunks must recover valid frame");
+    assert_eq!(decoded2, vec![valid_frame]);
+}
+
+#[test]
+fn m7_tiny_terminal_4x4_keeps_r16_approval_dialog_visible() {
+    let mut state = TuiAppState::oh_my_soup();
+    state.chrome.composer_shape = ComposerShapeId::Claude;
+    state.show_approval_modal(sample_approval_request("appr-tiny-1"));
+
+    // 4×4 ultra-tiny terminal: approval prompt MUST remain visible, never blank.
+    let buf_4x4 = render_oh_my_soup_to_test_buffer(&state, 4, 4);
+    let snap_4x4 = buffer_to_string(&buf_4x4);
+    assert!(
+        snap_4x4.contains("APPR"),
+        "4x4 terminal hid active R16 approval dialog:\n{snap_4x4}"
+    );
+    assert!(
+        snap_4x4.contains("y/n?"),
+        "4x4 terminal missing approval key hint:\n{snap_4x4}"
+    );
+
+    // 40×4 tiny height terminal with tall 4-row Claude composer: approval dialog MUST stay visible.
+    let buf_40x4 = render_oh_my_soup_to_test_buffer(&state, 40, 4);
+    let snap_40x4 = buffer_to_string(&buf_40x4);
+    assert!(
+        snap_40x4.contains("Approve fs_write"),
+        "40x4 terminal hid active R16 approval dialog behind composer:\n{snap_40x4}"
+    );
+    assert!(
+        snap_40x4.contains("Allow once"),
+        "40x4 terminal missing selected approval choice:\n{snap_40x4}"
+    );
+}
+
+#[test]
+fn l3_combining_marks_do_not_drift_composer_caret_column() {
+    let theme = OmsTheme::dark();
+    let mut editor = ComposerEditor::new();
+    // "e" (width 1) + U+0301 combining acute accent (width 0) + "x" (width 1) => total display width 2.
+    editor.set_text("e\u{0301}x");
+
+    let status_input = StatusBarInput {
+        model_label: "test",
+        thinking_effort: ThinkingEffort::High,
+        cwd_display: "~",
+        home_dir: None,
+        git_branch: None,
+        git_dirty: false,
+        context_used_tokens: 0,
+        context_window_tokens: 131_072,
+        turn_running: false,
+        awaiting_approval: false,
+        elapsed_secs: 0,
+        now_ms: 0,
+        unused_gauge_color: theme.border,
+    };
+
+    let rendered = render_composer(&theme, ComposerShapeId::Box, &editor, &status_input, 40);
+    // In `Box` shape, text_col_offset = 3 and first_text_row_index = 1.
+    // Width of "e\u{0301}x" is 2, so caret must sit at col 3 + 2 = 5 (NOT 6!).
+    assert_eq!(rendered.cursor_pos, Some((5, 1)));
+}
+
+#[tokio::test]
+async fn m6_event_loop_runs_async_select_and_drains_queued_keys_without_blocking_runtime() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+    use tokio::sync::mpsc;
+
+    let (_ch, driver, _untrusted) =
+        TrustedTuiApprovalChannel::new_isolated(4, Duration::from_secs(1));
+    let (_update_tx, update_rx) = mpsc::channel(8);
+    let (prompt_tx, mut prompt_rx) = mpsc::channel(8);
+    let (key_tx, mut key_rx) = mpsc::channel(32);
+
+    let mut session = InteractiveTuiSession::new(
+        UiChromeConfig::default(),
+        driver,
+        update_rx,
+        prompt_tx,
+    )
+    .with_frame_interval(Duration::from_millis(16));
+
+    // Spawn a concurrent task on the SAME single-threaded Tokio runtime to prove it is never starved.
+    let feeder = tokio::spawn(async move {
+        for ch in "hi".chars() {
+            key_tx
+                .send(Ok(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE)))
+                .await
+                .unwrap();
+        }
+        key_tx
+            .send(Ok(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)))
+            .await
+            .unwrap();
+        key_tx
+            .send(Ok(KeyEvent::new(
+                KeyCode::Char('c'),
+                KeyModifiers::CONTROL,
+            )))
+            .await
+            .unwrap();
+    });
+
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        session.run_with_key_channel(&mut terminal, &mut key_rx),
+    )
+    .await
+    .expect("event loop must not deadlock or starve single-threaded runtime")
+    .expect("clean exit on Ctrl+C");
+
+    feeder.await.unwrap();
+    assert_eq!(prompt_rx.recv().await.as_deref(), Some("hi"));
 }
