@@ -105,6 +105,11 @@ impl TrustedApprovalDriver {
         self.prompt_rx.recv().await
     }
 
+    /// Poll without blocking for the next pending [`ApprovalRequest`] on the trusted prompt channel.
+    pub fn try_next_request(&mut self) -> Option<ApprovalRequest> {
+        self.prompt_rx.try_recv().ok()
+    }
+
     /// Receive the next ordinary non-security [`HostUiResponse`] from the frontend.
     pub async fn next_host_ui_response(&mut self) -> Option<HostUiResponse> {
         self.host_ui_rx.recv().await

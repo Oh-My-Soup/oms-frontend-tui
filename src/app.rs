@@ -1,6 +1,8 @@
 //! Reactive TUI application state (`TuiAppState`) consuming `oms_contracts::EngineEvent`s
 //! and rendering structured tool details without raw ANSI from tools (RFC-0001 §4.4 Slot 6).
 
+use crate::composer::{ComposerEditor, ComposerShapeId, BUILTIN_SLASH_COMMANDS};
+use crate::theme::{OmsTheme, SymbolPreset, ThinkingEffort};
 use crate::tsp::{sanitize_json_value, sanitize_terminal_text, SurfaceRegion, TspFrame, TspVerb};
 use oms_contracts::{
     ApprovalRequest, BranchId, ContentBlock, EffectLifecycleState, EngineEvent, HostUiRequest,
@@ -84,7 +86,7 @@ impl Default for DockStatus {
     }
 }
 
-/// Highlighted option inside the display-only approval modal (`Layer` surface region).
+/// Highlighted option inside the display-only approval modal (`Layer` / `Dock` surface region).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApprovalModalSelection {
     ApproveOnce,
@@ -92,7 +94,27 @@ pub enum ApprovalModalSelection {
     Deny,
 }
 
-/// Display-only approval modal state rendered in the `Layer` overlay.
+impl ApprovalModalSelection {
+    /// Move cursor up across `[ApproveOnce, ApproveForScope, Deny]`.
+    pub const fn prev(self) -> Self {
+        match self {
+            Self::ApproveOnce => Self::Deny,
+            Self::ApproveForScope => Self::ApproveOnce,
+            Self::Deny => Self::ApproveForScope,
+        }
+    }
+
+    /// Move cursor down across `[ApproveOnce, ApproveForScope, Deny]`.
+    pub const fn next(self) -> Self {
+        match self {
+            Self::ApproveOnce => Self::ApproveForScope,
+            Self::ApproveForScope => Self::Deny,
+            Self::Deny => Self::ApproveOnce,
+        }
+    }
+}
+
+/// Display-only approval modal state rendered in the `Layer` / `Dock` overlay.
 ///
 /// **Security Note (`R16`)**: Mutating this display state NEVER resolves or authorizes a
 /// [`oms_contracts::ApprovalDecision`]; actual approvals travel exclusively through
@@ -103,12 +125,119 @@ pub struct ApprovalModalState {
     pub selected: ApprovalModalSelection,
 }
 
+/// Thinking trace associated with an assistant turn (`thinking_text` + streamed token count).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ThinkingTrace {
+    pub thinking_text: String,
+    pub tokens: u64,
+}
+
+/// Rendering layout profile selector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TuiLayoutMode {
+    /// Automatically preserves Phase 2 contract framing for untouched `TuiAppState::new()` callers,
+    /// while activating 1:1 `oh-my-soup` `AppFrame` chrome whenever `chrome`, `composer`,
+    /// `thinking_traces`, or `scroll_offset` is configured.
+    #[default]
+    Auto,
+    /// Always render the 1:1 `oh-my-soup` graphical `AppFrame` (Welcome Card, Powerline Status Bar,
+    /// 8 Composer Shapes, `#221d1a` User Bubbles, Assistant Thinking/Markdown, Rounded Tool Cards,
+    /// Shimmering `Working…` Dock Row, and Rounded Dock `ApprovalDialog`).
+    OhMySoup,
+    /// Force Phase 2 diagnostic boxed region view.
+    Phase2Contract,
+}
+
+/// Visual chrome configuration matching `oh-my-soup` v18.20.11 1:1.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UiChromeConfig {
+    pub version: String,
+    pub model_label: String,
+    pub thinking_effort: ThinkingEffort,
+    pub cwd_display: String,
+    pub home_dir: Option<String>,
+    pub git_branch: Option<String>,
+    pub git_dirty: bool,
+    pub context_used_tokens: u64,
+    pub context_window_tokens: u64,
+    pub composer_shape: ComposerShapeId,
+    pub theme_name: String,
+    pub custom_theme: Option<OmsTheme>,
+    pub symbol_preset: SymbolPreset,
+    pub show_welcome: bool,
+    pub expanded: bool,
+    pub show_thinking: bool,
+    pub tok_per_sec: Option<f64>,
+    pub turn_started_at_ms: Option<u64>,
+    pub intro_started_at_ms: Option<u64>,
+    pub now_ms: u64,
+    pub tip_index: usize,
+    pub custom_tip: Option<String>,
+}
+
+impl Default for UiChromeConfig {
+    fn default() -> Self {
+        Self {
+            version: "0.2.0".to_owned(),
+            model_label: "Qwen3-32B FP8 (local-vllm)".to_owned(),
+            thinking_effort: ThinkingEffort::High,
+            cwd_display: "~".to_owned(),
+            home_dir: None,
+            git_branch: None,
+            git_dirty: false,
+            context_used_tokens: 0,
+            context_window_tokens: 131_072,
+            composer_shape: ComposerShapeId::Box,
+            theme_name: "dark".to_owned(),
+            custom_theme: None,
+            symbol_preset: SymbolPreset::Unicode,
+            show_welcome: true,
+            expanded: false,
+            show_thinking: false,
+            tok_per_sec: None,
+            turn_started_at_ms: None,
+            intro_started_at_ms: None,
+            now_ms: 3_000,
+            tip_index: 5,
+            custom_tip: None,
+        }
+    }
+}
+
+impl UiChromeConfig {
+    /// Resolve the active [`OmsTheme`] including any custom JSON theme and symbol preset override.
+    pub fn resolved_theme(&self) -> OmsTheme {
+        if let Some(custom) = &self.custom_theme {
+            if self.symbol_preset != SymbolPreset::Unicode {
+                custom.clone().with_symbol_preset(self.symbol_preset)
+            } else {
+                custom.clone()
+            }
+        } else {
+            OmsTheme::by_name_or_dark(&self.theme_name).with_symbol_preset(self.symbol_preset)
+        }
+    }
+}
+
+/// Effect produced when executing a built-in `/` slash command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SlashCommandEffect {
+    Handled,
+    Quit,
+    NotASlashCommand,
+}
+
 /// Reactive TUI state updated deterministically from `oms_contracts::EngineEvent`s.
 #[derive(Debug, Clone, Default)]
 pub struct TuiAppState {
     pub transcript: Vec<TranscriptEntry>,
     pub dock: DockStatus,
     pub approval_modal: Option<ApprovalModalState>,
+    pub chrome: UiChromeConfig,
+    pub composer: ComposerEditor,
+    pub thinking_traces: BTreeMap<TurnId, ThinkingTrace>,
+    pub scroll_offset: usize,
+    pub layout_mode: TuiLayoutMode,
     tool_index: BTreeMap<LogicalCallId, usize>,
 }
 
@@ -118,6 +247,42 @@ impl TuiAppState {
         Self::default()
     }
 
+    /// Construct a fresh TUI application state explicitly running the 1:1 `oh-my-soup` graphical `AppFrame`.
+    pub fn oh_my_soup() -> Self {
+        Self {
+            layout_mode: TuiLayoutMode::OhMySoup,
+            ..Self::default()
+        }
+    }
+
+    /// Construct a TUI application state with custom `oh-my-soup` [`UiChromeConfig`].
+    pub fn with_chrome(chrome: UiChromeConfig) -> Self {
+        Self {
+            chrome,
+            layout_mode: TuiLayoutMode::OhMySoup,
+            ..Self::default()
+        }
+    }
+
+    /// Explicitly switch this state to the 1:1 `oh-my-soup` graphical `AppFrame` layout.
+    pub fn enable_oh_my_soup(&mut self) {
+        self.layout_mode = TuiLayoutMode::OhMySoup;
+    }
+
+    /// Returns `true` when rendering should use the 1:1 `oh-my-soup` graphical `AppFrame`.
+    pub fn is_oh_my_soup_mode(&self) -> bool {
+        match self.layout_mode {
+            TuiLayoutMode::OhMySoup => true,
+            TuiLayoutMode::Phase2Contract => false,
+            TuiLayoutMode::Auto => {
+                self.chrome != UiChromeConfig::default()
+                    || self.composer.has_activity()
+                    || !self.thinking_traces.is_empty()
+                    || self.scroll_offset > 0
+            }
+        }
+    }
+
     /// Record a user message in the transcript (sanitized of raw control escapes).
     pub fn push_user_message(&mut self, text: impl AsRef<str>) {
         self.transcript.push(TranscriptEntry::User {
@@ -125,13 +290,81 @@ impl TuiAppState {
         });
     }
 
-    /// Display a pending approval modal in the `Layer` overlay (display-only; `R16`).
+    /// Append or record a sanitized thinking delta for an assistant `turn_id`.
+    pub fn push_assistant_thinking(
+        &mut self,
+        turn_id: TurnId,
+        thinking_delta: impl AsRef<str>,
+        tokens_delta: u64,
+    ) {
+        let clean = sanitize_terminal_text(thinking_delta.as_ref());
+        let entry = self.thinking_traces.entry(turn_id).or_default();
+        entry.thinking_text.push_str(&clean);
+        entry.tokens = entry.tokens.saturating_add(tokens_delta);
+
+        let has_turn = self.transcript.iter().any(
+            |item| matches!(item, TranscriptEntry::Assistant { turn_id: t, .. } if *t == turn_id),
+        );
+        if !has_turn {
+            self.transcript.push(TranscriptEntry::Assistant {
+                turn_id,
+                text: String::new(),
+                completed: false,
+                finish_reason: None,
+            });
+        }
+    }
+
+    /// Retrieve the accumulated sanitized `thinking_text` for `turn_id`, if any.
+    pub fn assistant_thinking_text(&self, turn_id: TurnId) -> Option<&str> {
+        self.thinking_traces
+            .get(&turn_id)
+            .map(|t| t.thinking_text.as_str())
+    }
+
+    /// Toggle expanded view (`Ctrl+O` / `/expand`) for thinking traces and collapsed tool outputs.
+    pub fn toggle_expanded(&mut self) {
+        self.enable_oh_my_soup();
+        self.chrome.expanded = !self.chrome.expanded;
+        self.chrome.show_thinking = self.chrome.expanded;
+    }
+
+    /// Scroll backward (upward) in the transcript by `rows`.
+    pub fn scroll_up(&mut self, rows: usize) {
+        self.scroll_offset = self.scroll_offset.saturating_add(rows);
+    }
+
+    /// Scroll forward (downward toward latest bottom rows) in the transcript by `rows`.
+    pub fn scroll_down(&mut self, rows: usize) {
+        self.scroll_offset = self.scroll_offset.saturating_sub(rows);
+    }
+
+    /// Display a pending approval modal in the `Layer` / `Dock` overlay (display-only; `R16`).
     pub fn show_approval_modal(&mut self, request: ApprovalRequest) {
+        let default_sel = if self.is_oh_my_soup_mode() {
+            ApprovalModalSelection::ApproveOnce
+        } else {
+            ApprovalModalSelection::Deny
+        };
         self.approval_modal = Some(ApprovalModalState {
             request,
-            selected: ApprovalModalSelection::Deny,
+            selected: default_sel,
         });
         self.dock.status_label = "Awaiting Trusted Approval".to_owned();
+    }
+
+    /// Move the cursor up in the displayed approval dialog (display-only; `R16`).
+    pub fn approval_select_prev(&mut self) {
+        if let Some(modal) = &mut self.approval_modal {
+            modal.selected = modal.selected.prev();
+        }
+    }
+
+    /// Move the cursor down in the displayed approval dialog (display-only; `R16`).
+    pub fn approval_select_next(&mut self) {
+        if let Some(modal) = &mut self.approval_modal {
+            modal.selected = modal.selected.next();
+        }
     }
 
     /// Dismiss the displayed approval modal after a decision is recorded by the trusted channel.
@@ -141,6 +374,123 @@ impl TuiAppState {
             self.dock.status_label = "Running".to_owned();
         } else {
             self.dock.status_label = "Ready".to_owned();
+        }
+    }
+
+    /// Execute a built-in `/` slash command (`/theme`, `/shape`, `/clear`, `/expand`, `/model`, `/help`, `/quit`, etc.).
+    pub fn execute_slash_command(&mut self, raw: &str) -> SlashCommandEffect {
+        let trimmed = raw.trim();
+        if !trimmed.starts_with('/') {
+            return SlashCommandEffect::NotASlashCommand;
+        }
+        self.enable_oh_my_soup();
+
+        let mut parts = trimmed.splitn(2, char::is_whitespace);
+        let cmd = parts.next().unwrap_or("").to_ascii_lowercase();
+        let arg = parts.next().map(str::trim).unwrap_or("");
+
+        match cmd.as_str() {
+            "/quit" | "/exit" => SlashCommandEffect::Quit,
+            "/clear" => {
+                self.transcript.clear();
+                self.thinking_traces.clear();
+                self.tool_index.clear();
+                self.scroll_offset = 0;
+                self.chrome.show_welcome = true;
+                SlashCommandEffect::Handled
+            }
+            "/expand" => {
+                self.toggle_expanded();
+                SlashCommandEffect::Handled
+            }
+            "/theme" => {
+                if !arg.is_empty() {
+                    if let Some(theme) = OmsTheme::builtin(arg) {
+                        self.chrome.theme_name = theme.name;
+                        self.chrome.custom_theme = None;
+                    } else {
+                        self.transcript.push(TranscriptEntry::Notice {
+                            level: NoticeLevel::Warning,
+                            code: "THEME".to_owned(),
+                            message: format!(
+                                "Unknown theme `{}`. Built-ins: dark, light, alabaster, amethyst",
+                                sanitize_terminal_text(arg)
+                            ),
+                        });
+                    }
+                } else {
+                    let order = ["dark", "light", "alabaster", "amethyst"];
+                    let cur = order
+                        .iter()
+                        .position(|t| t.eq_ignore_ascii_case(&self.chrome.theme_name))
+                        .unwrap_or(0);
+                    self.chrome.theme_name = order[(cur + 1) % order.len()].to_owned();
+                    self.chrome.custom_theme = None;
+                }
+                SlashCommandEffect::Handled
+            }
+            "/shape" => {
+                if !arg.is_empty() {
+                    if let Some(shape) = ComposerShapeId::parse(arg) {
+                        self.chrome.composer_shape = shape;
+                    } else {
+                        self.transcript.push(TranscriptEntry::Notice {
+                            level: NoticeLevel::Warning,
+                            code: "SHAPE".to_owned(),
+                            message: format!(
+                                "Unknown composer shape `{}`. Built-ins: box, band, claude, pi, borderless, rule, field, rail",
+                                sanitize_terminal_text(arg)
+                            ),
+                        });
+                    }
+                } else {
+                    let idx = ComposerShapeId::ALL
+                        .iter()
+                        .position(|&s| s == self.chrome.composer_shape)
+                        .unwrap_or(0);
+                    self.chrome.composer_shape =
+                        ComposerShapeId::ALL[(idx + 1) % ComposerShapeId::ALL.len()];
+                }
+                SlashCommandEffect::Handled
+            }
+            "/model" => {
+                if arg.is_empty() {
+                    self.chrome.thinking_effort = self.chrome.thinking_effort.cycle_next();
+                } else if let Some(effort) = ThinkingEffort::parse(arg) {
+                    self.chrome.thinking_effort = effort;
+                } else {
+                    self.chrome.model_label = sanitize_terminal_text(arg);
+                }
+                SlashCommandEffect::Handled
+            }
+            "/help" => {
+                let cmds: Vec<&str> = BUILTIN_SLASH_COMMANDS.iter().map(|c| c.command).collect();
+                self.transcript.push(TranscriptEntry::Notice {
+                    level: NoticeLevel::Warning,
+                    code: "HELP".to_owned(),
+                    message: format!(
+                        "Commands: {} | Keys: Ctrl+O expand · Shift+Tab effort · Ctrl+C quit",
+                        cmds.join(", ")
+                    ),
+                });
+                SlashCommandEffect::Handled
+            }
+            "/status" | "/session" | "/tools" | "/plan" | "/goal" | "/compact" => {
+                let info = format!(
+                    "{cmd} · session={:?} · branch={:?} · lease={:?} · status={}",
+                    self.dock.session_id,
+                    self.dock.branch_id,
+                    self.dock.lease_epoch,
+                    self.dock.status_label
+                );
+                self.transcript.push(TranscriptEntry::Notice {
+                    level: NoticeLevel::Warning,
+                    code: cmd.trim_start_matches('/').to_ascii_uppercase(),
+                    message: info,
+                });
+                SlashCommandEffect::Handled
+            }
+            _ => SlashCommandEffect::NotASlashCommand,
         }
     }
 
@@ -166,6 +516,9 @@ impl TuiAppState {
                 self.dock.active_run_id = Some(*run_id);
                 self.dock.active_turn_id = Some(*turn_id);
                 self.dock.status_label = format!("Streaming ({turn_id})");
+                if self.is_oh_my_soup_mode() && self.chrome.turn_started_at_ms.is_none() {
+                    self.chrome.turn_started_at_ms = Some(self.chrome.now_ms);
+                }
             }
             EngineEvent::AssistantTextDelta {
                 session_id,
@@ -297,6 +650,7 @@ impl TuiAppState {
                 self.dock.session_id = Some(*session_id);
                 self.dock.active_run_id = Some(*run_id);
                 self.dock.active_turn_id = None;
+                self.chrome.turn_started_at_ms = None;
                 self.dock.status_label = format!("Completed ({finish_reason:?})");
                 for entry in self.transcript.iter_mut().rev() {
                     if let TranscriptEntry::Assistant {

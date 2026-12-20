@@ -1,7 +1,15 @@
-//! Deterministic `ratatui` ANSI renderer for [`TuiAppState`] (RFC-0001 §4.4 Slot 6).
+//! Deterministic `ratatui` ANSI renderer for [`TuiAppState`] supporting both
+//! 1:1 graphical `oh-my-soup` `AppFrame` parity and Phase 2 contract region views.
 
-use crate::app::{ApprovalModalSelection, NoticeLevel, TranscriptEntry, TuiAppState};
+use crate::app::{
+    ApprovalModalSelection, NoticeLevel, ToolExecutionView, TranscriptEntry, TuiAppState,
+};
+use crate::composer::{composer_border_color, render_composer, render_slash_popup};
+use crate::status_bar::{format_context_window, StatusBarInput};
+use crate::theme::OmsTheme;
 use crate::tsp::sanitize_terminal_text;
+use crate::welcome::{render_welcome_card, WelcomeCardSpec};
+use oms_contracts::EffectLifecycleState;
 use ratatui::backend::TestBackend;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -9,28 +17,1112 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use ratatui::{Frame, Terminal};
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-/// Render the full reactive [`TuiAppState`] onto a `ratatui::Frame`:
-/// - `Main` region: streaming transcript + structured tool progress & `details_json`
-/// - `Dock` region: session/branch/lease status bar
-/// - `Layer` region: trusted approval modal overlay when active
+/// Maximum tool body lines shown when collapsed (`Ctrl+O` expands all lines).
+pub const COLLAPSED_TOOL_BODY_LIMIT: usize = 6;
+
+/// Render [`TuiAppState`] onto a `ratatui::Frame`.
+///
+/// Automatically renders the 1:1 `oh-my-soup` `AppFrame` whenever [`TuiAppState::is_oh_my_soup_mode`]
+/// is active, while preserving Phase 2 contract snapshots for untouched `TuiAppState::new()` callers.
 pub fn render_frame(frame: &mut Frame<'_>, state: &TuiAppState) {
+    if state.is_oh_my_soup_mode() {
+        render_oh_my_soup_frame(frame, state);
+    } else {
+        render_phase2_contract_frame(frame, state);
+    }
+}
+
+/// Explicitly render [`TuiAppState`] using the 1:1 `oh-my-soup` graphical `AppFrame`:
+/// - `Shell` transcript at top (Welcome Card + `#221d1a` user bubbles + assistant thinking/markdown + rounded tool cards)
+/// - `Dock` region above composer (`Working…` 3-tier shimmer row or rounded `ApprovalDialog`)
+/// - `Composer` anchored at bottom (all 8 shapes + powerline top-border status bar & context gauge)
+/// - Optional `/` Slash-Command Completion Popup directly underneath the composer.
+pub fn render_oh_my_soup_frame(frame: &mut Frame<'_>, state: &TuiAppState) {
+    let area = frame.area();
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+
+    let theme = state.chrome.resolved_theme();
+    let width = area.width as usize;
+    let total_height = area.height as usize;
+
+    // Paint base terminal background across the entire viewport (`terminal.background`).
+    fill_rect_background(
+        frame.buffer_mut(),
+        area,
+        Style::default()
+            .fg(theme.terminal_fg.to_ratatui())
+            .bg(theme.terminal_bg.to_ratatui()),
+    );
+
+    let turn_running =
+        state.dock.active_turn_id.is_some() || state.chrome.turn_started_at_ms.is_some();
+    let awaiting_approval = state.approval_modal.is_some();
+    let elapsed_secs = state
+        .chrome
+        .turn_started_at_ms
+        .map(|start| state.chrome.now_ms.saturating_sub(start) / 1_000)
+        .unwrap_or(0);
+
+    let border_rgb = composer_border_color(
+        &theme,
+        state.composer.text(),
+        state.chrome.thinking_effort,
+    );
+    let status_input = StatusBarInput {
+        model_label: &state.chrome.model_label,
+        thinking_effort: state.chrome.thinking_effort,
+        cwd_display: &state.chrome.cwd_display,
+        home_dir: state.chrome.home_dir.as_deref(),
+        git_branch: state.chrome.git_branch.as_deref(),
+        git_dirty: state.chrome.git_dirty,
+        context_used_tokens: state.chrome.context_used_tokens,
+        context_window_tokens: state.chrome.context_window_tokens,
+        turn_running,
+        awaiting_approval,
+        elapsed_secs,
+        now_ms: state.chrome.now_ms,
+        unused_gauge_color: border_rgb,
+    };
+
+    // 1. Slash popup (under composer when active)
+    let max_popup = total_height.saturating_sub(4).min(8);
+    let popup_lines = if state.composer.is_slash_popup_open() && max_popup > 0 {
+        render_slash_popup(&theme, &state.composer, width, max_popup)
+    } else {
+        Vec::new()
+    };
+    let popup_h = popup_lines.len().min(total_height);
+
+    // 2. Composer
+    let composer_out = render_composer(
+        &theme,
+        state.chrome.composer_shape,
+        &state.composer,
+        &status_input,
+        width,
+    );
+    let composer_h = composer_out
+        .lines
+        .len()
+        .min(total_height.saturating_sub(popup_h));
+
+    // 3. Dock (ApprovalDialog or Working shimmer row)
+    let dock_budget = total_height.saturating_sub(popup_h + composer_h);
+    let dock_lines = if state.approval_modal.is_some() {
+        render_dock_approval_dialog(&theme, state, width)
+    } else if turn_running {
+        render_dock_working_row(&theme, state, width)
+    } else {
+        Vec::new()
+    };
+    let dock_h = dock_lines.len().min(dock_budget);
+
+    // 4. Shell transcript takes remaining top rows
+    let transcript_h = total_height.saturating_sub(popup_h + composer_h + dock_h);
+
+    if transcript_h > 0 {
+        let transcript_lines = build_oh_my_soup_transcript_lines(&theme, state, width);
+        let visible_slice = if transcript_lines.len() <= transcript_h {
+            &transcript_lines[..]
+        } else {
+            let max_scroll = transcript_lines.len() - transcript_h;
+            let clamped = state.scroll_offset.min(max_scroll);
+            let start = max_scroll - clamped;
+            &transcript_lines[start..start + transcript_h]
+        };
+        let transcript_rect = Rect::new(area.x, area.y, area.width, transcript_h as u16);
+        render_raw_lines(frame.buffer_mut(), transcript_rect, visible_slice);
+    }
+
+    let mut cur_y = area.y + transcript_h as u16;
+
+    if dock_h > 0 {
+        let dock_rect = Rect::new(area.x, cur_y, area.width, dock_h as u16);
+        let start = dock_lines.len().saturating_sub(dock_h);
+        render_raw_lines(frame.buffer_mut(), dock_rect, &dock_lines[start..]);
+        cur_y += dock_h as u16;
+    }
+
+    if composer_h > 0 {
+        let comp_rect = Rect::new(area.x, cur_y, area.width, composer_h as u16);
+        render_raw_lines(
+            frame.buffer_mut(),
+            comp_rect,
+            &composer_out.lines[..composer_h],
+        );
+        if !awaiting_approval {
+            if let Some((cx, cy)) = composer_out.cursor_pos {
+                if (cy as usize) < composer_h && cx < comp_rect.width {
+                    frame.set_cursor_position((comp_rect.x + cx, comp_rect.y + cy));
+                }
+            }
+        }
+        cur_y += composer_h as u16;
+    }
+
+    if popup_h > 0 {
+        let popup_rect = Rect::new(area.x, cur_y, area.width, popup_h as u16);
+        render_raw_lines(frame.buffer_mut(), popup_rect, &popup_lines[..popup_h]);
+    }
+}
+
+fn fill_rect_background(buf: &mut Buffer, rect: Rect, style: Style) {
+    for y in rect.y..rect.y.saturating_add(rect.height) {
+        for x in rect.x..rect.x.saturating_add(rect.width) {
+            if let Some(cell) = buf.cell_mut((x, y)) {
+                cell.set_symbol(" ");
+                cell.set_style(style);
+            }
+        }
+    }
+}
+
+fn render_raw_lines(buf: &mut Buffer, rect: Rect, lines: &[Line<'static>]) {
+    for (idx, line) in lines.iter().take(rect.height as usize).enumerate() {
+        let y = rect.y + idx as u16;
+        buf.set_line(rect.x, y, line, rect.width);
+    }
+}
+
+fn build_oh_my_soup_transcript_lines(
+    theme: &OmsTheme,
+    state: &TuiAppState,
+    width: usize,
+) -> Vec<Line<'static>> {
+    let mut lines: Vec<Line<'static>> = Vec::new();
+
+    if state.chrome.show_welcome {
+        let welcome = render_welcome_card(
+            theme,
+            width,
+            &WelcomeCardSpec {
+                version: &state.chrome.version,
+                tip_index: state.chrome.tip_index,
+                custom_tip: state.chrome.custom_tip.as_deref(),
+                intro_started_at_ms: state.chrome.intro_started_at_ms,
+                now_ms: state.chrome.now_ms,
+            },
+        );
+        lines.extend(welcome);
+        if !state.transcript.is_empty() {
+            lines.push(Line::from(""));
+        }
+    }
+
+    for entry in &state.transcript {
+        match entry {
+            TranscriptEntry::User { text } => {
+                lines.extend(render_user_bubble(theme, text, width));
+                lines.push(Line::from(""));
+            }
+            TranscriptEntry::Assistant { turn_id, text, .. } => {
+                if let Some(trace) = state.thinking_traces.get(turn_id) {
+                    if !trace.thinking_text.is_empty() {
+                        if state.chrome.expanded || state.chrome.show_thinking {
+                            lines.extend(render_expanded_thinking(
+                                theme,
+                                &trace.thinking_text,
+                                width,
+                            ));
+                            lines.push(Line::from(""));
+                        } else {
+                            lines.push(render_collapsed_thinking_pulse(
+                                theme,
+                                trace.tokens,
+                                state.chrome.tok_per_sec,
+                                state.chrome.now_ms,
+                            ));
+                            if !text.is_empty() {
+                                lines.push(Line::from(""));
+                            }
+                        }
+                    }
+                }
+                if !text.is_empty() {
+                    lines.extend(render_assistant_markdown(theme, text, width));
+                }
+                lines.push(Line::from(""));
+            }
+            TranscriptEntry::Tool(tool) => {
+                lines.extend(render_tool_card(
+                    theme,
+                    tool,
+                    state.chrome.expanded,
+                    state.chrome.now_ms,
+                    width,
+                ));
+                lines.push(Line::from(""));
+            }
+            TranscriptEntry::Notice {
+                level,
+                code,
+                message,
+            } => {
+                lines.push(render_notice_line(theme, *level, code, message));
+                lines.push(Line::from(""));
+            }
+        }
+    }
+
+    lines
+}
+
+/// Render a user message as a `#221d1a`-filled (`userMessageBg`) bubble with 1 blank filled row
+/// above, 1-cell side inset prose, and 1 blank filled row below (`styles/messages/user.ts`).
+fn render_user_bubble(theme: &OmsTheme, text: &str, width: usize) -> Vec<Line<'static>> {
+    if text.trim().is_empty() || width < 3 {
+        return Vec::new();
+    }
+    let style = Style::default()
+        .fg(theme.user_message_text.to_ratatui())
+        .bg(theme.user_message_bg.to_ratatui());
+    let inner = width.saturating_sub(2).max(1);
+    let blank_fill = Line::from(Span::styled(" ".repeat(width), style));
+
+    let mut rows = Vec::new();
+    rows.push(blank_fill.clone());
+    for raw_line in text.split('\n') {
+        for wrapped in wrap_plain_text(raw_line, inner) {
+            let w = UnicodeWidthStr::width(wrapped.as_str());
+            let pad = " ".repeat(inner.saturating_sub(w));
+            rows.push(Line::from(Span::styled(format!(" {wrapped}{pad} "), style)));
+        }
+    }
+    rows.push(blank_fill);
+    rows
+}
+
+fn render_expanded_thinking(theme: &OmsTheme, thinking: &str, width: usize) -> Vec<Line<'static>> {
+    let style = Style::default()
+        .fg(theme.thinking_text.to_ratatui())
+        .bg(theme.terminal_bg.to_ratatui())
+        .add_modifier(Modifier::ITALIC);
+    let inner = width.saturating_sub(4).max(1);
+    let mut rows = Vec::new();
+    for raw_line in thinking.split('\n') {
+        for part in wrap_plain_text(raw_line, inner) {
+            rows.push(Line::from(Span::styled(format!("  {part}"), style)));
+        }
+    }
+    rows
+}
+
+fn render_collapsed_thinking_pulse(
+    theme: &OmsTheme,
+    tokens: u64,
+    tok_per_sec: Option<f64>,
+    now_ms: u64,
+) -> Line<'static> {
+    let sym = theme.symbols();
+    let term_bg = theme.terminal_bg.to_ratatui();
+    let pulse = sym.pulse_at(now_ms);
+    let mut spans = vec![
+        Span::styled(
+            "  ".to_owned(),
+            Style::default().fg(theme.text.to_ratatui()).bg(term_bg),
+        ),
+        Span::styled(
+            pulse.to_owned(),
+            Style::default()
+                .fg(theme.thinking_text.to_ratatui())
+                .bg(term_bg),
+        ),
+        Span::styled(
+            " Thinking".to_owned(),
+            Style::default().fg(theme.muted.to_ratatui()).bg(term_bg),
+        ),
+    ];
+
+    if tokens > 0 {
+        spans.push(Span::styled(
+            format!(" · {}", format_context_window(tokens)),
+            Style::default().fg(theme.dim.to_ratatui()).bg(term_bg),
+        ));
+    }
+    if let Some(rate) = tok_per_sec.filter(|&r| r >= 0.05) {
+        let clamped_rate = rate.min(200.0);
+        let share = (clamped_rate / 200.0).sqrt();
+        let tint = theme.dim.mix(theme.accent, share);
+        spans.push(Span::styled(
+            format!(" · {rate:.1} toks/s"),
+            Style::default().fg(tint.to_ratatui()).bg(term_bg),
+        ));
+    }
+
+    Line::from(spans)
+}
+
+/// Render assistant Markdown prose (`#`, `##`, `###` headings, `` `inline code` ``,
+/// fenced code blocks with language badges & keyword coloring, `•` bullets, and `▏` blockquotes).
+fn render_assistant_markdown(theme: &OmsTheme, text: &str, width: usize) -> Vec<Line<'static>> {
+    let sym = theme.symbols();
+    let term_bg = theme.terminal_bg.to_ratatui();
+    let inset = "  ";
+    let inner = width.saturating_sub(4).max(1);
+
+    let heading_style = Style::default()
+        .fg(theme.md_heading.to_ratatui())
+        .bg(term_bg)
+        .add_modifier(Modifier::BOLD);
+    let border_muted_style = Style::default()
+        .fg(theme.md_code_block_border.to_ratatui())
+        .bg(term_bg);
+    let hr_style = Style::default().fg(theme.md_hr.to_ratatui()).bg(term_bg);
+    let bullet_style = Style::default()
+        .fg(theme.md_list_bullet.to_ratatui())
+        .bg(term_bg);
+    let quote_border_style = Style::default()
+        .fg(theme.md_quote_border.to_ratatui())
+        .bg(term_bg);
+    let quote_text_style = Style::default()
+        .fg(theme.md_quote.to_ratatui())
+        .bg(term_bg)
+        .add_modifier(Modifier::ITALIC);
+
+    let mut out: Vec<Line<'static>> = Vec::new();
+    let mut in_fence = false;
+    let mut fence_lang = String::new();
+
+    for raw_line in text.split('\n') {
+        let trimmed = raw_line.trim_start();
+        if let Some(after_ticks) = trimmed.strip_prefix("```") {
+            if !in_fence {
+                in_fence = true;
+                fence_lang = after_ticks.trim().to_owned();
+                let badge = if fence_lang.is_empty() {
+                    format!("{}{} code", sym.box_round.top_left, sym.box_round.horizontal)
+                } else {
+                    let icon = sym.language_icon(&fence_lang, theme.symbol_preset);
+                    format!(
+                        "{}{} {icon} {fence_lang}",
+                        sym.box_round.top_left, sym.box_round.horizontal
+                    )
+                };
+                out.push(Line::from(Span::styled(
+                    format!("{inset}{badge}"),
+                    border_muted_style,
+                )));
+            } else {
+                in_fence = false;
+                out.push(Line::from(Span::styled(
+                    format!(
+                        "{inset}{}{}",
+                        sym.box_round.bottom_left,
+                        sym.box_round.horizontal.repeat(12)
+                    ),
+                    border_muted_style,
+                )));
+                fence_lang.clear();
+            }
+            continue;
+        }
+
+        if in_fence {
+            out.push(highlight_code_line(theme, raw_line, &fence_lang, inset));
+            continue;
+        }
+
+        if trimmed == "---" || trimmed == "***" {
+            out.push(Line::from(Span::styled(
+                format!("{inset}{}", sym.box_round.horizontal.repeat(inner)),
+                hr_style,
+            )));
+            continue;
+        }
+
+        if let Some(h) = trimmed
+            .strip_prefix("### ")
+            .or_else(|| trimmed.strip_prefix("## "))
+            .or_else(|| trimmed.strip_prefix("# "))
+        {
+            out.push(Line::from(Span::styled(
+                format!("{inset}{h}"),
+                heading_style,
+            )));
+            continue;
+        }
+
+        if let Some(quote) = trimmed
+            .strip_prefix("> ")
+            .or_else(|| (trimmed == ">").then_some(""))
+        {
+            for part in wrap_plain_text(quote, inner.saturating_sub(2).max(1)) {
+                out.push(Line::from(vec![
+                    Span::styled(format!("{inset}{} ", sym.quote_border), quote_border_style),
+                    Span::styled(part, quote_text_style),
+                ]));
+            }
+            continue;
+        }
+
+        if let Some(item) = trimmed
+            .strip_prefix("- ")
+            .or_else(|| trimmed.strip_prefix("* "))
+        {
+            let wrapped = wrap_plain_text(item, inner.saturating_sub(2).max(1));
+            for (idx, part) in wrapped.into_iter().enumerate() {
+                let mut row_spans = Vec::new();
+                if idx == 0 {
+                    row_spans.push(Span::styled(
+                        format!("{inset}{} ", sym.bullet),
+                        bullet_style,
+                    ));
+                } else {
+                    row_spans.push(Span::raw(format!("{inset}  ")));
+                }
+                row_spans.extend(parse_inline_markdown_spans(theme, &part));
+                out.push(Line::from(row_spans));
+            }
+            continue;
+        }
+
+        if raw_line.trim().is_empty() {
+            out.push(Line::from(""));
+            continue;
+        }
+
+        for part in wrap_plain_text(raw_line, inner) {
+            let mut row_spans = vec![Span::raw(inset.to_owned())];
+            row_spans.extend(parse_inline_markdown_spans(theme, &part));
+            out.push(Line::from(row_spans));
+        }
+    }
+
+    out
+}
+
+fn parse_inline_markdown_spans(theme: &OmsTheme, line: &str) -> Vec<Span<'static>> {
+    let term_bg = theme.terminal_bg.to_ratatui();
+    let base_style = Style::default().fg(theme.text.to_ratatui()).bg(term_bg);
+    let code_style = Style::default().fg(theme.md_code.to_ratatui()).bg(term_bg);
+    let bold_style = base_style.add_modifier(Modifier::BOLD);
+
+    let mut spans = Vec::new();
+    let mut rest = line;
+
+    while !rest.is_empty() {
+        let next_tick = rest.find('`');
+        let next_bold = rest.find("**");
+
+        match (next_tick, next_bold) {
+            (Some(t), None) => {
+                if t > 0 {
+                    spans.push(Span::styled(rest[..t].to_owned(), base_style));
+                }
+                let after = &rest[t + 1..];
+                if let Some(end) = after.find('`') {
+                    spans.push(Span::styled(after[..end].to_owned(), code_style));
+                    rest = &after[end + 1..];
+                } else {
+                    spans.push(Span::styled(rest[t..].to_owned(), base_style));
+                    break;
+                }
+            }
+            (Some(t), Some(bi)) if t <= bi => {
+                if t > 0 {
+                    spans.push(Span::styled(rest[..t].to_owned(), base_style));
+                }
+                let after = &rest[t + 1..];
+                if let Some(end) = after.find('`') {
+                    spans.push(Span::styled(after[..end].to_owned(), code_style));
+                    rest = &after[end + 1..];
+                } else {
+                    spans.push(Span::styled(rest[t..].to_owned(), base_style));
+                    break;
+                }
+            }
+            (_, Some(bi)) => {
+                if bi > 0 {
+                    spans.push(Span::styled(rest[..bi].to_owned(), base_style));
+                }
+                let after = &rest[bi + 2..];
+                if let Some(end) = after.find("**") {
+                    spans.push(Span::styled(after[..end].to_owned(), bold_style));
+                    rest = &after[end + 2..];
+                } else {
+                    spans.push(Span::styled(rest[bi..].to_owned(), base_style));
+                    break;
+                }
+            }
+            (None, None) => {
+                spans.push(Span::styled(rest.to_owned(), base_style));
+                break;
+            }
+        }
+    }
+
+    spans
+}
+
+fn highlight_code_line(theme: &OmsTheme, line: &str, lang: &str, inset: &str) -> Line<'static> {
+    let term_bg = theme.terminal_bg.to_ratatui();
+    let gutter_style = Style::default()
+        .fg(theme.md_code_block_border.to_ratatui())
+        .bg(term_bg);
+    let comment_style = Style::default()
+        .fg(theme.syntax_comment.to_ratatui())
+        .bg(term_bg);
+    let kw_style = Style::default()
+        .fg(theme.syntax_keyword.to_ratatui())
+        .bg(term_bg);
+    let str_style = Style::default()
+        .fg(theme.syntax_string.to_ratatui())
+        .bg(term_bg);
+    let code_style = Style::default()
+        .fg(theme.md_code_block.to_ratatui())
+        .bg(term_bg);
+
+    let border_v = theme.symbols().box_round.vertical;
+    let mut spans = vec![Span::styled(format!("{inset}{border_v} "), gutter_style)];
+
+    let trimmed = line.trim_start();
+    let is_hash_comment = matches!(
+        lang.to_ascii_lowercase().as_str(),
+        "py" | "python" | "sh" | "bash" | "zsh" | "shell" | "toml" | "yaml"
+    ) && trimmed.starts_with('#');
+    if trimmed.starts_with("//") || is_hash_comment {
+        spans.push(Span::styled(line.to_owned(), comment_style));
+        return Line::from(spans);
+    }
+
+    const KEYWORDS: &[&str] = &[
+        "fn", "let", "mut", "pub", "struct", "enum", "impl", "trait", "use", "mod", "match", "if",
+        "else", "for", "while", "loop", "return", "async", "await", "const", "static", "type",
+        "where", "function", "export", "import", "from", "class", "interface", "def",
+    ];
+
+    let chars: Vec<char> = line.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '"' || ch == '\'' {
+            let quote = ch;
+            let mut lit = String::from(quote);
+            i += 1;
+            while i < chars.len() {
+                let c = chars[i];
+                lit.push(c);
+                i += 1;
+                if c == '\\' && i < chars.len() {
+                    lit.push(chars[i]);
+                    i += 1;
+                    continue;
+                }
+                if c == quote {
+                    break;
+                }
+            }
+            spans.push(Span::styled(lit, str_style));
+        } else if ch.is_ascii_alphabetic() || ch == '_' {
+            let mut ident = String::new();
+            while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
+                ident.push(chars[i]);
+                i += 1;
+            }
+            if KEYWORDS.contains(&ident.as_str()) {
+                spans.push(Span::styled(ident, kw_style));
+            } else {
+                spans.push(Span::styled(ident, code_style));
+            }
+        } else if ch == '/' && i + 1 < chars.len() && chars[i + 1] == '/' {
+            let rest: String = chars[i..].iter().collect();
+            spans.push(Span::styled(rest, comment_style));
+            break;
+        } else {
+            let mut punct = String::new();
+            while i < chars.len()
+                && chars[i] != '"'
+                && chars[i] != '\''
+                && !(chars[i].is_ascii_alphabetic() || chars[i] == '_')
+                && !(chars[i] == '/' && i + 1 < chars.len() && chars[i + 1] == '/')
+            {
+                punct.push(chars[i]);
+                i += 1;
+            }
+            spans.push(Span::styled(punct, code_style));
+        }
+    }
+
+    Line::from(spans)
+}
+
+/// Render a tool invocation card in the rounded `oh-my-soup` `tools/frame.ts` look:
+/// `╭─── <glyph> <tool_name> <summary> ───╮`, filled `#1d2129`/`#161a1f`/`#291d1d`,
+/// `+` green / `-` red unified diff coloring, and collapsed `… N more lines ⟦ctrl+o: Expand⟧` hint.
+fn render_tool_card(
+    theme: &OmsTheme,
+    tool: &ToolExecutionView,
+    expanded: bool,
+    now_ms: u64,
+    width: usize,
+) -> Vec<Line<'static>> {
+    if width < 8 {
+        return Vec::new();
+    }
+
+    let sym = theme.symbols();
+    let box_g = sym.box_round;
+    let is_active = matches!(
+        tool.state,
+        EffectLifecycleState::Proposed
+            | EffectLifecycleState::Authorized
+            | EffectLifecycleState::Dispatched
+    );
+    let is_err = tool.is_error
+        || matches!(
+            tool.state,
+            EffectLifecycleState::Failed
+                | EffectLifecycleState::Denied
+                | EffectLifecycleState::OutcomeUnknown
+        );
+
+    let (bg_rgb, glyph_str, glyph_rgb) = if is_active {
+        (theme.tool_pending_bg, sym.spinner_at(now_ms), theme.accent)
+    } else if is_err {
+        (theme.tool_error_bg, sym.status_error, theme.error)
+    } else {
+        (theme.tool_success_bg, sym.status_success, theme.success)
+    };
+
+    let bg = bg_rgb.to_ratatui();
+    let border_style = Style::default().fg(theme.dim.to_ratatui()).bg(bg);
+    let glyph_style = Style::default().fg(glyph_rgb.to_ratatui()).bg(bg);
+    let title_style = Style::default()
+        .fg(theme.accent.to_ratatui())
+        .bg(bg)
+        .add_modifier(Modifier::BOLD);
+    let summary_style = Style::default().fg(theme.muted.to_ratatui()).bg(bg);
+    let dim_style = Style::default().fg(theme.dim.to_ratatui()).bg(bg);
+
+    // Top edge: `╭─── <glyph> <tool_name> <summary> ─────────╮`
+    let lead = format!(
+        "{}{} ",
+        box_g.top_left,
+        box_g.horizontal.repeat(3)
+    );
+    let lead_w = UnicodeWidthStr::width(lead.as_str());
+    let right_w = UnicodeWidthStr::width(box_g.top_right);
+    let max_head = width.saturating_sub(lead_w + right_w + 1);
+
+    let summary_raw = tool
+        .terminal_summary
+        .as_deref()
+        .unwrap_or_else(|| if is_active { "running" } else { "completed" });
+    let name_part = format!(" {}", tool.tool_name);
+    let summary_part = format!(" {summary_raw}");
+
+    let mut top_spans = vec![Span::styled(lead, border_style)];
+    let mut head_used = 0usize;
+
+    let gw = UnicodeWidthStr::width(glyph_str);
+    if head_used + gw <= max_head {
+        top_spans.push(Span::styled(glyph_str.to_owned(), glyph_style));
+        head_used += gw;
+    }
+    let nw = UnicodeWidthStr::width(name_part.as_str());
+    if head_used + nw <= max_head {
+        top_spans.push(Span::styled(name_part, title_style));
+        head_used += nw;
+    }
+    let sw = UnicodeWidthStr::width(summary_part.as_str());
+    if sw > 1 && head_used + sw <= max_head {
+        top_spans.push(Span::styled(summary_part, summary_style));
+        head_used += sw;
+    }
+    top_spans.push(Span::styled(" ".to_owned(), border_style));
+    head_used += 1;
+
+    let fill_top = width.saturating_sub(lead_w + head_used + right_w);
+    top_spans.push(Span::styled(
+        format!("{}{}", box_g.horizontal.repeat(fill_top), box_g.top_right),
+        border_style,
+    ));
+
+    let mut rows = vec![Line::from(top_spans)];
+
+    // Collect body lines
+    let mut raw_body: Vec<String> = Vec::new();
+    for msg in &tool.progress_messages {
+        let suffix = match (tool.bytes_processed, tool.total_bytes) {
+            (Some(done), Some(total)) => format!(" ({done}/{total} bytes)"),
+            (Some(done), None) => format!(" ({done} bytes)"),
+            _ => String::new(),
+        };
+        raw_body.push(format!("{msg}{suffix}"));
+    }
+    for out_block in &tool.output_text {
+        for line in out_block.split('\n') {
+            raw_body.push(line.to_owned());
+        }
+    }
+    for det in &tool.details_lines {
+        raw_body.push(det.clone());
+    }
+    for art in &tool.artifacts {
+        raw_body.push(format!("artifact: {art}"));
+    }
+
+    let inner = width.saturating_sub(4).max(1);
+    let total_body = raw_body.len();
+    let (shown_lines, hidden_count) = if !expanded && total_body > COLLAPSED_TOOL_BODY_LIMIT {
+        (
+            &raw_body[..COLLAPSED_TOOL_BODY_LIMIT],
+            total_body - COLLAPSED_TOOL_BODY_LIMIT,
+        )
+    } else {
+        (&raw_body[..], 0usize)
+    };
+
+    for body_line in shown_lines {
+        let line_style = if body_line.starts_with('+') {
+            Style::default()
+                .fg(theme.tool_diff_added.to_ratatui())
+                .bg(bg)
+        } else if body_line.starts_with('-') {
+            Style::default()
+                .fg(theme.tool_diff_removed.to_ratatui())
+                .bg(bg)
+        } else if body_line.starts_with("@@") {
+            Style::default().fg(theme.border_accent.to_ratatui()).bg(bg)
+        } else {
+            Style::default().fg(theme.tool_output.to_ratatui()).bg(bg)
+        };
+
+        let clipped = clip_to_cols(body_line, inner);
+        let cw = UnicodeWidthStr::width(clipped.as_str());
+        let pad = " ".repeat(inner.saturating_sub(cw));
+        rows.push(Line::from(vec![
+            Span::styled(format!("{} ", box_g.vertical), border_style),
+            Span::styled(format!("{clipped}{pad}"), line_style),
+            Span::styled(format!(" {}", box_g.vertical), border_style),
+        ]));
+    }
+
+    if hidden_count > 0 {
+        let hint = format!(
+            "… {hidden_count} more lines {}ctrl+o: Expand{}",
+            sym.bracket_left, sym.bracket_right
+        );
+        let clipped = clip_to_cols(&hint, inner);
+        let cw = UnicodeWidthStr::width(clipped.as_str());
+        let pad = " ".repeat(inner.saturating_sub(cw));
+        rows.push(Line::from(vec![
+            Span::styled(format!("{} ", box_g.vertical), border_style),
+            Span::styled(format!("{clipped}{pad}"), dim_style),
+            Span::styled(format!(" {}", box_g.vertical), border_style),
+        ]));
+    }
+
+    // Bottom edge: `╰─── #<id> · <state> ───────────────────────╯`
+    let foot_label = format!(" #{:?} · {:?} ", tool.logical_call_id.as_u64(), tool.state);
+    let foot_lead = format!("{}{}", box_g.bottom_left, box_g.horizontal.repeat(3));
+    let foot_lead_w = UnicodeWidthStr::width(foot_lead.as_str());
+    let foot_right_w = UnicodeWidthStr::width(box_g.bottom_right);
+    let foot_clipped = clip_to_cols(
+        &foot_label,
+        width.saturating_sub(foot_lead_w + foot_right_w),
+    );
+    let foot_w = UnicodeWidthStr::width(foot_clipped.as_str());
+    let fill_bot = width.saturating_sub(foot_lead_w + foot_w + foot_right_w);
+
+    rows.push(Line::from(vec![
+        Span::styled(foot_lead, border_style),
+        Span::styled(foot_clipped, dim_style),
+        Span::styled(
+            format!("{}{}", box_g.horizontal.repeat(fill_bot), box_g.bottom_right),
+            border_style,
+        ),
+    ]));
+
+    rows
+}
+
+fn render_notice_line(
+    theme: &OmsTheme,
+    level: NoticeLevel,
+    code: &str,
+    message: &str,
+) -> Line<'static> {
+    let sym = theme.symbols();
+    let term_bg = theme.terminal_bg.to_ratatui();
+    let (glyph, color, label) = match level {
+        NoticeLevel::Warning => (sym.status_warning, theme.warning, "Warning"),
+        NoticeLevel::Error => (sym.status_error, theme.error, "Error"),
+    };
+    let st = Style::default().fg(color.to_ratatui()).bg(term_bg);
+    Line::from(vec![
+        Span::styled(format!("  {glyph} {label} [{code}]: "), st.add_modifier(Modifier::BOLD)),
+        Span::styled(message.to_owned(), st),
+    ])
+}
+
+/// Render the dock `Working…` shimmer row + right-docked `⚡ XX.X tok/s` trailer (`styles/dock/working.ts`).
+fn render_dock_working_row(
+    theme: &OmsTheme,
+    state: &TuiAppState,
+    width: usize,
+) -> Vec<Line<'static>> {
+    let sym = theme.symbols();
+    let term_bg = theme.terminal_bg.to_ratatui();
+    let muted_style = Style::default().fg(theme.muted.to_ratatui()).bg(term_bg);
+    let low_style = Style::default().fg(theme.dim.to_ratatui()).bg(term_bg);
+    let mid_style = Style::default().fg(theme.accent.to_ratatui()).bg(term_bg);
+    let high_style = mid_style.add_modifier(Modifier::BOLD);
+
+    let lead = format!("  {} esc ", sym.esc);
+    let mut used = UnicodeWidthStr::width(lead.as_str());
+    let mut spans = vec![Span::styled(lead, muted_style)];
+
+    let label = "Working…";
+    let chars: Vec<char> = label.chars().collect();
+    let wave_center = ((state.chrome.now_ms / 90) as usize) % chars.len().max(1);
+
+    for (idx, ch) in chars.into_iter().enumerate() {
+        let dist = idx.abs_diff(wave_center);
+        let tier_style = match dist {
+            0 => high_style,
+            1 => mid_style,
+            _ => low_style,
+        };
+        let s = ch.to_string();
+        used += UnicodeWidthStr::width(s.as_str());
+        spans.push(Span::styled(s, tier_style));
+    }
+
+    if let Some(rate) = state.chrome.tok_per_sec.filter(|&r| r > 0.0) {
+        let rate_str = format!(" {rate:.1} tok/s");
+        let trailer_w =
+            UnicodeWidthStr::width(sym.throughput) + UnicodeWidthStr::width(rate_str.as_str());
+        if width >= used + trailer_w + 2 {
+            let gap = width - used - trailer_w;
+            spans.push(Span::styled(" ".repeat(gap), muted_style));
+            spans.push(Span::styled(sym.throughput.to_owned(), mid_style));
+            let share = (rate.min(200.0) / 200.0).sqrt();
+            let rate_rgb = theme.dim.mix(theme.accent, share);
+            spans.push(Span::styled(
+                rate_str,
+                Style::default().fg(rate_rgb.to_ratatui()).bg(term_bg),
+            ));
+        }
+    }
+
+    vec![Line::from(""), Line::from(spans)]
+}
+
+/// Render the dock `ApprovalDialog` rounded card (`styles/panels/approval-dialog.ts` + `common.ts`).
+fn render_dock_approval_dialog(
+    theme: &OmsTheme,
+    state: &TuiAppState,
+    width: usize,
+) -> Vec<Line<'static>> {
+    let Some(modal) = &state.approval_modal else {
+        return Vec::new();
+    };
+    if width < 12 {
+        return Vec::new();
+    }
+
+    let sym = theme.symbols();
+    let box_g = sym.box_round;
+    let term_bg = theme.terminal_bg.to_ratatui();
+    let border_style = Style::default().fg(theme.border.to_ratatui()).bg(term_bg);
+    let title_style = Style::default()
+        .fg(theme.accent.to_ratatui())
+        .bg(term_bg)
+        .add_modifier(Modifier::BOLD);
+    let accent_style = Style::default().fg(theme.accent.to_ratatui()).bg(term_bg);
+    let cap_style = Style::default()
+        .fg(theme.border_accent.to_ratatui())
+        .bg(term_bg);
+    let muted_style = Style::default().fg(theme.muted.to_ratatui()).bg(term_bg);
+    let text_style = Style::default().fg(theme.text.to_ratatui()).bg(term_bg);
+    let dim_style = Style::default().fg(theme.dim.to_ratatui()).bg(term_bg);
+
+    let req = &modal.request;
+    let inner = width.saturating_sub(4).max(1);
+
+    // Top border: `╭─── 🛡 Approve <tool_id> (<approval_id>) ──────╮`
+    let lead = format!("{}{}", box_g.top_left, box_g.horizontal.repeat(3));
+    let lead_w = UnicodeWidthStr::width(lead.as_str());
+    let right_w = UnicodeWidthStr::width(box_g.top_right);
+    let title_raw = format!(
+        " {} Approve {} ({}) ",
+        sym.shield,
+        sanitize_terminal_text(&req.binding.tool_id),
+        sanitize_terminal_text(&req.approval_id)
+    );
+    let title_clipped = clip_to_cols(&title_raw, width.saturating_sub(lead_w + right_w));
+    let title_w = UnicodeWidthStr::width(title_clipped.as_str());
+    let fill_top = width.saturating_sub(lead_w + title_w + right_w);
+
+    let mut rows = vec![Line::from(vec![
+        Span::styled(lead, border_style),
+        Span::styled(title_clipped, title_style),
+        Span::styled(
+            format!("{}{}", box_g.horizontal.repeat(fill_top), box_g.top_right),
+            border_style,
+        ),
+    ])];
+
+    let boxed_row = |content: &str, style: Style| -> Line<'static> {
+        let clipped = clip_to_cols(content, inner);
+        let cw = UnicodeWidthStr::width(clipped.as_str());
+        let pad = " ".repeat(inner.saturating_sub(cw));
+        Line::from(vec![
+            Span::styled(format!("{} ", box_g.vertical), border_style),
+            Span::styled(format!("{clipped}{pad}"), style),
+            Span::styled(format!(" {}", box_g.vertical), border_style),
+        ])
+    };
+
+    // Accented summary & binding details
+    rows.push(boxed_row(
+        &sanitize_terminal_text(&req.summary),
+        accent_style,
+    ));
+
+    let caps_summary = if req.requested_capabilities.is_empty() {
+        "none".to_owned()
+    } else {
+        req.requested_capabilities
+            .iter()
+            .map(|c| sanitize_terminal_text(&format!("{c:?}")))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    rows.push(boxed_row(
+        &format!("Capabilities: {caps_summary}"),
+        cap_style,
+    ));
+    rows.push(boxed_row(
+        &format!(
+            "Severity: {:?} · Lease: {} · Policy: {} · Cap: {}",
+            req.severity,
+            req.binding.lease_epoch.as_u64(),
+            req.binding.policy_epoch.as_u64(),
+            req.binding.capability_epoch.as_u64()
+        ),
+        muted_style,
+    ));
+
+    // Cursor choice rows (`❯ Allow once` / `  Allow for session` / `  Deny`)
+    let choices = [
+        (ApprovalModalSelection::ApproveOnce, "Allow once", false),
+        (
+            ApprovalModalSelection::ApproveForScope,
+            "Allow for session",
+            false,
+        ),
+        (ApprovalModalSelection::Deny, "Deny", true),
+    ];
+    for (choice_id, label, is_deny) in choices {
+        if modal.selected == choice_id {
+            let tone = if is_deny {
+                Style::default()
+                    .fg(theme.error.to_ratatui())
+                    .bg(term_bg)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                title_style
+            };
+            rows.push(boxed_row(&format!("{} {label}", sym.nav_cursor), tone));
+        } else {
+            rows.push(boxed_row(&format!("  {label}"), text_style));
+        }
+    }
+
+    // Divider `├───────┤` (`approval-dialog.ts` line 104)
+    rows.push(Line::from(Span::styled(
+        format!(
+            "{}{}{}",
+            box_g.tee_right,
+            box_g.horizontal.repeat(width.saturating_sub(2)),
+            box_g.tee_left
+        ),
+        border_style,
+    )));
+
+    // Key hints footer
+    rows.push(boxed_row(
+        "↑/↓ choose · enter select · y approve · esc deny",
+        dim_style,
+    ));
+
+    // Bottom border `╰───────╯`
+    rows.push(Line::from(Span::styled(
+        format!(
+            "{}{}{}",
+            box_g.bottom_left,
+            box_g.horizontal.repeat(width.saturating_sub(2)),
+            box_g.bottom_right
+        ),
+        border_style,
+    )));
+
+    rows
+}
+
+fn wrap_plain_text(line: &str, max_cols: usize) -> Vec<String> {
+    let limit = max_cols.max(1);
+    if line.is_empty() {
+        return vec![String::new()];
+    }
+    let mut rows = Vec::new();
+    let mut cur = String::new();
+    let mut cur_w = 0usize;
+
+    for ch in line.chars() {
+        let w = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if cur_w + w > limit && !cur.is_empty() {
+            rows.push(std::mem::take(&mut cur));
+            cur_w = 0;
+        }
+        cur.push(ch);
+        cur_w += w;
+    }
+    rows.push(cur);
+    rows
+}
+
+fn clip_to_cols(text: &str, max_cols: usize) -> String {
+    let mut out = String::new();
+    let mut used = 0usize;
+    for ch in text.chars() {
+        let w = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if used + w > max_cols {
+            break;
+        }
+        out.push(ch);
+        used += w;
+    }
+    out
+}
+
+// ============================================================================
+// Phase 2 Contract Renderer (preserves untouched `TuiAppState::new()` snapshots)
+// ============================================================================
+
+fn render_phase2_contract_frame(frame: &mut Frame<'_>, state: &TuiAppState) {
     let area = frame.area();
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Min(5), Constraint::Length(3)])
         .split(area);
 
-    render_transcript(frame, chunks[0], state);
-    render_dock(frame, chunks[1], state);
+    render_phase2_transcript(frame, chunks[0], state);
+    render_phase2_dock(frame, chunks[1], state);
 
     if state.approval_modal.is_some() {
         let modal_rect = centered_rect(80, 60, area);
-        render_approval_modal(frame, modal_rect, state);
+        render_phase2_approval_modal(frame, modal_rect, state);
     }
 }
 
-fn render_transcript(frame: &mut Frame<'_>, area: Rect, state: &TuiAppState) {
+fn render_phase2_transcript(frame: &mut Frame<'_>, area: Rect, state: &TuiAppState) {
     let mut lines: Vec<Line<'static>> = Vec::new();
 
     if state.transcript.is_empty() {
@@ -59,7 +1151,11 @@ fn render_transcript(frame: &mut Frame<'_>, area: Rect, state: &TuiAppState) {
                 completed,
                 ..
             } => {
-                let badge = if *completed { "Assistant" } else { "Assistant..." };
+                let badge = if *completed {
+                    "Assistant"
+                } else {
+                    "Assistant..."
+                };
                 lines.push(Line::from(vec![
                     Span::styled(
                         format!("{badge} ({turn_id}): "),
@@ -146,7 +1242,7 @@ fn render_transcript(frame: &mut Frame<'_>, area: Rect, state: &TuiAppState) {
     frame.render_widget(widget, area);
 }
 
-fn render_dock(frame: &mut Frame<'_>, area: Rect, state: &TuiAppState) {
+fn render_phase2_dock(frame: &mut Frame<'_>, area: Rect, state: &TuiAppState) {
     let session = state
         .dock
         .session_id
@@ -181,15 +1277,11 @@ fn render_dock(frame: &mut Frame<'_>, area: Rect, state: &TuiAppState) {
         )),
     ]);
 
-    let dock = Paragraph::new(dock_line).block(
-        Block::default()
-            .title(" Dock ")
-            .borders(Borders::ALL),
-    );
+    let dock = Paragraph::new(dock_line).block(Block::default().title(" Dock ").borders(Borders::ALL));
     frame.render_widget(dock, area);
 }
 
-fn render_approval_modal(frame: &mut Frame<'_>, area: Rect, state: &TuiAppState) {
+fn render_phase2_approval_modal(frame: &mut Frame<'_>, area: Rect, state: &TuiAppState) {
     let Some(modal) = &state.approval_modal else {
         return;
     };
@@ -294,15 +1386,33 @@ pub fn render_to_test_buffer(state: &TuiAppState, width: u16, height: u16) -> Bu
     terminal.backend().buffer().clone()
 }
 
-/// Convert a rendered `ratatui::buffer::Buffer` into a line-delimited plain string snapshot.
+/// Deterministically render [`TuiAppState`] using the 1:1 `oh-my-soup` `AppFrame` onto an
+/// in-memory `ratatui::backend::TestBackend`.
+pub fn render_oh_my_soup_to_test_buffer(state: &TuiAppState, width: u16, height: u16) -> Buffer {
+    let backend = TestBackend::new(width, height);
+    let mut terminal = Terminal::new(backend).expect("in-memory TestBackend never fails");
+    terminal
+        .draw(|frame| render_oh_my_soup_frame(frame, state))
+        .expect("in-memory draw never fails");
+    terminal.backend().buffer().clone()
+}
+
+/// Convert a rendered `ratatui::buffer::Buffer` into a line-delimited plain string snapshot,
+/// stepping cleanly past trailing reset cells of multi-width Unicode graphemes.
 pub fn buffer_to_string(buf: &Buffer) -> String {
     let area = buf.area;
     let mut lines = Vec::with_capacity(area.height as usize);
     for y in 0..area.height {
         let mut row = String::with_capacity(area.width as usize);
-        for x in 0..area.width {
+        let mut x = 0u16;
+        while x < area.width {
             if let Some(cell) = buf.cell((x, y)) {
-                row.push_str(cell.symbol());
+                let sym = cell.symbol();
+                row.push_str(sym);
+                let step = (UnicodeWidthStr::width(sym).max(1)) as u16;
+                x = x.saturating_add(step);
+            } else {
+                x += 1;
             }
         }
         lines.push(row.trim_end().to_owned());

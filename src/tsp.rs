@@ -269,6 +269,22 @@ fn contains_unsafe_raw_control(s: &str) -> bool {
     })
 }
 
+/// Stateless Tern Surface Protocol (TSP) APC framing codec namespace.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TspCodec;
+
+impl TspCodec {
+    /// Encode a [`TspFrame`] into a sanitized PTY APC string using [`TSP_DEFAULT_APC_LIMIT`].
+    pub fn encode(frame: &TspFrame) -> Result<String, TspError> {
+        encode_tsp_frame(frame)
+    }
+
+    /// Decode a single PTY APC TSP string using [`TSP_DEFAULT_APC_LIMIT`].
+    pub fn decode(raw: &str) -> Result<TspFrame, TspError> {
+        decode_tsp_frame(raw)
+    }
+}
+
 /// Encode a [`TspFrame`] into a sanitized PTY APC frame using [`TSP_DEFAULT_APC_LIMIT`].
 pub fn encode_tsp_frame(frame: &TspFrame) -> Result<String, TspError> {
     encode_tsp_frame_with_limit(frame, TSP_DEFAULT_APC_LIMIT)
