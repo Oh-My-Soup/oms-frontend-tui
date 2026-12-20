@@ -290,6 +290,20 @@ impl TuiAppState {
         });
     }
 
+    /// Record a sanitized inline notice in the transcript.
+    pub fn push_notice(
+        &mut self,
+        level: NoticeLevel,
+        code: impl AsRef<str>,
+        message: impl AsRef<str>,
+    ) {
+        self.transcript.push(TranscriptEntry::Notice {
+            level,
+            code: sanitize_terminal_text(code.as_ref()),
+            message: sanitize_terminal_text(message.as_ref()),
+        });
+    }
+
     /// Append or record a sanitized thinking delta for an assistant `turn_id`.
     pub fn push_assistant_thinking(
         &mut self,
@@ -475,7 +489,19 @@ impl TuiAppState {
                 });
                 SlashCommandEffect::Handled
             }
-            "/status" | "/session" | "/tools" | "/plan" | "/goal" | "/compact" => {
+            "/status"
+            | "/session"
+            | "/tools"
+            | "/plan"
+            | "/goal"
+            | "/compact"
+            | "/provider"
+            | "/providers"
+            | "/memory"
+            | "/beads"
+            | "/board"
+            | "/mode"
+            | "/doctor" => {
                 let info = format!(
                     "{cmd} · session={:?} · branch={:?} · lease={:?} · status={}",
                     self.dock.session_id,
@@ -492,6 +518,32 @@ impl TuiAppState {
             }
             _ => SlashCommandEffect::NotASlashCommand,
         }
+    }
+
+    /// Returns `true` when `raw` is a slash command that a live runtime worker can
+    /// handle (such as `/model`, `/provider`, `/tools`, `/memory`, `/beads`, `/doctor`).
+    pub fn is_runtime_handled_slash_command(raw: &str) -> bool {
+        let trimmed = raw.trim();
+        let Some(cmd) = trimmed.split_whitespace().next() else {
+            return false;
+        };
+        matches!(
+            cmd.to_ascii_lowercase().as_str(),
+            "/model"
+                | "/provider"
+                | "/providers"
+                | "/tools"
+                | "/memory"
+                | "/beads"
+                | "/board"
+                | "/mode"
+                | "/plan"
+                | "/goal"
+                | "/compact"
+                | "/doctor"
+                | "/status"
+                | "/session"
+        )
     }
 
     /// Apply a single [`EngineEvent`] from the OMS runtime to the reactive TUI state.

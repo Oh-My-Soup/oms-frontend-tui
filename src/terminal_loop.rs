@@ -2,9 +2,13 @@
 //! driving 30–60 FPS `oh-my-soup` rendering, `/` slash-command completion, background
 //! prompt submission, and `R16`-isolated physical keyboard approval resolution.
 
-use crate::app::{ApprovalModalSelection, SlashCommandEffect, TuiAppState, UiChromeConfig};
+use crate::app::{
+    ApprovalModalSelection, NoticeLevel, SlashCommandEffect, TuiAppState, UiChromeConfig,
+};
 use crate::approval::{ApprovalChannelError, ApprovalChoice, TrustedApprovalDriver};
 use crate::render::render_oh_my_soup_frame;
+use crate::theme::ThinkingEffort;
+use crate::tsp::sanitize_terminal_text;
 use crossterm::cursor::Show;
 use crossterm::event::{
     self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers,
@@ -84,6 +88,8 @@ pub enum KeyDispatchOutcome {
     None,
     /// User submitted a prompt string (`PromptSubmit(String)`).
     PromptSubmit(String),
+    /// User invoked a slash command delegated to the live runtime worker.
+    RuntimeCommand(String),
     /// Operator answered the active approval dialog from the physical keyboard (`R16`).
     TrustedApproval {
         approval_id: String,
@@ -95,6 +101,14 @@ pub enum KeyDispatchOutcome {
 
 /// Translate a physical [`KeyEvent`] into [`TuiAppState`] mutations and [`KeyDispatchOutcome`]s.
 pub fn dispatch_terminal_key(state: &mut TuiAppState, key: KeyEvent) -> KeyDispatchOutcome {
+    dispatch_terminal_key_inner(state, key, false)
+}
+
+fn dispatch_terminal_key_inner(
+    state: &mut TuiAppState,
+    key: KeyEvent,
+    delegate_runtime_slash: bool,
+) -> KeyDispatchOutcome {
     if key.kind == KeyEventKind::Release {
         return KeyDispatchOutcome::None;
     }
@@ -210,7 +224,7 @@ pub fn dispatch_terminal_key(state: &mut TuiAppState, key: KeyEvent) -> KeyDispa
             }
             KeyCode::Enter if !shift && !alt => {
                 if let Some(resolved) = state.composer.popup_enter_accept() {
-                    return apply_submitted_text(state, resolved);
+                    return apply_submitted_text(state, resolved, delegate_runtime_slash);
                 }
                 return KeyDispatchOutcome::None;
             }
@@ -229,7 +243,7 @@ pub fn dispatch_terminal_key(state: &mut TuiAppState, key: KeyEvent) -> KeyDispa
             if submitted.trim().is_empty() {
                 KeyDispatchOutcome::None
             } else {
-                apply_submitted_text(state, submitted)
+                apply_submitted_text(state, submitted, delegate_runtime_slash)
             }
         }
         KeyCode::Backspace => {
@@ -288,8 +302,46 @@ pub fn dispatch_terminal_key(state: &mut TuiAppState, key: KeyEvent) -> KeyDispa
     }
 }
 
-fn apply_submitted_text(state: &mut TuiAppState, raw: String) -> KeyDispatchOutcome {
-    if raw.trim().starts_with('/') {
+fn apply_submitted_text(
+    state: &mut TuiAppState,
+    raw: String,
+    delegate_runtime_slash: bool,
+) -> KeyDispatchOutcome {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('/') {
+        if delegate_runtime_slash {
+            if TuiAppState::is_runtime_handled_slash_command(trimmed) {
+                state.scroll_offset = 0;
+                return KeyDispatchOutcome::RuntimeCommand(trimmed.to_owned());
+            }
+            // Also notify runtime on `/theme` and `/shape` after applying locally so user
+            // preferences can be persisted cleanly.
+            let cmd = trimmed
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let effect = state.execute_slash_command(&raw);
+            return match effect {
+                SlashCommandEffect::Quit => KeyDispatchOutcome::Quit,
+                SlashCommandEffect::Handled => {
+                    if matches!(cmd.as_str(), "/theme" | "/shape") {
+                        KeyDispatchOutcome::RuntimeCommand(format!(
+                            "__pref:{}:{}",
+                            state.chrome.theme_name,
+                            state.chrome.composer_shape.as_str()
+                        ))
+                    } else {
+                        KeyDispatchOutcome::None
+                    }
+                }
+                SlashCommandEffect::NotASlashCommand => {
+                    state.push_user_message(&raw);
+                    state.scroll_offset = 0;
+                    KeyDispatchOutcome::PromptSubmit(raw)
+                }
+            };
+        }
         match state.execute_slash_command(&raw) {
             SlashCommandEffect::Quit => return KeyDispatchOutcome::Quit,
             SlashCommandEffect::Handled => return KeyDispatchOutcome::None,
@@ -317,6 +369,19 @@ pub enum InteractiveRuntimeUpdate {
         tok_per_sec: Option<f64>,
         context_used_tokens: Option<u64>,
     },
+    /// Live powerline chrome update (e.g., after `/model`, `/provider`, or `/mode`).
+    ChromeUpdate {
+        model_label: Option<String>,
+        thinking_effort: Option<ThinkingEffort>,
+        context_window_tokens: Option<u64>,
+        status_label: Option<String>,
+    },
+    /// Inline sanitized notice card rendered in the transcript.
+    Notice {
+        level: NoticeLevel,
+        code: String,
+        message: String,
+    },
 }
 
 /// Interactive terminal controller binding `TuiAppState`, `TrustedApprovalDriver` (`R16`),
@@ -326,6 +391,7 @@ pub struct InteractiveTuiSession {
     approval_driver: TrustedApprovalDriver,
     update_rx: mpsc::Receiver<InteractiveRuntimeUpdate>,
     prompt_tx: mpsc::Sender<String>,
+    runtime_command_tx: Option<mpsc::Sender<String>>,
     frame_interval: Duration,
 }
 
@@ -351,8 +417,16 @@ impl InteractiveTuiSession {
             approval_driver,
             update_rx,
             prompt_tx,
+            runtime_command_tx: None,
             frame_interval: Duration::from_millis(16), // ~60 FPS
         }
+    }
+
+    /// Attach a channel receiving runtime-handled slash commands (`/model`, `/provider`,
+    /// `/tools`, `/memory`, `/beads`, `/board`, `/mode`, `/doctor`, etc.).
+    pub fn with_runtime_command_tx(mut self, tx: mpsc::Sender<String>) -> Self {
+        self.runtime_command_tx = Some(tx);
+        self
     }
 
     /// Override the target frame interval (defaults to 16ms / ~60 FPS).
@@ -396,6 +470,32 @@ impl InteractiveTuiSession {
                         self.state.chrome.context_used_tokens = used;
                     }
                 }
+                InteractiveRuntimeUpdate::ChromeUpdate {
+                    model_label,
+                    thinking_effort,
+                    context_window_tokens,
+                    status_label,
+                } => {
+                    if let Some(lbl) = model_label {
+                        self.state.chrome.model_label = sanitize_terminal_text(&lbl);
+                    }
+                    if let Some(effort) = thinking_effort {
+                        self.state.chrome.thinking_effort = effort;
+                    }
+                    if let Some(ctx) = context_window_tokens {
+                        self.state.chrome.context_window_tokens = ctx;
+                    }
+                    if let Some(status) = status_label {
+                        self.state.dock.status_label = sanitize_terminal_text(&status);
+                    }
+                }
+                InteractiveRuntimeUpdate::Notice {
+                    level,
+                    code,
+                    message,
+                } => {
+                    self.state.push_notice(level, code, message);
+                }
             }
         }
     }
@@ -406,7 +506,8 @@ impl InteractiveTuiSession {
         &mut self,
         key: KeyEvent,
     ) -> Result<bool, InteractiveSessionError> {
-        match dispatch_terminal_key(&mut self.state, key) {
+        let has_runtime_cmd = self.runtime_command_tx.is_some();
+        match dispatch_terminal_key_inner(&mut self.state, key, has_runtime_cmd) {
             KeyDispatchOutcome::None => Ok(false),
             KeyDispatchOutcome::Quit => Ok(true),
             KeyDispatchOutcome::PromptSubmit(prompt) => {
@@ -414,6 +515,12 @@ impl InteractiveTuiSession {
                     .send(prompt)
                     .await
                     .map_err(|_| InteractiveSessionError::PromptChannelClosed)?;
+                Ok(false)
+            }
+            KeyDispatchOutcome::RuntimeCommand(cmd) => {
+                if let Some(tx) = &self.runtime_command_tx {
+                    let _ = tx.send(cmd).await;
+                }
                 Ok(false)
             }
             KeyDispatchOutcome::TrustedApproval {
