@@ -8,7 +8,8 @@ use crate::tsp::sanitize_terminal_text;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use serde::{Deserialize, Serialize};
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
 /// All 8 built-in `oh-my-soup` composer shapes (`packages/coding-agent/src/ui/styles/composer/shapes.ts`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
@@ -292,6 +293,7 @@ pub struct ComposerEditor {
     cursor_byte: usize,
     history: Vec<String>,
     history_index: Option<usize>,
+    saved_draft: Option<(String, usize)>,
     popup_selected: usize,
     popup_dismissed: bool,
 }
@@ -314,7 +316,7 @@ impl ComposerEditor {
 
     /// Current byte offset of the caret within `text()`.
     pub fn cursor_byte(&self) -> usize {
-        self.cursor_byte.min(self.text.len())
+        self.clamped_grapheme_boundary(self.cursor_byte)
     }
 
     /// Currently highlighted index inside the slash-command popup.
@@ -338,7 +340,7 @@ impl ComposerEditor {
         self.cursor_byte = self.text.len();
         self.popup_selected = 0;
         self.popup_dismissed = false;
-        self.history_index = None;
+        self.detach_history();
     }
 
     /// Clear the current draft text and close any active popup.
@@ -347,106 +349,173 @@ impl ComposerEditor {
         self.cursor_byte = 0;
         self.popup_selected = 0;
         self.popup_dismissed = false;
-        self.history_index = None;
+        self.detach_history();
     }
 
     /// Insert a single Unicode scalar at the cursor position.
     pub fn insert_char(&mut self, ch: char) {
-        let idx = self.clamped_char_boundary(self.cursor_byte);
+        let idx = self.clamped_grapheme_boundary(self.cursor_byte);
         self.text.insert(idx, ch);
         self.cursor_byte = idx + ch.len_utf8();
         self.popup_selected = 0;
         self.popup_dismissed = false;
+        self.detach_history();
     }
 
     /// Insert a UTF-8 string slice at the cursor position.
     pub fn insert_str(&mut self, s: &str) {
-        let idx = self.clamped_char_boundary(self.cursor_byte);
+        let idx = self.clamped_grapheme_boundary(self.cursor_byte);
         self.text.insert_str(idx, s);
         self.cursor_byte = idx + s.len();
         self.popup_selected = 0;
         self.popup_dismissed = false;
+        self.detach_history();
     }
 
-    /// Insert a newline (`\n`) at the cursor position (`Shift+Enter` / `Alt+Enter`).
+    /// Insert a newline (`\n`) at the cursor position (`Shift+Enter` / `Alt+Enter` / `Ctrl+J`).
     pub fn insert_newline(&mut self) {
         self.insert_char('\n');
     }
 
-    /// Delete the character immediately before the cursor (`Backspace`).
+    /// Delete the extended grapheme cluster immediately before the cursor (`Backspace` / `Ctrl+H`).
     pub fn backspace(&mut self) {
-        let idx = self.clamped_char_boundary(self.cursor_byte);
+        let idx = self.clamped_grapheme_boundary(self.cursor_byte);
         if idx == 0 {
             return;
         }
-        if let Some((prev_idx, _)) = self.text[..idx].char_indices().next_back() {
-            self.text.remove(prev_idx);
+        if let Some((prev_idx, _)) = self.text[..idx].grapheme_indices(true).next_back() {
+            self.text.drain(prev_idx..idx);
             self.cursor_byte = prev_idx;
             self.popup_selected = 0;
             self.popup_dismissed = false;
+            self.detach_history();
         }
     }
 
-    /// Delete the character under the cursor (`Delete` / `Ctrl+D`).
+    /// Delete the extended grapheme cluster under the cursor (`Delete` / `Ctrl+D`).
     pub fn delete_char(&mut self) {
-        let idx = self.clamped_char_boundary(self.cursor_byte);
-        if idx < self.text.len() {
-            self.text.remove(idx);
+        let idx = self.clamped_grapheme_boundary(self.cursor_byte);
+        if let Some((_, grapheme)) = self.text[idx..].grapheme_indices(true).next() {
+            let end = idx + grapheme.len();
+            self.text.drain(idx..end);
+            self.cursor_byte = idx;
             self.popup_selected = 0;
+            self.detach_history();
         }
     }
 
-    /// Move the cursor left by one scalar.
-    pub fn move_left(&mut self) {
-        let idx = self.clamped_char_boundary(self.cursor_byte);
+    /// Delete the preceding word (or newline) before the cursor using Unicode grapheme clusters
+    /// (`Ctrl+W` / `Ctrl+Backspace` / `Alt+Backspace`).
+    pub fn delete_word_backward(&mut self) {
+        let idx = self.clamped_grapheme_boundary(self.cursor_byte);
         if idx == 0 {
             return;
         }
-        if let Some((prev_idx, _)) = self.text[..idx].char_indices().next_back() {
+        let graphemes: Vec<(usize, &str)> = self.text[..idx].grapheme_indices(true).collect();
+        let mut pos = graphemes.len();
+        if pos > 0 && is_newline_grapheme(graphemes[pos - 1].1) {
+            pos -= 1;
+        } else {
+            while pos > 0 && is_inline_whitespace(graphemes[pos - 1].1) {
+                pos -= 1;
+            }
+            while pos > 0
+                && !is_newline_grapheme(graphemes[pos - 1].1)
+                && !is_inline_whitespace(graphemes[pos - 1].1)
+            {
+                pos -= 1;
+            }
+        }
+        let start = graphemes.get(pos).map_or(idx, |(byte_off, _)| *byte_off);
+        if start < idx {
+            self.text.drain(start..idx);
+            self.cursor_byte = start;
+            self.popup_selected = 0;
+            self.popup_dismissed = false;
+            self.detach_history();
+        }
+    }
+
+    /// Kill from the cursor to the end of the current line (or join with the next line if already
+    /// positioned on a newline), matching readline `Ctrl+K`.
+    pub fn kill_to_end(&mut self) {
+        let idx = self.clamped_grapheme_boundary(self.cursor_byte);
+        if idx >= self.text.len() {
+            return;
+        }
+        let end = if self.text[idx..].starts_with('\n') {
+            idx + 1
+        } else {
+            self.text[idx..]
+                .find('\n')
+                .map_or(self.text.len(), |rel| idx + rel)
+        };
+        if end > idx {
+            self.text.drain(idx..end);
+            self.cursor_byte = idx;
+            self.popup_selected = 0;
+            self.popup_dismissed = false;
+            self.detach_history();
+        }
+    }
+
+    /// Move the cursor left by one extended grapheme cluster.
+    pub fn move_left(&mut self) {
+        let idx = self.clamped_grapheme_boundary(self.cursor_byte);
+        if idx == 0 {
+            return;
+        }
+        if let Some((prev_idx, _)) = self.text[..idx].grapheme_indices(true).next_back() {
             self.cursor_byte = prev_idx;
         }
     }
 
-    /// Move the cursor right by one scalar.
+    /// Move the cursor right by one extended grapheme cluster.
     pub fn move_right(&mut self) {
-        let idx = self.clamped_char_boundary(self.cursor_byte);
-        if let Some(ch) = self.text[idx..].chars().next() {
-            self.cursor_byte = idx + ch.len_utf8();
+        let idx = self.clamped_grapheme_boundary(self.cursor_byte);
+        if let Some((_, grapheme)) = self.text[idx..].grapheme_indices(true).next() {
+            self.cursor_byte = idx + grapheme.len();
         }
     }
 
     /// Move the cursor to the start of the current line.
     pub fn move_home(&mut self) {
-        let idx = self.clamped_char_boundary(self.cursor_byte);
+        let idx = self.clamped_grapheme_boundary(self.cursor_byte);
         let line_start = self.text[..idx].rfind('\n').map_or(0, |p| p + 1);
         self.cursor_byte = line_start;
     }
 
     /// Move the cursor to the end of the current line.
     pub fn move_end(&mut self) {
-        let idx = self.clamped_char_boundary(self.cursor_byte);
+        let idx = self.clamped_grapheme_boundary(self.cursor_byte);
         let line_end = self.text[idx..]
             .find('\n')
             .map_or(self.text.len(), |rel| idx + rel);
         self.cursor_byte = line_end;
     }
 
-    /// Navigate backward in submitted prompt history.
+    /// Navigate backward in submitted prompt history, preserving any unsent draft on first entry.
     pub fn history_prev(&mut self) {
         if self.history.is_empty() {
             return;
         }
         let next_idx = match self.history_index {
-            None => self.history.len() - 1,
+            None => {
+                self.saved_draft = Some((self.text.clone(), self.cursor_byte()));
+                self.history.len() - 1
+            }
             Some(0) => 0,
             Some(i) => i - 1,
         };
         self.history_index = Some(next_idx);
         self.text = self.history[next_idx].clone();
         self.cursor_byte = self.text.len();
+        self.popup_selected = 0;
+        self.popup_dismissed = false;
     }
 
-    /// Navigate forward in submitted prompt history.
+    /// Navigate forward in submitted prompt history, restoring the saved draft when walking
+    /// past the newest history entry.
     pub fn history_next(&mut self) {
         let Some(curr) = self.history_index else {
             return;
@@ -458,9 +527,16 @@ impl ComposerEditor {
             self.cursor_byte = self.text.len();
         } else {
             self.history_index = None;
-            self.text.clear();
-            self.cursor_byte = 0;
+            if let Some((draft, cursor)) = self.saved_draft.take() {
+                self.text = draft;
+                self.cursor_byte = self.clamped_grapheme_boundary(cursor);
+            } else {
+                self.text.clear();
+                self.cursor_byte = 0;
+            }
         }
+        self.popup_selected = 0;
+        self.popup_dismissed = false;
     }
 
     /// Consume and clear the current draft, recording non-empty text in history.
@@ -581,6 +657,7 @@ impl ComposerEditor {
         self.text = entry.completion.clone();
         self.cursor_byte = self.text.len();
         self.popup_selected = 0;
+        self.detach_history();
         true
     }
 
@@ -598,6 +675,7 @@ impl ComposerEditor {
             self.text = entry.completion.clone();
             self.cursor_byte = self.text.len();
             self.popup_selected = 0;
+            self.detach_history();
             None
         } else {
             let cmd = entry.completion.clone();
@@ -607,13 +685,40 @@ impl ComposerEditor {
         }
     }
 
-    fn clamped_char_boundary(&self, mut idx: usize) -> usize {
-        idx = idx.min(self.text.len());
-        while idx > 0 && !self.text.is_char_boundary(idx) {
-            idx -= 1;
-        }
-        idx
+    fn detach_history(&mut self) {
+        self.history_index = None;
+        self.saved_draft = None;
     }
+
+    fn clamped_grapheme_boundary(&self, idx: usize) -> usize {
+        let clamped = idx.min(self.text.len());
+        if clamped == 0 || clamped == self.text.len() {
+            return clamped;
+        }
+        let mut last = 0usize;
+        for (start, _) in self.text.grapheme_indices(true) {
+            if start > clamped {
+                break;
+            }
+            last = start;
+            if start == clamped {
+                return start;
+            }
+        }
+        last
+    }
+}
+
+fn is_newline_grapheme(g: &str) -> bool {
+    g == "\n" || g == "\r\n" || g == "\r"
+}
+
+fn is_inline_whitespace(g: &str) -> bool {
+    !is_newline_grapheme(g) && g.chars().all(char::is_whitespace)
+}
+
+fn grapheme_width(g: &str) -> usize {
+    UnicodeWidthStr::width(g)
 }
 
 /// Rendered composer lines plus optional `(col, row)` caret offset relative to the composer area.
@@ -624,7 +729,7 @@ pub struct RenderedComposer {
 }
 
 /// Render the active composer shape (`Box`, `Band`, `Claude`, `Pi`, `Borderless`, `Rule`, `Field`, `Rail`)
-/// along with its attached status bar and wrapped multi-line draft.
+/// along with its attached status bar and wrapped multi-line draft without height clipping.
 pub fn render_composer(
     theme: &OmsTheme,
     shape: ComposerShapeId,
@@ -632,7 +737,24 @@ pub fn render_composer(
     status_input: &StatusBarInput<'_>,
     width: usize,
 ) -> RenderedComposer {
-    if width < 6 {
+    render_composer_in_height(theme, shape, editor, status_input, width, None)
+}
+
+/// Render the active composer shape constrained to an optional `max_height` viewport.
+///
+/// Separates fixed top chrome lines, a caret-tracking scrollable window of wrapped draft body
+/// rows, and fixed bottom chrome lines so tall multi-line drafts ALWAYS keep top/bottom chrome
+/// visible and scroll the draft viewport to keep the caret visible with an accurately translated
+/// `cursor_pos`.
+pub fn render_composer_in_height(
+    theme: &OmsTheme,
+    shape: ComposerShapeId,
+    editor: &ComposerEditor,
+    status_input: &StatusBarInput<'_>,
+    width: usize,
+    max_height: Option<usize>,
+) -> RenderedComposer {
+    if width < 6 || max_height == Some(0) {
         return RenderedComposer {
             lines: Vec::new(),
             cursor_pos: None,
@@ -680,9 +802,8 @@ pub fn render_composer(
     let (wrapped_rows, caret_row, caret_col) =
         wrap_editor_lines_with_cursor(&clean_text, clean_cursor_byte, content_width);
 
-    let mut lines: Vec<Line<'static>> = Vec::new();
-
-    // 1. Top chrome
+    // 1. Fixed top chrome lines
+    let mut top_lines: Vec<Line<'static>> = Vec::new();
     match shape {
         ComposerShapeId::Box => {
             let left_edge = format!("{}{}{}", box_g.top_left, box_g.horizontal, box_g.horizontal);
@@ -698,14 +819,14 @@ pub fn render_composer(
                 top_spans.push(Span::styled(box_g.horizontal.repeat(rem), border_style));
             }
             top_spans.push(Span::styled(right_edge, border_style));
-            lines.push(Line::from(top_spans));
+            top_lines.push(Line::from(top_spans));
         }
         ComposerShapeId::Band => {
             let status = render_status_bar(theme, &status_in, StatusAttachment::TopBand, width);
-            lines.push(Line::from(status.spans));
+            top_lines.push(Line::from(status.spans));
         }
         ComposerShapeId::Claude | ComposerShapeId::Rule => {
-            lines.push(render_top_rule_with_chip(
+            top_lines.push(render_top_rule_with_chip(
                 theme,
                 &status_in,
                 border_style,
@@ -713,7 +834,7 @@ pub fn render_composer(
             ));
         }
         ComposerShapeId::Pi => {
-            lines.push(Line::from(Span::styled(
+            top_lines.push(Line::from(Span::styled(
                 box_g.horizontal.repeat(width),
                 border_style,
             )));
@@ -721,19 +842,88 @@ pub fn render_composer(
         ComposerShapeId::Borderless | ComposerShapeId::Field | ComposerShapeId::Rail => {}
     }
 
-    let first_text_row_index = lines.len();
-    let total_rows = wrapped_rows.len();
+    // 2. Fixed bottom chrome lines
+    let mut bottom_lines: Vec<Line<'static>> = Vec::new();
+    match shape {
+        ComposerShapeId::Box | ComposerShapeId::Band => {}
+        ComposerShapeId::Claude => {
+            bottom_lines.push(Line::from(Span::styled(
+                box_g.horizontal.repeat(width),
+                border_style,
+            )));
+            let bottom = render_status_bar(theme, &status_in, StatusAttachment::BottomLeft, width);
+            bottom_lines.push(Line::from(bottom.spans));
+        }
+        ComposerShapeId::Pi => {
+            bottom_lines.push(Line::from(Span::styled(
+                box_g.horizontal.repeat(width),
+                border_style,
+            )));
+            let bottom = render_status_bar(theme, &status_in, StatusAttachment::BottomFull, width);
+            bottom_lines.push(Line::from(bottom.spans));
+        }
+        ComposerShapeId::Borderless => {
+            let bottom = render_status_bar(theme, &status_in, StatusAttachment::BottomFull, width);
+            bottom_lines.push(Line::from(bottom.spans));
+        }
+        ComposerShapeId::Rule => {
+            bottom_lines.push(Line::from(Span::styled(" ".repeat(width), text_style)));
+            let bottom = render_status_bar(theme, &status_in, StatusAttachment::BottomLeft, width);
+            bottom_lines.push(Line::from(bottom.spans));
+        }
+        ComposerShapeId::Field | ComposerShapeId::Rail => {
+            bottom_lines.push(Line::from(Span::styled(" ".repeat(width), text_style)));
+            let bottom = render_status_bar(theme, &status_in, StatusAttachment::BottomFull, width);
+            bottom_lines.push(Line::from(bottom.spans));
+        }
+    }
 
-    // 2. Content rows
-    for (idx, row_str) in wrapped_rows.into_iter().enumerate() {
-        let is_first = idx == 0;
-        let is_last = idx + 1 == total_rows;
-        let row_w = UnicodeWidthStr::width(row_str.as_str());
-        let pad = " ".repeat(content_width.saturating_sub(row_w));
+    // 3. Compute caret-tracking visible draft window inside available height budget
+    let (kept_top, kept_bottom, body_budget) = match max_height {
+        None => (top_lines, bottom_lines, wrapped_rows.len().max(1)),
+        Some(limit) => {
+            let full_chrome = top_lines.len() + bottom_lines.len();
+            if limit >= full_chrome + 1 {
+                (top_lines, bottom_lines, limit - full_chrome)
+            } else {
+                // Always keep at least 1 body row so the caret stays visible, then allocate
+                // remaining chrome budget to top chrome and bottom status bar.
+                let chrome_budget = limit.saturating_sub(1);
+                let keep_top_n = top_lines.len().min(chrome_budget);
+                let keep_bottom_n = bottom_lines.len().min(chrome_budget - keep_top_n);
+                let kept_top = top_lines.into_iter().take(keep_top_n).collect();
+                let drop_bottom = bottom_lines.len().saturating_sub(keep_bottom_n);
+                let kept_bottom = bottom_lines.into_iter().skip(drop_bottom).collect();
+                (kept_top, kept_bottom, 1)
+            }
+        }
+    };
+
+    let total_wrapped = wrapped_rows.len();
+    let visible_start = if total_wrapped <= body_budget || caret_row + 1 <= body_budget {
+        0
+    } else {
+        (caret_row + 1 - body_budget).min(total_wrapped - body_budget)
+    };
+    let visible_end = (visible_start + body_budget).min(total_wrapped);
+    let visible_slice = &wrapped_rows[visible_start..visible_end];
+    let visible_count = visible_slice.len();
+
+    let first_text_row_index = kept_top.len();
+    let mut lines: Vec<Line<'static>> =
+        Vec::with_capacity(kept_top.len() + visible_count + kept_bottom.len());
+    lines.extend(kept_top);
+
+    // 4. Render visible content rows
+    for (rel_idx, (row_str, row_w)) in visible_slice.iter().enumerate() {
+        let abs_idx = visible_start + rel_idx;
+        let is_first_prompt_row = abs_idx == 0;
+        let is_last_visible = rel_idx + 1 == visible_count;
+        let pad = " ".repeat(content_width.saturating_sub(*row_w));
 
         match shape {
             ComposerShapeId::Box => {
-                if is_last {
+                if is_last_visible {
                     // `shapes.ts` lines 234-239: merged bottom border `╰─ <text><pad> ─╯`
                     let left = format!("{}{} ", box_g.bottom_left, box_g.horizontal);
                     let right = format!(" {}{}", box_g.horizontal, box_g.bottom_right);
@@ -753,7 +943,7 @@ pub fn render_composer(
                 }
             }
             ComposerShapeId::Band => {
-                let gutter = if is_first {
+                let gutter = if is_first_prompt_row || rel_idx == 0 {
                     format!("{}{} ", box_g.bottom_left, box_g.horizontal)
                 } else {
                     "   ".to_owned()
@@ -764,7 +954,7 @@ pub fn render_composer(
                 ]));
             }
             ComposerShapeId::Claude | ComposerShapeId::Borderless | ComposerShapeId::Rule => {
-                let gutter = if is_first {
+                let gutter = if is_first_prompt_row || rel_idx == 0 {
                     format!("{} ", sym.nav_cursor)
                 } else {
                     "  ".to_owned()
@@ -801,43 +991,11 @@ pub fn render_composer(
         }
     }
 
-    // 3. Bottom chrome & optional bottom status bar
-    match shape {
-        ComposerShapeId::Box | ComposerShapeId::Band => {}
-        ComposerShapeId::Claude => {
-            lines.push(Line::from(Span::styled(
-                box_g.horizontal.repeat(width),
-                border_style,
-            )));
-            let bottom = render_status_bar(theme, &status_in, StatusAttachment::BottomLeft, width);
-            lines.push(Line::from(bottom.spans));
-        }
-        ComposerShapeId::Pi => {
-            lines.push(Line::from(Span::styled(
-                box_g.horizontal.repeat(width),
-                border_style,
-            )));
-            let bottom = render_status_bar(theme, &status_in, StatusAttachment::BottomFull, width);
-            lines.push(Line::from(bottom.spans));
-        }
-        ComposerShapeId::Borderless => {
-            let bottom = render_status_bar(theme, &status_in, StatusAttachment::BottomFull, width);
-            lines.push(Line::from(bottom.spans));
-        }
-        ComposerShapeId::Rule => {
-            lines.push(Line::from(Span::styled(" ".repeat(width), text_style)));
-            let bottom = render_status_bar(theme, &status_in, StatusAttachment::BottomLeft, width);
-            lines.push(Line::from(bottom.spans));
-        }
-        ComposerShapeId::Field | ComposerShapeId::Rail => {
-            lines.push(Line::from(Span::styled(" ".repeat(width), text_style)));
-            let bottom = render_status_bar(theme, &status_in, StatusAttachment::BottomFull, width);
-            lines.push(Line::from(bottom.spans));
-        }
-    }
+    lines.extend(kept_bottom);
 
     let cursor_x = (text_col_offset + caret_col).min(width.saturating_sub(1)) as u16;
-    let cursor_y = (first_text_row_index + caret_row) as u16;
+    let visible_caret_row = caret_row.saturating_sub(visible_start);
+    let cursor_y = (first_text_row_index + visible_caret_row) as u16;
 
     RenderedComposer {
         lines,
@@ -876,9 +1034,9 @@ fn wrap_editor_lines_with_cursor(
     text: &str,
     cursor_byte: usize,
     max_width: usize,
-) -> (Vec<String>, usize, usize) {
+) -> (Vec<(String, usize)>, usize, usize) {
     let width = max_width.max(1);
-    let mut rows: Vec<String> = Vec::new();
+    let mut rows: Vec<(String, usize)> = Vec::new();
     let mut current = String::new();
     let mut current_w = 0usize;
 
@@ -886,31 +1044,50 @@ fn wrap_editor_lines_with_cursor(
     let mut caret_col = 0usize;
     let mut caret_recorded = false;
 
-    for (byte_idx, ch) in text.char_indices() {
+    for (byte_idx, grapheme) in text.grapheme_indices(true) {
+        if is_newline_grapheme(grapheme) {
+            if !caret_recorded && byte_idx >= cursor_byte {
+                if current_w >= width && !current.is_empty() {
+                    rows.push((std::mem::take(&mut current), current_w));
+                    current_w = 0;
+                }
+                caret_row = rows.len();
+                caret_col = current_w;
+                caret_recorded = true;
+            }
+            rows.push((std::mem::take(&mut current), current_w));
+            current_w = 0;
+            continue;
+        }
+
+        let g_w = grapheme_width(grapheme);
+        // Perform soft-wrap check BEFORE recording the caret for this grapheme!
+        if current_w + g_w > width && !current.is_empty() {
+            rows.push((std::mem::take(&mut current), current_w));
+            current_w = 0;
+        }
+
         if !caret_recorded && byte_idx >= cursor_byte {
             caret_row = rows.len();
             caret_col = current_w;
             caret_recorded = true;
         }
-        if ch == '\n' {
-            rows.push(std::mem::take(&mut current));
-            current_w = 0;
-            continue;
-        }
-        let ch_w = UnicodeWidthChar::width(ch).unwrap_or(0);
-        if current_w + ch_w > width && !current.is_empty() {
-            rows.push(std::mem::take(&mut current));
-            current_w = 0;
-        }
-        current.push(ch);
-        current_w += ch_w;
+
+        current.push_str(grapheme);
+        current_w += g_w;
     }
 
     if !caret_recorded {
+        // When caret sits right after an exactly full visual row, open a real subsequent
+        // visual row `(row + 1, 0)` instead of clamping onto the preceding character/border.
+        if current_w >= width && !current.is_empty() {
+            rows.push((std::mem::take(&mut current), current_w));
+            current_w = 0;
+        }
         caret_row = rows.len();
         caret_col = current_w;
     }
-    rows.push(current);
+    rows.push((current, current_w));
 
     (rows, caret_row, caret_col)
 }
@@ -1040,12 +1217,12 @@ pub fn render_slash_popup(
 fn truncate_str(s: &str, max_cols: usize) -> String {
     let mut out = String::new();
     let mut used = 0usize;
-    for ch in s.chars() {
-        let w = UnicodeWidthChar::width(ch).unwrap_or(0);
+    for g in s.graphemes(true) {
+        let w = grapheme_width(g);
         if used + w > max_cols {
             break;
         }
-        out.push(ch);
+        out.push_str(g);
         used += w;
     }
     out

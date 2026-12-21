@@ -29,6 +29,29 @@ pub enum ApprovalChannelError {
     ChannelClosed,
 }
 
+/// Reason an active approval prompt was dismissed on the host terminal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApprovalDismissReason {
+    /// Operator submitted a matching trusted decision (`ApproveOnce`, `ApproveForScope`, or `Deny`).
+    Resolved,
+    /// Approval timed out and failed closed (`ApprovalDecision::Denied`).
+    Expired,
+    /// Approval request was cancelled (dropped or trusted input channel closed).
+    Cancelled,
+}
+
+/// Lifecycle notification pushed by [`TrustedTuiApprovalChannel`] to [`TrustedApprovalDriver`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ApprovalLifecycleEvent {
+    /// A new approval request requires operator confirmation on the host terminal.
+    Requested(ApprovalRequest),
+    /// Previously displayed approval request is no longer active and MUST be dismissed.
+    Dismissed {
+        approval_id: String,
+        reason: ApprovalDismissReason,
+    },
+}
+
 /// Operator approval choice entered via the trusted host terminal input driver.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ApprovalChoice {
@@ -95,19 +118,43 @@ impl UntrustedFrontendUiHandle {
 /// Must NEVER be handed to unprivileged UI components, themes, or extensions.
 pub struct TrustedApprovalDriver {
     decision_tx: mpsc::Sender<TrustedKeyDecision>,
-    prompt_rx: mpsc::Receiver<ApprovalRequest>,
+    lifecycle_rx: mpsc::UnboundedReceiver<ApprovalLifecycleEvent>,
     host_ui_rx: mpsc::Receiver<HostUiResponse>,
 }
 
 impl TrustedApprovalDriver {
-    /// Receive the next [`ApprovalRequest`] dispatched to the trusted approval prompt.
+    /// Receive the next [`ApprovalRequest`] dispatched to the trusted approval prompt,
+    /// skipping any intervening dismissal lifecycle notifications.
     pub async fn next_request(&mut self) -> Option<ApprovalRequest> {
-        self.prompt_rx.recv().await
+        loop {
+            match self.lifecycle_rx.recv().await {
+                Some(ApprovalLifecycleEvent::Requested(req)) => return Some(req),
+                Some(ApprovalLifecycleEvent::Dismissed { .. }) => continue,
+                None => return None,
+            }
+        }
     }
 
-    /// Poll without blocking for the next pending [`ApprovalRequest`] on the trusted prompt channel.
+    /// Poll without blocking for the next pending [`ApprovalRequest`] on the trusted prompt channel,
+    /// skipping any intervening dismissal lifecycle notifications.
     pub fn try_next_request(&mut self) -> Option<ApprovalRequest> {
-        self.prompt_rx.try_recv().ok()
+        loop {
+            match self.lifecycle_rx.try_recv() {
+                Ok(ApprovalLifecycleEvent::Requested(req)) => return Some(req),
+                Ok(ApprovalLifecycleEvent::Dismissed { .. }) => continue,
+                Err(_) => return None,
+            }
+        }
+    }
+
+    /// Receive the next [`ApprovalLifecycleEvent`] (`Requested` or `Dismissed`).
+    pub async fn next_lifecycle_event(&mut self) -> Option<ApprovalLifecycleEvent> {
+        self.lifecycle_rx.recv().await
+    }
+
+    /// Poll without blocking for the next [`ApprovalLifecycleEvent`] (`Requested` or `Dismissed`).
+    pub fn try_next_lifecycle_event(&mut self) -> Option<ApprovalLifecycleEvent> {
+        self.lifecycle_rx.try_recv().ok()
     }
 
     /// Receive the next ordinary non-security [`HostUiResponse`] from the frontend.
@@ -132,15 +179,38 @@ impl TrustedApprovalDriver {
             .await
             .map_err(|_| ApprovalChannelError::ChannelClosed)
     }
+
+    /// Non-blocking variant of [`Self::submit_trusted_key`].
+    ///
+    /// Returns `Ok(true)` if enqueued, `Ok(false)` if the decision buffer is currently full,
+    /// or `Err(ApprovalChannelError::ChannelClosed)` if the trusted channel is closed.
+    pub fn try_submit_trusted_key(
+        &self,
+        approval_id: impl Into<String>,
+        choice: ApprovalChoice,
+    ) -> Result<bool, ApprovalChannelError> {
+        let decision = TrustedKeyDecision {
+            approval_id: approval_id.into(),
+            choice,
+            decided_at_unix_ms: now_unix_ms(),
+            _token: TrustedInputToken(()),
+        };
+        match self.decision_tx.try_send(decision) {
+            Ok(()) => Ok(true),
+            Err(mpsc::error::TrySendError::Full(_)) => Ok(false),
+            Err(mpsc::error::TrySendError::Closed(_)) => Err(ApprovalChannelError::ChannelClosed),
+        }
+    }
 }
 
 /// Trusted TUI approval channel implementing [`oms_sdk::TrustedApprovalChannel`] (`R16`).
 ///
 /// Fails closed (returns [`ApprovalDecision::Denied`]) on timeout, closed trusted input
-/// channel, or mismatched approval IDs.
+/// channel, or mismatched approval IDs, and emits explicit [`ApprovalLifecycleEvent::Dismissed`]
+/// notifications whenever a request resolves, expires, or is cancelled.
 pub struct TrustedTuiApprovalChannel {
     decision_rx: Mutex<mpsc::Receiver<TrustedKeyDecision>>,
-    prompt_tx: mpsc::Sender<ApprovalRequest>,
+    lifecycle_tx: mpsc::UnboundedSender<ApprovalLifecycleEvent>,
     approval_timeout: Duration,
 }
 
@@ -155,17 +225,17 @@ impl TrustedTuiApprovalChannel {
     ) -> (Self, TrustedApprovalDriver, UntrustedFrontendUiHandle) {
         let cap = channel_capacity.max(1);
         let (decision_tx, decision_rx) = mpsc::channel(cap);
-        let (prompt_tx, prompt_rx) = mpsc::channel(cap);
+        let (lifecycle_tx, lifecycle_rx) = mpsc::unbounded_channel();
         let (host_ui_tx, host_ui_rx) = mpsc::channel(cap);
 
         let channel = Self {
             decision_rx: Mutex::new(decision_rx),
-            prompt_tx,
+            lifecycle_tx,
             approval_timeout,
         };
         let driver = TrustedApprovalDriver {
             decision_tx,
-            prompt_rx,
+            lifecycle_rx,
             host_ui_rx,
         };
         let untrusted_handle = UntrustedFrontendUiHandle { host_ui_tx };
@@ -173,11 +243,48 @@ impl TrustedTuiApprovalChannel {
     }
 }
 
+/// RAII drop guard guaranteeing every displayed approval request emits a matching
+/// [`ApprovalLifecycleEvent::Dismissed`] notification even when the future is cancelled/dropped.
+struct ApprovalLifecycleGuard<'a> {
+    tx: &'a mpsc::UnboundedSender<ApprovalLifecycleEvent>,
+    approval_id: String,
+    disarmed: bool,
+}
+
+impl<'a> ApprovalLifecycleGuard<'a> {
+    fn new(tx: &'a mpsc::UnboundedSender<ApprovalLifecycleEvent>, approval_id: String) -> Self {
+        Self {
+            tx,
+            approval_id,
+            disarmed: false,
+        }
+    }
+
+    fn dismiss(mut self, reason: ApprovalDismissReason) {
+        self.disarmed = true;
+        let _ = self.tx.send(ApprovalLifecycleEvent::Dismissed {
+            approval_id: std::mem::take(&mut self.approval_id),
+            reason,
+        });
+    }
+}
+
+impl Drop for ApprovalLifecycleGuard<'_> {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            let _ = self.tx.send(ApprovalLifecycleEvent::Dismissed {
+                approval_id: std::mem::take(&mut self.approval_id),
+                reason: ApprovalDismissReason::Cancelled,
+            });
+        }
+    }
+}
+
 #[async_trait]
 impl TrustedApprovalChannel for TrustedTuiApprovalChannel {
     async fn request_approval(&self, req: ApprovalRequest) -> Result<ApprovalDecision, SdkError> {
-        // Notify the trusted prompt presenter; if closed, fail closed immediately.
-        if self.prompt_tx.send(req.clone()).await.is_err() {
+        // Fail closed immediately if the trusted presenter has already been dropped.
+        if self.lifecycle_tx.is_closed() {
             return Ok(ApprovalDecision::Denied {
                 reason: "trusted approval presenter unavailable (fail-closed)".to_owned(),
                 hard_denial: false,
@@ -185,12 +292,30 @@ impl TrustedApprovalChannel for TrustedTuiApprovalChannel {
             });
         }
 
+        // Serialize active approval prompts so concurrent requests do not clobber each other
+        // and each request gets its full timeout once displayed to the operator.
         let mut rx = self.decision_rx.lock().await;
+
+        // Notify the trusted prompt presenter; if closed, fail closed immediately.
+        if self
+            .lifecycle_tx
+            .send(ApprovalLifecycleEvent::Requested(req.clone()))
+            .is_err()
+        {
+            return Ok(ApprovalDecision::Denied {
+                reason: "trusted approval presenter unavailable (fail-closed)".to_owned(),
+                hard_denial: false,
+                decided_at_unix_ms: now_unix_ms(),
+            });
+        }
+
+        let guard = ApprovalLifecycleGuard::new(&self.lifecycle_tx, req.approval_id.clone());
         let deadline = tokio::time::Instant::now() + self.approval_timeout;
 
         loop {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
+                guard.dismiss(ApprovalDismissReason::Expired);
                 return Ok(ApprovalDecision::Denied {
                     reason: "trusted approval timed out (fail-closed)".to_owned(),
                     hard_denial: false,
@@ -225,9 +350,11 @@ impl TrustedApprovalChannel for TrustedTuiApprovalChannel {
                             decided_at_unix_ms: key_decision.decided_at_unix_ms,
                         },
                     };
+                    guard.dismiss(ApprovalDismissReason::Resolved);
                     return Ok(decision);
                 }
                 Ok(None) => {
+                    guard.dismiss(ApprovalDismissReason::Cancelled);
                     return Ok(ApprovalDecision::Denied {
                         reason: "trusted approval input channel closed (fail-closed)".to_owned(),
                         hard_denial: false,
@@ -235,6 +362,7 @@ impl TrustedApprovalChannel for TrustedTuiApprovalChannel {
                     });
                 }
                 Err(_) => {
+                    guard.dismiss(ApprovalDismissReason::Expired);
                     return Ok(ApprovalDecision::Denied {
                         reason: "trusted approval timed out (fail-closed)".to_owned(),
                         hard_denial: false,

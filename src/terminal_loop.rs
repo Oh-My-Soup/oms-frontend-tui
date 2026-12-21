@@ -5,13 +5,18 @@
 use crate::app::{
     ApprovalModalSelection, NoticeLevel, SlashCommandEffect, TuiAppState, UiChromeConfig,
 };
-use crate::approval::{ApprovalChannelError, ApprovalChoice, TrustedApprovalDriver};
+use crate::approval::{
+    ApprovalChannelError, ApprovalChoice, ApprovalDismissReason, ApprovalLifecycleEvent,
+    TrustedApprovalDriver,
+};
 use crate::render::render_oh_my_soup_frame;
 use crate::theme::ThinkingEffort;
 use crate::tsp::sanitize_terminal_text;
 use crossterm::cursor::Show;
 use crossterm::event::{
-    self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers,
+    self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind,
+    KeyModifiers, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
+    PushKeyboardEnhancementFlags,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -26,6 +31,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use tokio::sync::mpsc;
+use tokio::sync::mpsc::error::TrySendError;
 use tokio::time::MissedTickBehavior;
 
 /// Errors emitted by [`InteractiveTuiSession`] and [`TerminalGuard`].
@@ -41,22 +47,38 @@ pub enum InteractiveSessionError {
     PromptChannelClosed,
 }
 
-/// RAII terminal mode guard entering raw mode & alternate screen on creation
-/// and unconditionally restoring raw mode, alternate screen, and cursor visibility on `Drop` or panic.
+/// RAII terminal mode guard entering raw mode, alternate screen, bracketed paste, and
+/// best-effort Kitty keyboard enhancement on creation, and unconditionally restoring
+/// everything on `restore()` or `Drop` (including panics).
 pub struct TerminalGuard {
     active: bool,
+    keyboard_enhanced: bool,
 }
 
 impl TerminalGuard {
-    /// Enter raw mode and switch `stdout` to the alternate screen buffer.
+    /// Enter raw mode, switch `stdout` to the alternate screen buffer, enable bracketed paste,
+    /// and push `DISAMBIGUATE_ESCAPE_CODES` when the terminal advertises keyboard enhancement.
     pub fn enter() -> io::Result<Self> {
         enable_raw_mode()?;
         let mut stdout = io::stdout();
-        if let Err(err) = execute!(stdout, EnterAlternateScreen) {
+        if let Err(err) = execute!(stdout, EnterAlternateScreen, EnableBracketedPaste) {
+            let _ = execute!(stdout, DisableBracketedPaste, LeaveAlternateScreen, Show);
             let _ = disable_raw_mode();
             return Err(err);
         }
-        Ok(Self { active: true })
+        let keyboard_enhanced = if env_supports_kitty_keyboard_enhancement() {
+            execute!(
+                stdout,
+                PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+            )
+            .is_ok()
+        } else {
+            false
+        };
+        Ok(Self {
+            active: true,
+            keyboard_enhanced,
+        })
     }
 
     /// Explicitly restore terminal state early before `Drop`.
@@ -65,9 +87,16 @@ impl TerminalGuard {
             return Ok(());
         }
         self.active = false;
-        let screen_res = execute!(io::stdout(), LeaveAlternateScreen, Show);
+        let mut stdout = io::stdout();
+        let kb_res = if self.keyboard_enhanced {
+            self.keyboard_enhanced = false;
+            execute!(stdout, PopKeyboardEnhancementFlags)
+        } else {
+            Ok(())
+        };
+        let screen_res = execute!(stdout, DisableBracketedPaste, LeaveAlternateScreen, Show);
         let raw_res = disable_raw_mode();
-        screen_res.and(raw_res)
+        kb_res.and(screen_res).and(raw_res)
     }
 }
 
@@ -75,10 +104,40 @@ impl Drop for TerminalGuard {
     fn drop(&mut self) {
         if self.active {
             self.active = false;
-            let _ = execute!(io::stdout(), LeaveAlternateScreen, Show);
+            let mut stdout = io::stdout();
+            if self.keyboard_enhanced {
+                self.keyboard_enhanced = false;
+                let _ = execute!(stdout, PopKeyboardEnhancementFlags);
+            }
+            let _ = execute!(stdout, DisableBracketedPaste, LeaveAlternateScreen, Show);
             let _ = disable_raw_mode();
         }
     }
+}
+
+/// Host terminal input event pumped into [`InteractiveTuiSession`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TerminalInputEvent {
+    Key(KeyEvent),
+    Paste(String),
+    Resize(u16, u16),
+}
+
+/// Unified FIFO request sent from [`InteractiveTuiSession`] to a background runtime worker (`H6`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkerRequest {
+    Prompt(String),
+    Command(String),
+}
+
+/// Normalize and sanitize bracketed-paste text (`H4`):
+/// - Normalizes `\r\n` and `\r` to `\n`
+/// - Strips ANSI escapes, Unicode Bidi controls, and C0/C1 control characters other than `\n` and `\t`
+/// - Expands `\t` to 4 spaces so terminal cell widths match `unicode-width`
+pub fn sanitize_pasted_text(raw: &str) -> String {
+    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let sanitized = sanitize_terminal_text(&normalized);
+    sanitized.replace('\t', "    ")
 }
 
 /// Action produced by translating a physical terminal [`KeyEvent`].
@@ -168,7 +227,9 @@ fn dispatch_terminal_key_inner(
                     },
                 };
             }
-            KeyCode::Enter => {
+            KeyCode::Enter | KeyCode::Char('m' | 'M')
+                if key.code == KeyCode::Enter || (ctrl && !alt) =>
+            {
                 let choice = match modal.selected {
                     ApprovalModalSelection::ApproveOnce => ApprovalChoice::ApproveOnce,
                     ApprovalModalSelection::ApproveForScope => {
@@ -189,9 +250,13 @@ fn dispatch_terminal_key_inner(
         }
     }
 
-    // 3. Global effort cycling & transcript scrolling
+    // 3. Global effort cycling (`H31`) & transcript scrolling
     if key.code == KeyCode::BackTab {
-        state.chrome.thinking_effort = state.chrome.thinking_effort.cycle_next();
+        let next = state.chrome.thinking_effort.cycle_next();
+        if delegate_runtime_slash {
+            return KeyDispatchOutcome::RuntimeCommand(format!("/model {}", next.as_str()));
+        }
+        state.chrome.thinking_effort = next;
         return KeyDispatchOutcome::None;
     }
     if key.code == KeyCode::PageUp {
@@ -228,11 +293,17 @@ fn dispatch_terminal_key_inner(
                 }
                 return KeyDispatchOutcome::None;
             }
+            KeyCode::Char('m' | 'M') if ctrl && !alt => {
+                if let Some(resolved) = state.composer.popup_enter_accept() {
+                    return apply_submitted_text(state, resolved, delegate_runtime_slash);
+                }
+                return KeyDispatchOutcome::None;
+            }
             _ => {}
         }
     }
 
-    // 5. Multi-line Composer editing & submission
+    // 5. Multi-line Composer editing & submission (`H1`, `M2`, `M3`)
     match key.code {
         KeyCode::Enter if shift || alt => {
             state.composer.insert_newline();
@@ -246,9 +317,37 @@ fn dispatch_terminal_key_inner(
                 apply_submitted_text(state, submitted, delegate_runtime_slash)
             }
         }
-        KeyCode::Backspace => {
+        KeyCode::Backspace if ctrl || alt => {
+            state.composer.delete_word_backward();
+            KeyDispatchOutcome::None
+        }
+        KeyCode::Backspace | KeyCode::Char('\u{8}' | '\u{7f}') => {
             state.composer.backspace();
             KeyDispatchOutcome::None
+        }
+        KeyCode::Char('h' | 'H') if ctrl && !alt => {
+            state.composer.backspace();
+            KeyDispatchOutcome::None
+        }
+        KeyCode::Char('w' | 'W') if ctrl && !alt => {
+            state.composer.delete_word_backward();
+            KeyDispatchOutcome::None
+        }
+        KeyCode::Char('k' | 'K') if ctrl && !alt => {
+            state.composer.kill_to_end();
+            KeyDispatchOutcome::None
+        }
+        KeyCode::Char('j' | 'J') if ctrl && !alt => {
+            state.composer.insert_newline();
+            KeyDispatchOutcome::None
+        }
+        KeyCode::Char('m' | 'M') if ctrl && !alt => {
+            let submitted = state.composer.take_submission();
+            if submitted.trim().is_empty() {
+                KeyDispatchOutcome::None
+            } else {
+                apply_submitted_text(state, submitted, delegate_runtime_slash)
+            }
         }
         KeyCode::Delete => {
             state.composer.delete_char();
@@ -295,7 +394,9 @@ fn dispatch_terminal_key_inner(
             KeyDispatchOutcome::None
         }
         KeyCode::Char(ch) if !ctrl && !alt => {
-            state.composer.insert_char(ch);
+            if !ch.is_control() {
+                state.composer.insert_char(ch);
+            }
             KeyDispatchOutcome::None
         }
         _ => KeyDispatchOutcome::None,
@@ -385,13 +486,14 @@ pub enum InteractiveRuntimeUpdate {
 }
 
 /// Interactive terminal controller binding `TuiAppState`, `TrustedApprovalDriver` (`R16`),
-/// background `PromptSubmit(String)` dispatch, and 30–60 FPS `EngineEvent` streaming.
+/// background `PromptSubmit(String)` / `WorkerRequest` dispatch, and 30–60 FPS `EngineEvent` streaming.
 pub struct InteractiveTuiSession {
     pub state: TuiAppState,
     approval_driver: TrustedApprovalDriver,
     update_rx: mpsc::Receiver<InteractiveRuntimeUpdate>,
     prompt_tx: mpsc::Sender<String>,
     runtime_command_tx: Option<mpsc::Sender<String>>,
+    worker_request_tx: Option<mpsc::Sender<WorkerRequest>>,
     frame_interval: Duration,
 }
 
@@ -418,6 +520,7 @@ impl InteractiveTuiSession {
             update_rx,
             prompt_tx,
             runtime_command_tx: None,
+            worker_request_tx: None,
             frame_interval: Duration::from_millis(16), // ~60 FPS
         }
     }
@@ -429,18 +532,45 @@ impl InteractiveTuiSession {
         self
     }
 
+    /// Attach a unified FIFO [`WorkerRequest`] channel carrying both user prompts and
+    /// runtime-handled slash commands in exact submission order (`H6`).
+    pub fn with_worker_request_tx(mut self, tx: mpsc::Sender<WorkerRequest>) -> Self {
+        self.worker_request_tx = Some(tx);
+        self
+    }
+
     /// Override the target frame interval (defaults to 16ms / ~60 FPS).
     pub fn with_frame_interval(mut self, interval: Duration) -> Self {
         self.frame_interval = interval.max(Duration::from_millis(8));
         self
     }
 
-    /// Drain all queued runtime updates and pending trusted approval requests without blocking.
+    /// Drain all queued runtime updates and trusted approval lifecycle events without blocking.
     pub fn drain_pending_updates(&mut self, now_ms: u64) {
         self.state.chrome.now_ms = now_ms;
 
-        while let Some(req) = self.approval_driver.try_next_request() {
-            self.state.show_approval_modal(req);
+        while let Some(ev) = self.approval_driver.try_next_lifecycle_event() {
+            match ev {
+                ApprovalLifecycleEvent::Requested(req) => {
+                    self.state.show_approval_modal(req);
+                }
+                ApprovalLifecycleEvent::Dismissed {
+                    approval_id,
+                    reason,
+                } => {
+                    let dismissed = self.state.dismiss_approval_modal(&approval_id);
+                    if dismissed && matches!(reason, ApprovalDismissReason::Expired) {
+                        self.state.push_notice(
+                            NoticeLevel::Warning,
+                            "APPROVAL_EXPIRED",
+                            format!(
+                                "Approval request `{}` expired (fail-closed denied).",
+                                sanitize_terminal_text(&approval_id)
+                            ),
+                        );
+                    }
+                }
+            }
         }
 
         while let Ok(update) = self.update_rx.try_recv() {
@@ -500,36 +630,162 @@ impl InteractiveTuiSession {
         }
     }
 
-    /// Process a single physical [`KeyEvent`], forwarding prompt submissions and `R16` trusted
-    /// approval decisions to their respective channels. Returns `Ok(true)` when the session should exit.
+    /// Handle bracketed paste input (`H4`), inserting normalized/sanitized text atomically into
+    /// the composer without ever submitting on newlines or driving an active approval modal.
+    pub fn handle_paste(&mut self, text: &str) {
+        if self.state.approval_modal.is_some() {
+            return;
+        }
+        self.state.enable_oh_my_soup();
+        let clean = sanitize_pasted_text(text);
+        if !clean.is_empty() {
+            self.state.composer.insert_str(&clean);
+        }
+    }
+
+    /// Process a single [`TerminalInputEvent`] (`Key`, `Paste`, or `Resize`).
+    /// Returns `Ok(true)` when the session should exit.
+    pub async fn handle_input_event(
+        &mut self,
+        event: TerminalInputEvent,
+    ) -> Result<bool, InteractiveSessionError> {
+        match event {
+            TerminalInputEvent::Key(key) => self.handle_key_event(key).await,
+            TerminalInputEvent::Paste(text) => {
+                self.handle_paste(&text);
+                Ok(false)
+            }
+            TerminalInputEvent::Resize(_, _) => {
+                self.state.clamp_scroll_to_last_layout();
+                Ok(false)
+            }
+        }
+    }
+
+    /// Process a single physical [`KeyEvent`], forwarding prompt submissions, runtime commands,
+    /// and `R16` trusted approval decisions without ever blocking the UI loop (`H5`/`H6`).
+    /// Returns `Ok(true)` when the session should exit.
     pub async fn handle_key_event(
         &mut self,
         key: KeyEvent,
     ) -> Result<bool, InteractiveSessionError> {
-        let has_runtime_cmd = self.runtime_command_tx.is_some();
+        let has_runtime_cmd =
+            self.worker_request_tx.is_some() || self.runtime_command_tx.is_some();
+
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let may_submit = matches!(key.code, KeyCode::Enter | KeyCode::BackTab)
+            || (ctrl && !alt && matches!(key.code, KeyCode::Char('m' | 'M')));
+        let snapshot = if may_submit {
+            Some((
+                self.state.composer.clone(),
+                self.state.transcript.len(),
+                self.state.scroll_offset,
+            ))
+        } else {
+            None
+        };
+
         match dispatch_terminal_key_inner(&mut self.state, key, has_runtime_cmd) {
             KeyDispatchOutcome::None => Ok(false),
             KeyDispatchOutcome::Quit => Ok(true),
             KeyDispatchOutcome::PromptSubmit(prompt) => {
-                self.prompt_tx
-                    .send(prompt)
-                    .await
-                    .map_err(|_| InteractiveSessionError::PromptChannelClosed)?;
-                Ok(false)
+                let send_res = if let Some(tx) = &self.worker_request_tx {
+                    tx.try_send(WorkerRequest::Prompt(prompt))
+                        .map_err(|err| match err {
+                            TrySendError::Full(_) => true,
+                            TrySendError::Closed(_) => false,
+                        })
+                } else {
+                    self.prompt_tx.try_send(prompt).map_err(|err| match err {
+                        TrySendError::Full(_) => true,
+                        TrySendError::Closed(_) => false,
+                    })
+                };
+                match send_res {
+                    Ok(()) => Ok(false),
+                    Err(true) => {
+                        if let Some((prev_composer, prev_len, prev_scroll)) = snapshot {
+                            self.state.composer = prev_composer;
+                            self.state.transcript.truncate(prev_len);
+                            self.state.scroll_offset = prev_scroll;
+                        }
+                        self.state.push_notice(
+                            NoticeLevel::Warning,
+                            "QUEUE_FULL",
+                            "Worker request queue is full; draft retained. Wait for the active turn to finish and retry.",
+                        );
+                        Ok(false)
+                    }
+                    Err(false) => {
+                        if let Some((prev_composer, prev_len, prev_scroll)) = snapshot {
+                            self.state.composer = prev_composer;
+                            self.state.transcript.truncate(prev_len);
+                            self.state.scroll_offset = prev_scroll;
+                        }
+                        Err(InteractiveSessionError::PromptChannelClosed)
+                    }
+                }
             }
             KeyDispatchOutcome::RuntimeCommand(cmd) => {
-                if let Some(tx) = &self.runtime_command_tx {
-                    let _ = tx.send(cmd).await;
+                let is_pref_sync = cmd.starts_with("__pref:");
+                let send_res = if let Some(tx) = &self.worker_request_tx {
+                    tx.try_send(WorkerRequest::Command(cmd))
+                        .map_err(|err| match err {
+                            TrySendError::Full(_) => true,
+                            TrySendError::Closed(_) => false,
+                        })
+                } else if let Some(tx) = &self.runtime_command_tx {
+                    tx.try_send(cmd).map_err(|err| match err {
+                        TrySendError::Full(_) => true,
+                        TrySendError::Closed(_) => false,
+                    })
+                } else {
+                    Ok(())
+                };
+                match send_res {
+                    Ok(()) => Ok(false),
+                    Err(true) => {
+                        if !is_pref_sync {
+                            if let Some((prev_composer, prev_len, prev_scroll)) = snapshot {
+                                self.state.composer = prev_composer;
+                                self.state.transcript.truncate(prev_len);
+                                self.state.scroll_offset = prev_scroll;
+                            }
+                            self.state.push_notice(
+                                NoticeLevel::Warning,
+                                "QUEUE_FULL",
+                                "Worker request queue is full; command retained. Wait for the active turn to finish and retry.",
+                            );
+                        }
+                        Ok(false)
+                    }
+                    Err(false) => {
+                        if !is_pref_sync {
+                            self.state.push_notice(
+                                NoticeLevel::Warning,
+                                "WORKER_CLOSED",
+                                "Runtime worker channel is closed; command could not be delivered.",
+                            );
+                        }
+                        Ok(false)
+                    }
                 }
-                Ok(false)
             }
             KeyDispatchOutcome::TrustedApproval {
                 approval_id,
                 choice,
             } => {
-                self.approval_driver
-                    .submit_trusted_key(approval_id, choice)
-                    .await?;
+                let sent = self
+                    .approval_driver
+                    .try_submit_trusted_key(approval_id, choice)?;
+                if !sent {
+                    self.state.push_notice(
+                        NoticeLevel::Warning,
+                        "APPROVAL_QUEUE_FULL",
+                        "Trusted approval channel busy; retry decision.",
+                    );
+                }
                 Ok(false)
             }
         }
@@ -568,6 +824,7 @@ impl InteractiveTuiSession {
             let now = wall_clock_ms();
             self.drain_pending_updates(now);
             terminal.draw(|frame| render_oh_my_soup_frame(frame, &self.state))?;
+            self.state.clamp_scroll_to_last_layout();
 
             tokio::select! {
                 _ = ticker.tick() => {}
@@ -598,6 +855,51 @@ impl InteractiveTuiSession {
         }
     }
 
+    /// Drive the non-blocking frame/input select loop against an explicit `Backend` and
+    /// [`TerminalInputEvent`] stream (`Key`, `Paste`, `Resize`).
+    pub async fn run_with_input_channel<B: ratatui::backend::Backend>(
+        &mut self,
+        terminal: &mut Terminal<B>,
+        input_rx: &mut mpsc::Receiver<io::Result<TerminalInputEvent>>,
+    ) -> Result<(), InteractiveSessionError> {
+        let mut ticker = tokio::time::interval(self.frame_interval);
+        ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+
+        loop {
+            let now = wall_clock_ms();
+            self.drain_pending_updates(now);
+            terminal.draw(|frame| render_oh_my_soup_frame(frame, &self.state))?;
+            self.state.clamp_scroll_to_last_layout();
+
+            tokio::select! {
+                _ = ticker.tick() => {}
+                maybe_ev = input_rx.recv() => {
+                    match maybe_ev {
+                        Some(Ok(ev)) => {
+                            if self.handle_input_event(ev).await? {
+                                return Ok(());
+                            }
+                        }
+                        Some(Err(err)) => return Err(InteractiveSessionError::Io(err)),
+                        None => return Ok(()),
+                    }
+                }
+            }
+
+            // Drain all queued input events accumulated for this frame without blocking.
+            while let Ok(item) = input_rx.try_recv() {
+                match item {
+                    Ok(ev) => {
+                        if self.handle_input_event(ev).await? {
+                            return Ok(());
+                        }
+                    }
+                    Err(err) => return Err(InteractiveSessionError::Io(err)),
+                }
+            }
+        }
+    }
+
     async fn event_loop(
         &mut self,
         terminal: &mut Terminal<CrosstermBackend<Stdout>>,
@@ -611,7 +913,7 @@ impl InteractiveTuiSession {
 
         let stop_flag = Arc::new(AtomicBool::new(false));
         let _stop_guard = PumpStopGuard(Arc::clone(&stop_flag));
-        let (key_tx, mut key_rx) = mpsc::channel::<io::Result<KeyEvent>>(256);
+        let (input_tx, mut input_rx) = mpsc::channel::<io::Result<TerminalInputEvent>>(256);
 
         let pump_stop = Arc::clone(&stop_flag);
         let poll_timeout = self.frame_interval.min(Duration::from_millis(25));
@@ -620,32 +922,82 @@ impl InteractiveTuiSession {
                 match event::poll(poll_timeout) {
                     Ok(true) => match event::read() {
                         Ok(Event::Key(key)) => {
-                            if key_tx.blocking_send(Ok(key)).is_err() {
+                            if input_tx
+                                .blocking_send(Ok(TerminalInputEvent::Key(key)))
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        Ok(Event::Paste(text)) => {
+                            if input_tx
+                                .blocking_send(Ok(TerminalInputEvent::Paste(text)))
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        Ok(Event::Resize(w, h)) => {
+                            if input_tx
+                                .blocking_send(Ok(TerminalInputEvent::Resize(w, h)))
+                                .is_err()
+                            {
                                 break;
                             }
                         }
                         Ok(_) => {}
                         Err(err) => {
-                            let _ = key_tx.blocking_send(Err(err));
+                            let _ = input_tx.blocking_send(Err(err));
                             break;
                         }
                     },
                     Ok(false) => {}
                     Err(err) => {
-                        let _ = key_tx.blocking_send(Err(err));
+                        let _ = input_tx.blocking_send(Err(err));
                         break;
                     }
                 }
             }
         });
 
-        let loop_res = self.run_with_key_channel(terminal, &mut key_rx).await;
+        let loop_res = self.run_with_input_channel(terminal, &mut input_rx).await;
 
         stop_flag.store(true, Ordering::Relaxed);
-        drop(key_rx);
+        drop(input_rx);
         let _ = pump_handle.await;
         loop_res
     }
+}
+
+/// Non-blocking check for terminal emulators known to support Kitty keyboard enhancement
+/// (`DISAMBIGUATE_ESCAPE_CODES`). Avoids `crossterm::terminal::supports_keyboard_enhancement()`,
+/// which issues a synchronous `CSI ? u` probe that stalls startup for ~2s and consumes early
+/// keystrokes on PTYs, SSH sessions, and terminals that do not answer DA1/Kitty queries.
+fn env_supports_kitty_keyboard_enhancement() -> bool {
+    if std::env::var_os("TMUX").is_some() || std::env::var_os("STY").is_some() {
+        return false;
+    }
+    if std::env::var_os("KITTY_WINDOW_ID").is_some()
+        || std::env::var_os("GHOSTTY_RESOURCES_DIR").is_some()
+        || std::env::var_os("WEZTERM_EXECUTABLE").is_some()
+    {
+        return true;
+    }
+    if let Ok(term_prog) = std::env::var("TERM_PROGRAM") {
+        if matches!(
+            term_prog.as_str(),
+            "ghostty" | "WezTerm" | "iTerm.app" | "rio"
+        ) {
+            return true;
+        }
+    }
+    if let Ok(term) = std::env::var("TERM") {
+        let low = term.to_ascii_lowercase();
+        if low.contains("kitty") || low.contains("ghostty") || low.contains("wezterm") || low == "foot" || low.starts_with("foot-") {
+            return true;
+        }
+    }
+    false
 }
 
 fn wall_clock_ms() -> u64 {

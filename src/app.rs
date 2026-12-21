@@ -9,8 +9,11 @@ use oms_contracts::{
     LeaseEpoch, LogicalCallId, ProviderFinishReason, RunId, SessionId, ToolOutcome, ToolOutput,
     TurnId,
 };
+use ratatui::text::Line;
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Mutex;
 
 /// Severity of an inline notice rendered in the transcript.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -227,6 +230,60 @@ pub enum SlashCommandEffect {
     NotASlashCommand,
 }
 
+/// Interior-mutable record of the most recent transcript `max_scroll` computed by the renderer.
+#[derive(Debug, Default)]
+pub(crate) struct ScrollBounds {
+    known: AtomicBool,
+    max_scroll: AtomicUsize,
+}
+
+impl Clone for ScrollBounds {
+    fn clone(&self) -> Self {
+        Self {
+            known: AtomicBool::new(self.known.load(Ordering::Relaxed)),
+            max_scroll: AtomicUsize::new(self.max_scroll.load(Ordering::Relaxed)),
+        }
+    }
+}
+
+impl ScrollBounds {
+    pub(crate) fn record(&self, max_scroll: usize) {
+        self.max_scroll.store(max_scroll, Ordering::Relaxed);
+        self.known.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn get(&self) -> Option<usize> {
+        if self.known.load(Ordering::Acquire) {
+            Some(self.max_scroll.load(Ordering::Relaxed))
+        } else {
+            None
+        }
+    }
+}
+
+/// Lightweight per-entry render cache for completed [`TranscriptEntry`] items (`M5`).
+#[derive(Debug, Default)]
+pub(crate) struct TranscriptRenderCacheInner {
+    pub width: usize,
+    pub theme_fingerprint: u64,
+    pub expanded: bool,
+    pub show_thinking: bool,
+    pub entries: HashMap<usize, (u64, Vec<Line<'static>>)>,
+    pub hits: u64,
+    pub misses: u64,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct TranscriptRenderCache {
+    pub(crate) inner: Mutex<TranscriptRenderCacheInner>,
+}
+
+impl Clone for TranscriptRenderCache {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
 /// Reactive TUI state updated deterministically from `oms_contracts::EngineEvent`s.
 #[derive(Debug, Clone, Default)]
 pub struct TuiAppState {
@@ -239,6 +296,8 @@ pub struct TuiAppState {
     pub scroll_offset: usize,
     pub layout_mode: TuiLayoutMode,
     tool_index: BTreeMap<LogicalCallId, usize>,
+    scroll_bounds: ScrollBounds,
+    pub(crate) render_cache: TranscriptRenderCache,
 }
 
 impl TuiAppState {
@@ -341,15 +400,49 @@ impl TuiAppState {
         self.enable_oh_my_soup();
         self.chrome.expanded = !self.chrome.expanded;
         self.chrome.show_thinking = self.chrome.expanded;
+        self.clamp_scroll_to_last_layout();
     }
 
-    /// Scroll backward (upward) in the transcript by `rows`.
+    /// Record the maximum scrollable line offset computed during the most recent frame layout.
+    pub(crate) fn record_layout_max_scroll(&self, max_scroll: usize) {
+        self.scroll_bounds.record(max_scroll);
+    }
+
+    /// Return the most recent layout `max_scroll`, if at least one frame has been rendered.
+    pub fn last_max_scroll(&self) -> Option<usize> {
+        self.scroll_bounds.get()
+    }
+
+    /// Explicitly clamp `scroll_offset` to `max_scroll` and remember `max_scroll` as the active bound.
+    pub fn clamp_scroll_offset(&mut self, max_scroll: usize) {
+        self.scroll_bounds.record(max_scroll);
+        self.scroll_offset = self.scroll_offset.min(max_scroll);
+    }
+
+    /// Clamp `scroll_offset` against the last recorded layout `max_scroll`, if known.
+    pub fn clamp_scroll_to_last_layout(&mut self) {
+        if let Some(max_scroll) = self.scroll_bounds.get() {
+            self.scroll_offset = self.scroll_offset.min(max_scroll);
+        }
+    }
+
+    /// Return `(hits, misses)` counters for the completed-entry transcript render cache.
+    pub fn render_cache_stats(&self) -> (u64, u64) {
+        match self.render_cache.inner.lock() {
+            Ok(guard) => (guard.hits, guard.misses),
+            Err(_) => (0, 0),
+        }
+    }
+
+    /// Scroll backward (upward) in the transcript by `rows`, clamped to the last known `max_scroll`.
     pub fn scroll_up(&mut self, rows: usize) {
         self.scroll_offset = self.scroll_offset.saturating_add(rows);
+        self.clamp_scroll_to_last_layout();
     }
 
     /// Scroll forward (downward toward latest bottom rows) in the transcript by `rows`.
     pub fn scroll_down(&mut self, rows: usize) {
+        self.clamp_scroll_to_last_layout();
         self.scroll_offset = self.scroll_offset.saturating_sub(rows);
     }
 
@@ -391,6 +484,22 @@ impl TuiAppState {
         }
     }
 
+    /// Dismiss the displayed approval modal ONLY if its `approval_id` matches `approval_id`.
+    ///
+    /// Returns `true` if a matching active approval modal was cleared.
+    pub fn dismiss_approval_modal(&mut self, approval_id: &str) -> bool {
+        let matches = self
+            .approval_modal
+            .as_ref()
+            .is_some_and(|modal| modal.request.approval_id == approval_id);
+        if matches {
+            self.clear_approval_modal();
+            true
+        } else {
+            false
+        }
+    }
+
     /// Execute a built-in `/` slash command (`/theme`, `/shape`, `/clear`, `/expand`, `/model`, `/help`, `/quit`, etc.).
     pub fn execute_slash_command(&mut self, raw: &str) -> SlashCommandEffect {
         let trimmed = raw.trim();
@@ -410,6 +519,10 @@ impl TuiAppState {
                 self.thinking_traces.clear();
                 self.tool_index.clear();
                 self.scroll_offset = 0;
+                self.scroll_bounds.record(0);
+                if let Ok(mut cache) = self.render_cache.inner.lock() {
+                    cache.entries.clear();
+                }
                 self.chrome.show_welcome = true;
                 SlashCommandEffect::Handled
             }
@@ -540,6 +653,7 @@ impl TuiAppState {
                 | "/plan"
                 | "/goal"
                 | "/compact"
+                | "/btw"
                 | "/doctor"
                 | "/status"
                 | "/session"
@@ -598,6 +712,19 @@ impl TuiAppState {
                     completed: false,
                     finish_reason: None,
                 });
+            }
+            EngineEvent::AssistantReasoningDelta {
+                session_id,
+                run_id,
+                turn_id,
+                delta,
+            } => {
+                self.dock.session_id = Some(*session_id);
+                self.dock.active_run_id = Some(*run_id);
+                self.dock.active_turn_id = Some(*turn_id);
+                let est_tokens = ((delta.chars().count() as u64).saturating_add(3) / 4)
+                    .max(u64::from(!delta.is_empty()));
+                self.push_assistant_thinking(*turn_id, delta, est_tokens);
             }
             EngineEvent::ToolCallStatus {
                 session_id,
@@ -719,6 +846,39 @@ impl TuiAppState {
                         }
                     }
                 }
+            }
+            EngineEvent::TurnFailed {
+                session_id,
+                run_id: _,
+                turn_id,
+                code,
+                message,
+            } => {
+                self.dock.session_id = Some(*session_id);
+                self.dock.active_run_id = None;
+                self.dock.active_turn_id = None;
+                self.chrome.turn_started_at_ms = None;
+                let clean_code = sanitize_terminal_text(code);
+                let clean_msg = sanitize_terminal_text(message);
+                self.dock.status_label = format!("Failed: {clean_code}");
+                for entry in self.transcript.iter_mut().rev() {
+                    if let TranscriptEntry::Assistant {
+                        turn_id: t,
+                        completed,
+                        ..
+                    } = entry
+                    {
+                        if *t == *turn_id {
+                            *completed = true;
+                            break;
+                        }
+                    }
+                }
+                self.transcript.push(TranscriptEntry::Notice {
+                    level: NoticeLevel::Error,
+                    code: clean_code,
+                    message: clean_msg,
+                });
             }
             EngineEvent::HostUiRequested(req) => {
                 self.dock.pending_host_ui = Some(req.clone());

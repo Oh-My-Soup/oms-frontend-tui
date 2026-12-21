@@ -34,12 +34,14 @@ pub use app::{
     TuiLayoutMode, UiChromeConfig,
 };
 pub use approval::{
-    ApprovalChannelError, ApprovalChoice, TrustedApprovalDriver, TrustedKeyDecision,
-    TrustedTuiApprovalChannel, UntrustedFrontendUiHandle, UntrustedUiEvent,
+    ApprovalChannelError, ApprovalChoice, ApprovalDismissReason, ApprovalLifecycleEvent,
+    TrustedApprovalDriver, TrustedKeyDecision, TrustedTuiApprovalChannel,
+    UntrustedFrontendUiHandle, UntrustedUiEvent,
 };
 pub use composer::{
-    composer_border_color, render_composer, render_slash_popup, ComposerEditor, ComposerInputMode,
-    ComposerShapeId, PopupEntry, RenderedComposer, SlashCommandSpec, BUILTIN_SLASH_COMMANDS,
+    composer_border_color, render_composer, render_composer_in_height, render_slash_popup,
+    ComposerEditor, ComposerInputMode, ComposerShapeId, PopupEntry, RenderedComposer,
+    SlashCommandSpec, BUILTIN_SLASH_COMMANDS,
 };
 pub use render::{
     buffer_to_string, render_frame, render_oh_my_soup_frame, render_oh_my_soup_to_test_buffer,
@@ -50,8 +52,8 @@ pub use status_bar::{
     RenderedStatus, StatusAttachment, StatusBarInput,
 };
 pub use terminal_loop::{
-    dispatch_terminal_key, InteractiveRuntimeUpdate, InteractiveSessionError,
-    InteractiveTuiSession, KeyDispatchOutcome, TerminalGuard,
+    dispatch_terminal_key, sanitize_pasted_text, InteractiveRuntimeUpdate, InteractiveSessionError,
+    InteractiveTuiSession, KeyDispatchOutcome, TerminalGuard, TerminalInputEvent, WorkerRequest,
 };
 pub use theme::{
     xterm_256_to_rgb, BoxGlyphs, OmsTheme, RgbColor, SoupLogoPalette, SymbolPreset, SymbolTable,

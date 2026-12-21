@@ -1,0 +1,872 @@
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers};
+use oms_contracts::{
+    ApprovalDecision, ApprovalRequest, ApprovalSeverity, ArtifactDigest, AuthorizationBinding,
+    BranchId, CapabilityEpoch, CapabilitySpec, ContentDigest, EngineEvent, FsConstraints,
+    LeaseEpoch, LogicalCallId, PolicyEpoch, ProviderFinishReason, ResourceHandleId, RunId,
+    SessionId, SpeculationClass, TurnId,
+};
+use oms_frontend_tui::{
+    buffer_to_string, dispatch_terminal_key, render_composer, render_composer_in_height,
+    render_oh_my_soup_frame, render_oh_my_soup_to_test_buffer, render_to_test_buffer,
+    sanitize_pasted_text, ApprovalDismissReason, ApprovalLifecycleEvent, ComposerEditor,
+    ComposerShapeId, InteractiveRuntimeUpdate, InteractiveTuiSession, KeyDispatchOutcome,
+    NoticeLevel, OmsTheme, StatusBarInput, TerminalInputEvent, ThinkingEffort, TranscriptEntry,
+    TrustedTuiApprovalChannel, TuiAppState, UiChromeConfig, WorkerRequest,
+};
+use oms_sdk::TrustedApprovalChannel;
+use ratatui::backend::TestBackend;
+use ratatui::Terminal;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::mpsc;
+
+fn key_with(code: KeyCode, modifiers: KeyModifiers, kind: KeyEventKind) -> KeyEvent {
+    KeyEvent {
+        code,
+        modifiers,
+        kind,
+        state: KeyEventState::NONE,
+    }
+}
+
+fn press(code: KeyCode) -> KeyEvent {
+    key_with(code, KeyModifiers::NONE, KeyEventKind::Press)
+}
+
+fn ctrl(ch: char) -> KeyEvent {
+    key_with(KeyCode::Char(ch), KeyModifiers::CONTROL, KeyEventKind::Press)
+}
+
+fn sample_approval_request(approval_id: &str) -> ApprovalRequest {
+    ApprovalRequest {
+        approval_id: approval_id.to_owned(),
+        severity: ApprovalSeverity::High,
+        summary: "Write workspace file src/lib.rs".to_owned(),
+        requested_capabilities: vec![CapabilitySpec::FsRead {
+            root_handle: ResourceHandleId::new("workspace").unwrap(),
+            subpath: None,
+            constraints: FsConstraints {
+                max_read_bytes: Some(65_536),
+                allow_list_dir: true,
+                allow_subdirectories: true,
+                allowed_extensions: vec![],
+            },
+        }],
+        binding: AuthorizationBinding {
+            module_digest: ArtifactDigest::sha256_of(b"oms-tool-files"),
+            tool_id: "fs_write".to_owned(),
+            finalized_op_digest: ContentDigest::sha256_of(b"write:src/lib.rs"),
+            resolved_resource_ids: vec![ResourceHandleId::new("workspace").unwrap()],
+            logical_call_id: LogicalCallId::new(19),
+            session_id: SessionId::new(1),
+            branch_id: BranchId::new(1),
+            lease_epoch: LeaseEpoch::new(3),
+            policy_epoch: PolicyEpoch::new(2),
+            capability_epoch: CapabilityEpoch::new(4),
+        },
+        speculation_class: SpeculationClass::None,
+    }
+}
+
+fn sample_status<'a>(theme: &OmsTheme) -> StatusBarInput<'a> {
+    StatusBarInput {
+        model_label: "test-model",
+        thinking_effort: ThinkingEffort::High,
+        cwd_display: "~",
+        home_dir: None,
+        git_branch: None,
+        git_dirty: false,
+        context_used_tokens: 0,
+        context_window_tokens: 131_072,
+        turn_running: false,
+        awaiting_approval: false,
+        elapsed_secs: 0,
+        now_ms: 0,
+        unused_gauge_color: theme.border,
+    }
+}
+
+#[test]
+fn h1_backspace_normalization_readline_shortcuts_repeat_release_and_control_filtering() {
+    let mut state = TuiAppState::oh_my_soup();
+
+    // Backspace on empty composer is a safe no-op
+    dispatch_terminal_key(&mut state, press(KeyCode::Backspace));
+    dispatch_terminal_key(&mut state, press(KeyCode::Char('\u{8}')));
+    dispatch_terminal_key(&mut state, press(KeyCode::Char('\u{7f}')));
+    dispatch_terminal_key(&mut state, ctrl('h'));
+    assert_eq!(state.composer.text(), "");
+
+    // Type "abcdef"
+    for ch in "abcdef".chars() {
+        dispatch_terminal_key(&mut state, press(KeyCode::Char(ch)));
+    }
+    assert_eq!(state.composer.text(), "abcdef");
+
+    // Raw 0x08 (BS / CSI-u 8), raw 0x7f (DEL / CSI-u 127), Ctrl+H, and KeyCode::Backspace all delete backward
+    dispatch_terminal_key(&mut state, press(KeyCode::Char('\u{8}')));
+    assert_eq!(state.composer.text(), "abcde");
+
+    dispatch_terminal_key(&mut state, press(KeyCode::Char('\u{7f}')));
+    assert_eq!(state.composer.text(), "abcd");
+
+    dispatch_terminal_key(&mut state, ctrl('h'));
+    assert_eq!(state.composer.text(), "abc");
+
+    // CSI-u 127 & 8 delivered with CONTROL/SHIFT variants or Repeat kind also delete backward
+    dispatch_terminal_key(
+        &mut state,
+        key_with(KeyCode::Char('\u{7f}'), KeyModifiers::NONE, KeyEventKind::Repeat),
+    );
+    assert_eq!(state.composer.text(), "ab");
+
+    dispatch_terminal_key(
+        &mut state,
+        key_with(KeyCode::Char('\u{8}'), KeyModifiers::CONTROL, KeyEventKind::Press),
+    );
+    assert_eq!(state.composer.text(), "a");
+
+    // KeyEventKind::Release MUST be ignored!
+    dispatch_terminal_key(
+        &mut state,
+        key_with(KeyCode::Backspace, KeyModifiers::NONE, KeyEventKind::Release),
+    );
+    assert_eq!(state.composer.text(), "a");
+
+    // KeyEventKind::Repeat on Backspace MUST work!
+    dispatch_terminal_key(
+        &mut state,
+        key_with(KeyCode::Backspace, KeyModifiers::NONE, KeyEventKind::Repeat),
+    );
+    assert_eq!(state.composer.text(), "");
+
+    // Middle-of-text backspace and forward Delete
+    state.composer.set_text("hello world");
+    for _ in 0..5 {
+        dispatch_terminal_key(&mut state, press(KeyCode::Left));
+    }
+    // Cursor right before 'w': "hello |world"
+    dispatch_terminal_key(&mut state, press(KeyCode::Backspace));
+    assert_eq!(state.composer.text(), "helloworld");
+    dispatch_terminal_key(&mut state, press(KeyCode::Delete));
+    assert_eq!(state.composer.text(), "helloorld");
+
+    // Backspace across newline joins lines
+    state.composer.set_text("line1");
+    dispatch_terminal_key(&mut state, ctrl('j')); // M3 reliable multiline fallback
+    assert_eq!(state.composer.text(), "line1\n");
+    dispatch_terminal_key(&mut state, press(KeyCode::Backspace));
+    assert_eq!(state.composer.text(), "line1");
+
+    // Ctrl+W, Ctrl+Backspace, Alt+Backspace delete preceding word
+    state.composer.set_text("one two three four");
+    dispatch_terminal_key(&mut state, ctrl('w'));
+    assert_eq!(state.composer.text(), "one two three ");
+    dispatch_terminal_key(
+        &mut state,
+        key_with(KeyCode::Backspace, KeyModifiers::CONTROL, KeyEventKind::Press),
+    );
+    assert_eq!(state.composer.text(), "one two ");
+    dispatch_terminal_key(
+        &mut state,
+        key_with(KeyCode::Backspace, KeyModifiers::ALT, KeyEventKind::Press),
+    );
+    assert_eq!(state.composer.text(), "one ");
+
+    // Ctrl+K kills to end of line without eating following lines
+    state.composer.set_text("alpha beta\ngamma");
+    dispatch_terminal_key(&mut state, press(KeyCode::Home));
+    // Move to line 1 col 5 ("alpha| beta\ngamma")
+    state.composer.set_text("alpha beta\ngamma");
+    for _ in 0..11 {
+        dispatch_terminal_key(&mut state, press(KeyCode::Left));
+    }
+    dispatch_terminal_key(&mut state, ctrl('k'));
+    assert_eq!(state.composer.text(), "alpha\ngamma");
+
+    // Raw C0/C1 control chars NEVER pollute the draft
+    state.composer.set_text("clean");
+    for bad in ['\u{0}', '\u{1}', '\u{1b}', '\u{9b}'] {
+        dispatch_terminal_key(&mut state, press(KeyCode::Char(bad)));
+    }
+    assert_eq!(state.composer.text(), "clean");
+
+    // Ctrl+M submits like Enter
+    let outcome = dispatch_terminal_key(&mut state, ctrl('m'));
+    assert_eq!(outcome, KeyDispatchOutcome::PromptSubmit("clean".to_owned()));
+    assert!(state.composer.is_empty());
+}
+
+#[test]
+fn m2_grapheme_cluster_unicode_editing_zwj_combining_skin_tone_and_flags() {
+    let mut editor = ComposerEditor::new();
+    // Combining acute, ZWJ family emoji, skin-tone thumbs up, regional indicator flag
+    editor.set_text("e\u{0301}👨‍👩‍👧‍👦👍🏽🇺🇸");
+
+    // Single backspace removes the ENTIRE US flag grapheme cluster
+    editor.backspace();
+    assert_eq!(editor.text(), "e\u{0301}👨‍👩‍👧‍👦👍🏽");
+
+    // Single backspace removes the ENTIRE skin-tone thumbs-up cluster
+    editor.backspace();
+    assert_eq!(editor.text(), "e\u{0301}👨‍👩‍👧‍👦");
+
+    // Move left steps over the ENTIRE ZWJ family cluster in ONE move_left!
+    editor.move_left();
+    assert_eq!(editor.cursor_byte(), "e\u{0301}".len());
+
+    // Forward delete removes the ENTIRE ZWJ family cluster in ONE delete_char!
+    editor.delete_char();
+    assert_eq!(editor.text(), "e\u{0301}");
+
+    // Single backspace removes BOTH 'e' and U+0301 combining acute accent!
+    editor.backspace();
+    assert_eq!(editor.text(), "");
+
+    // Word delete removes whole emoji words cleanly
+    editor.set_text("hello 👨‍👩‍👧‍👦");
+    editor.delete_word_backward();
+    assert_eq!(editor.text(), "hello ");
+
+    // Cursor positioning matches grapheme display widths consistently (no drift on ZWJ/combining)
+    let theme = OmsTheme::dark();
+    let status = sample_status(&theme);
+    editor.set_text("e\u{0301}👍🏽");
+    let rendered = render_composer(&theme, ComposerShapeId::Box, &editor, &status, 40);
+    // Box text_col_offset = 3; width("e\u{0301}") = 1, width("👍🏽") = 2 => col = 3 + 3 = 6
+    assert_eq!(rendered.cursor_pos, Some((6, 1)));
+}
+
+#[test]
+fn h3_soft_wrap_boundary_and_full_row_trailing_caret() {
+    let theme = OmsTheme::dark();
+    let status = sample_status(&theme);
+    // In `Box` shape with width = 12: content_width = 12 - 6 = 6, text_col_offset = 3, first_text_row = 1.
+    let width = 12;
+
+    // 1. Caret at end of an EXACTLY FULL visual row ("abcdef" == 6 cols) opens a real next row (row+1, col 0)
+    let mut editor = ComposerEditor::new();
+    editor.set_text("abcdef");
+    let rendered = render_composer(&theme, ComposerShapeId::Box, &editor, &status, width);
+    assert_eq!(
+        rendered.lines.len(),
+        3,
+        "expected top chrome + 2 body rows when caret trails an exact full row"
+    );
+    assert_eq!(
+        rendered.cursor_pos,
+        Some((3, 2)),
+        "trailing caret after exact full row must sit on next row col 0 (offset 3), not clamp on 'f' or border"
+    );
+
+    // 2. Caret moved left onto 'f' stays on row 0 col 5 (offset 3 + 5 = 8) without opening extra blank row
+    editor.move_left();
+    let rendered_on_f = render_composer(&theme, ComposerShapeId::Box, &editor, &status, width);
+    assert_eq!(rendered_on_f.lines.len(), 2);
+    assert_eq!(rendered_on_f.cursor_pos, Some((8, 1)));
+
+    // 3. Caret positioned at soft-wrap boundary on 'g' in "abcdefg" lands at (row 1, col 0) BEFORE wrapping drift
+    editor.set_text("abcdefg");
+    editor.move_left(); // now on 'g' (byte 6)
+    let rendered_on_g = render_composer(&theme, ComposerShapeId::Box, &editor, &status, width);
+    assert_eq!(rendered_on_g.lines.len(), 3);
+    assert_eq!(rendered_on_g.cursor_pos, Some((3, 2)));
+
+    // 4. Wide CJK character forced to wrap ("abcde你", width 5 + 2 > 6) places caret on row 1 col 0 when on '你'
+    editor.set_text("abcde你");
+    editor.move_left(); // cursor on '你'
+    let rendered_cjk = render_composer(&theme, ComposerShapeId::Box, &editor, &status, width);
+    assert_eq!(rendered_cjk.lines.len(), 3);
+    assert_eq!(rendered_cjk.cursor_pos, Some((3, 2)));
+}
+
+#[test]
+fn h2_tall_draft_keeps_top_and_bottom_chrome_visible_and_scrolls_caret_into_viewport() {
+    let theme = OmsTheme::dark();
+    let status = sample_status(&theme);
+    let mut editor = ComposerEditor::new();
+    let draft = (0..25)
+        .map(|i| format!("draft-line-{i:02}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    editor.set_text(draft);
+
+    // 1. Constrained Claude shape (1 top chrome + 2 bottom chrome) in height 7 -> 4 visible draft rows
+    let claude =
+        render_composer_in_height(&theme, ComposerShapeId::Claude, &editor, &status, 80, Some(7));
+    assert_eq!(claude.lines.len(), 7);
+    let claude_text: String = claude
+        .lines
+        .iter()
+        .map(|l| l.to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+    // Top rule chip (`131K`), caret line (`draft-line-24`), and bottom status (`test-model`) MUST all be visible!
+    assert!(claude_text.contains("131K"), "{claude_text}");
+    assert!(claude_text.contains("draft-line-24"), "{claude_text}");
+    assert!(claude_text.contains("test-model"), "{claude_text}");
+    let (_, cy) = claude.cursor_pos.expect("cursor visible");
+    assert_eq!(cy, 4, "caret on last visible body row (1 top + 3)");
+
+    // 2. Full frame render in a short 10-row terminal with `Box` shape keeps top chrome, bottom border, and cursor!
+    let mut state = TuiAppState::oh_my_soup();
+    state.chrome.composer_shape = ComposerShapeId::Box;
+    state.composer = editor.clone();
+
+    let mut terminal = Terminal::new(TestBackend::new(80, 10)).unwrap();
+    terminal
+        .draw(|frame| render_oh_my_soup_frame(frame, &state))
+        .unwrap();
+    let snap = buffer_to_string(terminal.backend().buffer());
+    assert!(snap.contains("╭──"), "missing Box top chrome:\n{snap}");
+    assert!(snap.contains("╰─ draft-line-24"), "missing Box merged bottom chrome & caret line:\n{snap}");
+    let cursor = terminal.get_cursor_position().unwrap();
+    assert!(
+        cursor.y < 10 && cursor.y >= 1,
+        "cursor must stay inside visible composer viewport, got {cursor:?}"
+    );
+
+    // 3. Move caret all the way to line 0 -> viewport scrolls back to show draft-line-00 and keeps chrome!
+    for _ in 0..500 {
+        state.composer.move_left();
+    }
+    terminal
+        .draw(|frame| render_oh_my_soup_frame(frame, &state))
+        .unwrap();
+    let snap_top = buffer_to_string(terminal.backend().buffer());
+    assert!(snap_top.contains("╭──"), "{snap_top}");
+    assert!(snap_top.contains("draft-line-00"), "{snap_top}");
+    assert!(snap_top.contains("╰─ "), "{snap_top}");
+    let cursor_top = terminal.get_cursor_position().unwrap();
+    assert_eq!(cursor_top.y, 1, "caret on line 0 should sit right below top chrome");
+}
+
+#[tokio::test]
+async fn h4_multiline_paste_normalizes_sanitizes_never_submits_and_never_approves_modal() {
+    let (_ch, driver, _untrusted) =
+        TrustedTuiApprovalChannel::new_isolated(8, Duration::from_secs(2));
+    let (_update_tx, update_rx) = mpsc::channel(8);
+    let (prompt_tx, mut prompt_rx) = mpsc::channel(8);
+
+    let mut session = InteractiveTuiSession::new(
+        UiChromeConfig::default(),
+        driver,
+        update_rx,
+        prompt_tx,
+    );
+
+    // Pure sanitizer check
+    assert_eq!(
+        sanitize_pasted_text("a\r\nb\rc\td\x1b[31m!\x1b[0m\u{202E}\x07"),
+        "a\nb\nc    d!"
+    );
+
+    // Multiline paste inserts atomically without submitting on newlines
+    let quit = session
+        .handle_input_event(TerminalInputEvent::Paste(
+            "first line\r\nsecond line\rthird\tline\x1b]52;c;ZXZpbA==\x07".to_owned(),
+        ))
+        .await
+        .unwrap();
+    assert!(!quit);
+    assert_eq!(
+        session.state.composer.text(),
+        "first line\nsecond line\nthird    line"
+    );
+    assert!(
+        prompt_rx.try_recv().is_err(),
+        "pasted newlines MUST NEVER auto-submit!"
+    );
+
+    // R16: pasted text MUST NEVER drive or resolve an active approval modal!
+    session
+        .state
+        .show_approval_modal(sample_approval_request("appr-paste-guard"));
+    session.handle_paste("y\n");
+    assert!(
+        session.state.approval_modal.is_some(),
+        "paste MUST NOT dismiss or approve active R16 approval modal"
+    );
+    assert_eq!(
+        session.state.composer.text(),
+        "first line\nsecond line\nthird    line",
+        "paste while approval modal is open must not mutate composer either"
+    );
+}
+
+#[tokio::test]
+async fn h5_h6_h31_nonblocking_full_queue_retains_draft_and_unified_worker_fifo_ordering() {
+    // Part A: Full queue (capacity 1) never blocks UI, retains draft, emits QUEUE_FULL, and allows Ctrl+C quit!
+    let (_ch, driver, _untrusted) =
+        TrustedTuiApprovalChannel::new_isolated(8, Duration::from_secs(2));
+    let (_update_tx, update_rx) = mpsc::channel(8);
+    let (legacy_prompt_tx, _legacy_prompt_rx) = mpsc::channel(8);
+    let (worker_tx, mut worker_rx) = mpsc::channel::<WorkerRequest>(1);
+
+    let mut session = InteractiveTuiSession::new(
+        UiChromeConfig::default(),
+        driver,
+        update_rx,
+        legacy_prompt_tx,
+    )
+    .with_worker_request_tx(worker_tx);
+
+    // Fill queue capacity (1) with first prompt
+    session.state.composer.set_text("first prompt");
+    assert!(!session.handle_key_event(press(KeyCode::Enter)).await.unwrap());
+
+    // Submit second prompt while queue is FULL: must return immediately without blocking!
+    session.state.composer.set_text("precious unsent draft");
+    let before_entries = session.state.transcript.len();
+    let res = tokio::time::timeout(
+        Duration::from_millis(100),
+        session.handle_key_event(press(KeyCode::Enter)),
+    )
+    .await
+    .expect("handle_key_event MUST NEVER block when worker queue is full")
+    .unwrap();
+    assert!(!res);
+
+    // Draft retained in composer!
+    assert_eq!(session.state.composer.text(), "precious unsent draft");
+    // Optimistic User message was NOT left in transcript; instead a QUEUE_FULL warning notice was added!
+    assert_eq!(session.state.transcript.len(), before_entries + 1);
+    assert!(matches!(
+        session.state.transcript.last(),
+        Some(TranscriptEntry::Notice {
+            level: NoticeLevel::Warning,
+            code,
+            ..
+        }) if code == "QUEUE_FULL"
+    ));
+
+    // Ctrl+C still quits immediately even while worker queue is completely full!
+    assert!(session.handle_key_event(ctrl('c')).await.unwrap());
+    assert_eq!(
+        worker_rx.try_recv().ok(),
+        Some(WorkerRequest::Prompt("first prompt".to_owned()))
+    );
+
+    // Part B: Unified WorkerRequest FIFO ordering + H31 Shift+Tab routing
+    let (_ch2, driver2, _untrusted2) =
+        TrustedTuiApprovalChannel::new_isolated(8, Duration::from_secs(2));
+    let (_update_tx2, update_rx2) = mpsc::channel(8);
+    let (legacy_prompt_tx2, _legacy_prompt_rx2) = mpsc::channel(8);
+    let (worker_tx2, mut worker_rx2) = mpsc::channel::<WorkerRequest>(8);
+
+    let mut chrome = UiChromeConfig::default();
+    chrome.thinking_effort = ThinkingEffort::High;
+    let mut session2 = InteractiveTuiSession::new(chrome, driver2, update_rx2, legacy_prompt_tx2)
+        .with_worker_request_tx(worker_tx2);
+
+    // 1. Prompt
+    session2.state.composer.set_text("msg 1");
+    session2.handle_key_event(press(KeyCode::Enter)).await.unwrap();
+
+    // 2. Shift+Tab (`H31`): routes `/model xhigh` to worker WITHOUT mutating local chrome prematurely!
+    session2.handle_key_event(press(KeyCode::BackTab)).await.unwrap();
+    assert_eq!(
+        session2.state.chrome.thinking_effort,
+        ThinkingEffort::High,
+        "H31: local chrome must wait for runtime confirmation instead of mutating silently"
+    );
+
+    // 3. Slash command `/status`
+    session2.state.composer.set_text("/status");
+    session2.handle_key_event(press(KeyCode::Enter)).await.unwrap();
+
+    // 4. Prompt 2
+    session2.state.composer.set_text("msg 2");
+    session2.handle_key_event(press(KeyCode::Enter)).await.unwrap();
+
+    // Verify exact FIFO order across prompts and commands!
+    assert_eq!(
+        worker_rx2.try_recv().ok(),
+        Some(WorkerRequest::Prompt("msg 1".to_owned()))
+    );
+    assert_eq!(
+        worker_rx2.try_recv().ok(),
+        Some(WorkerRequest::Command("/model xhigh".to_owned()))
+    );
+    assert_eq!(
+        worker_rx2.try_recv().ok(),
+        Some(WorkerRequest::Command("/status".to_owned()))
+    );
+    assert_eq!(
+        worker_rx2.try_recv().ok(),
+        Some(WorkerRequest::Prompt("msg 2".to_owned()))
+    );
+
+    // Standalone `dispatch_terminal_key` (non-delegated) still cycles local chrome directly
+    let mut standalone = TuiAppState::oh_my_soup();
+    standalone.chrome.thinking_effort = ThinkingEffort::High;
+    assert_eq!(
+        dispatch_terminal_key(&mut standalone, press(KeyCode::BackTab)),
+        KeyDispatchOutcome::None
+    );
+    assert_eq!(standalone.chrome.thinking_effort, ThinkingEffort::Xhigh);
+}
+
+#[test]
+fn h7_reasoning_delta_and_turn_failed_clear_working_state_while_error_does_not() {
+    let mut state = TuiAppState::oh_my_soup();
+    state.chrome.show_welcome = false;
+    let sid = SessionId::initial();
+    let rid = RunId::initial();
+    let tid = TurnId::initial();
+
+    state.apply_event(&EngineEvent::TurnStarted {
+        session_id: sid,
+        run_id: rid,
+        turn_id: tid,
+    });
+    assert_eq!(state.dock.active_turn_id, Some(tid));
+    assert_eq!(state.dock.active_run_id, Some(rid));
+    assert!(state.chrome.turn_started_at_ms.is_some());
+
+    // AssistantReasoningDelta streams thinking trace into `thinking_traces`
+    state.apply_event(&EngineEvent::AssistantReasoningDelta {
+        session_id: sid,
+        run_id: rid,
+        turn_id: tid,
+        delta: "Analyzing safety invariants...".to_owned(),
+    });
+    assert_eq!(
+        state.assistant_thinking_text(tid),
+        Some("Analyzing safety invariants...")
+    );
+    assert!(state.thinking_traces[&tid].tokens > 0);
+
+    // Generic EngineEvent::Error / Warning MUST NOT prematurely clear the active turn!
+    state.apply_event(&EngineEvent::Warning {
+        code: "RATE_LIMIT_RETRY".to_owned(),
+        message: "retrying backoff".to_owned(),
+    });
+    state.apply_event(&EngineEvent::Error {
+        code: "TRANSIENT_WARN".to_owned(),
+        message: "recoverable stream glitch".to_owned(),
+    });
+    assert_eq!(state.dock.active_turn_id, Some(tid));
+    assert_eq!(state.dock.active_run_id, Some(rid));
+    assert!(state.chrome.turn_started_at_ms.is_some());
+
+    let working_snap = buffer_to_string(&render_oh_my_soup_to_test_buffer(&state, 100, 20));
+    assert!(working_snap.contains("Working…"), "{working_snap}");
+
+    // EngineEvent::TurnFailed clears active turn/run/timer, updates status, and pushes Error notice!
+    state.apply_event(&EngineEvent::TurnFailed {
+        session_id: sid,
+        run_id: rid,
+        turn_id: tid,
+        code: "PROVIDER_UNAVAILABLE".to_owned(),
+        message: "upstream 503 service unavailable".to_owned(),
+    });
+    assert_eq!(state.dock.active_turn_id, None);
+    assert_eq!(state.dock.active_run_id, None);
+    assert_eq!(state.chrome.turn_started_at_ms, None);
+    assert_eq!(state.dock.status_label, "Failed: PROVIDER_UNAVAILABLE");
+    assert!(matches!(
+        state.transcript.last(),
+        Some(TranscriptEntry::Notice {
+            level: NoticeLevel::Error,
+            code,
+            message,
+        }) if code == "PROVIDER_UNAVAILABLE" && message == "upstream 503 service unavailable"
+    ));
+
+    let failed_snap = buffer_to_string(&render_oh_my_soup_to_test_buffer(&state, 100, 20));
+    assert!(
+        !failed_snap.contains("Working…"),
+        "Working… shimmer must stop after TurnFailed:\n{failed_snap}"
+    );
+}
+
+#[tokio::test]
+async fn h4_h7_run_with_input_channel_handles_paste_resize_and_turn_failed_stream() {
+    let (_ch, driver, _untrusted) =
+        TrustedTuiApprovalChannel::new_isolated(8, Duration::from_secs(2));
+    let (update_tx, update_rx) = mpsc::channel(16);
+    let (prompt_tx, mut prompt_rx) = mpsc::channel(8);
+    let (input_tx, mut input_rx) = mpsc::channel(32);
+
+    let mut chrome = UiChromeConfig::default();
+    chrome.show_welcome = false;
+    let mut session = InteractiveTuiSession::new(chrome, driver, update_rx, prompt_tx)
+        .with_frame_interval(Duration::from_millis(12));
+
+    let sid = SessionId::initial();
+    let rid = RunId::initial();
+    let tid = TurnId::initial();
+    update_tx
+        .send(InteractiveRuntimeUpdate::Engine(EngineEvent::TurnStarted {
+            session_id: sid,
+            run_id: rid,
+            turn_id: tid,
+        }))
+        .await
+        .unwrap();
+    update_tx
+        .send(InteractiveRuntimeUpdate::Engine(EngineEvent::TurnFailed {
+            session_id: sid,
+            run_id: rid,
+            turn_id: tid,
+            code: "E_FAIL".to_owned(),
+            message: "turn aborted".to_owned(),
+        }))
+        .await
+        .unwrap();
+
+    let feeder = tokio::spawn(async move {
+        input_tx
+            .send(Ok(TerminalInputEvent::Paste("lineA\r\nlineB".to_owned())))
+            .await
+            .unwrap();
+        input_tx
+            .send(Ok(TerminalInputEvent::Resize(90, 28)))
+            .await
+            .unwrap();
+        input_tx
+            .send(Ok(TerminalInputEvent::Key(press(KeyCode::Enter))))
+            .await
+            .unwrap();
+        input_tx
+            .send(Ok(TerminalInputEvent::Key(ctrl('c'))))
+            .await
+            .unwrap();
+    });
+
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        session.run_with_input_channel(&mut terminal, &mut input_rx),
+    )
+    .await
+    .expect("run_with_input_channel must exit promptly on Ctrl+C")
+    .unwrap();
+    feeder.await.unwrap();
+
+    assert_eq!(prompt_rx.try_recv().ok().as_deref(), Some("lineA\nlineB"));
+    assert_eq!(session.state.dock.active_turn_id, None);
+    assert_eq!(session.state.dock.status_label, "Failed: E_FAIL");
+}
+
+#[tokio::test]
+async fn h8_approval_timeout_and_cancellation_dismiss_modal_and_release_keyboard() {
+    let (channel, driver, _untrusted) =
+        TrustedTuiApprovalChannel::new_isolated(8, Duration::from_millis(60));
+    let channel = Arc::new(channel);
+    let (_update_tx, update_rx) = mpsc::channel(8);
+    let (prompt_tx, _prompt_rx) = mpsc::channel(8);
+
+    let mut session =
+        InteractiveTuiSession::new(UiChromeConfig::default(), driver, update_rx, prompt_tx);
+
+    // 1. Timeout dismisses modal automatically and releases keyboard input back to composer!
+    let ch_clone = Arc::clone(&channel);
+    let req = sample_approval_request("appr-timeout-1");
+    let task = tokio::spawn(async move { ch_clone.request_approval(req).await });
+
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    session.drain_pending_updates(3_100);
+    assert!(session.state.approval_modal.is_some());
+
+    // Mismatched dismissal id MUST NOT close the active modal
+    assert!(!session.state.dismiss_approval_modal("appr-wrong-id"));
+    assert!(session.state.approval_modal.is_some());
+
+    // While modal is open, typing 'z' is intercepted and does NOT enter the composer
+    session.handle_key_event(press(KeyCode::Char('z'))).await.unwrap();
+    assert_eq!(session.state.composer.text(), "");
+
+    // Wait for timeout -> fail-closed Denied + Expired lifecycle dismissal!
+    let decision = task.await.unwrap().unwrap();
+    assert!(matches!(decision, ApprovalDecision::Denied { .. }));
+
+    session.drain_pending_updates(3_200);
+    assert!(
+        session.state.approval_modal.is_none(),
+        "timed-out approval modal MUST vanish automatically"
+    );
+    // Keyboard is immediately freed for composer typing!
+    session.handle_key_event(press(KeyCode::Char('z'))).await.unwrap();
+    assert_eq!(session.state.composer.text(), "z");
+
+    // 2. Cancellation (dropped future) also emits Dismissed { Cancelled }!
+    let (channel2, mut driver2, _untrusted2) =
+        TrustedTuiApprovalChannel::new_isolated(8, Duration::from_secs(30));
+    let channel2 = Arc::new(channel2);
+    let ch2_clone = Arc::clone(&channel2);
+    let req2 = sample_approval_request("appr-cancel-2");
+    let cancel_task = tokio::spawn(async move { ch2_clone.request_approval(req2).await });
+
+    let ev1 = driver2.next_lifecycle_event().await.unwrap();
+    assert!(matches!(
+        ev1,
+        ApprovalLifecycleEvent::Requested(ref r) if r.approval_id == "appr-cancel-2"
+    ));
+
+    cancel_task.abort();
+    let _ = cancel_task.await;
+
+    let ev2 = tokio::time::timeout(Duration::from_millis(200), driver2.next_lifecycle_event())
+        .await
+        .expect("cancellation must emit lifecycle dismissal")
+        .unwrap();
+    assert_eq!(
+        ev2,
+        ApprovalLifecycleEvent::Dismissed {
+            approval_id: "appr-cancel-2".to_owned(),
+            reason: ApprovalDismissReason::Cancelled,
+        }
+    );
+}
+
+#[test]
+fn m1_history_navigation_preserves_and_restores_unsent_draft_and_detaches_on_edit() {
+    let mut editor = ComposerEditor::new();
+    editor.set_text("first sent");
+    assert_eq!(editor.take_submission(), "first sent");
+    editor.set_text("second sent");
+    assert_eq!(editor.take_submission(), "second sent");
+
+    // Compose unsent draft with cursor in the middle ("unsent |draft")
+    editor.set_text("unsent draft");
+    for _ in 0..5 {
+        editor.move_left();
+    }
+    let saved_cursor = editor.cursor_byte();
+    assert_eq!(saved_cursor, 7);
+
+    // Up twice through history
+    editor.history_prev();
+    assert_eq!(editor.text(), "second sent");
+    editor.history_prev();
+    assert_eq!(editor.text(), "first sent");
+
+    // Down twice -> restores BOTH unsent draft AND exact cursor offset!
+    editor.history_next();
+    assert_eq!(editor.text(), "second sent");
+    editor.history_next();
+    assert_eq!(editor.text(), "unsent draft");
+    assert_eq!(editor.cursor_byte(), saved_cursor);
+
+    // Editing a recalled history entry detaches from history so Down doesn't discard the edit
+    editor.history_prev();
+    assert_eq!(editor.text(), "second sent");
+    editor.insert_char('!');
+    assert_eq!(editor.text(), "second sent!");
+    editor.history_next();
+    assert_eq!(editor.text(), "second sent!");
+}
+
+#[test]
+fn m4_scroll_offset_clamps_to_layout_max_scroll_and_updates_on_resize() {
+    let mut state = TuiAppState::oh_my_soup();
+    state.chrome.show_welcome = false;
+    for i in 0..12 {
+        state.push_user_message(format!("Message number {i}"));
+    }
+
+    // Initial render at height 12 establishes exact `last_max_scroll`
+    let _ = render_oh_my_soup_to_test_buffer(&state, 60, 12);
+    let max_scroll = state.last_max_scroll().expect("layout records max_scroll");
+    assert!(max_scroll > 0);
+
+    // Press PageUp 50 times -> scroll_offset MUST clamp at max_scroll instead of accumulating to 400!
+    for _ in 0..50 {
+        dispatch_terminal_key(&mut state, press(KeyCode::PageUp));
+    }
+    assert_eq!(state.scroll_offset, max_scroll);
+
+    // A SINGLE PageDown scrolls immediately down by 8 (or to 0 if max_scroll < 8)
+    dispatch_terminal_key(&mut state, press(KeyCode::PageDown));
+    assert_eq!(state.scroll_offset, max_scroll.saturating_sub(8));
+
+    // Resizing taller reduces max_scroll and clamping updates scroll_offset cleanly
+    state.scroll_up(max_scroll);
+    let _ = render_oh_my_soup_to_test_buffer(&state, 60, 100);
+    let taller_max = state.last_max_scroll().unwrap();
+    assert_eq!(taller_max, 0);
+    state.clamp_scroll_to_last_layout();
+    assert_eq!(state.scroll_offset, 0);
+}
+
+#[test]
+fn m5_render_cache_reuses_completed_transcript_entries_across_frames_and_invalidates_cleanly() {
+    let mut state = TuiAppState::oh_my_soup();
+    state.chrome.show_welcome = false;
+    let sid = SessionId::initial();
+    let rid = RunId::initial();
+    let tid = TurnId::initial();
+
+    state.push_user_message("Show markdown");
+    state.apply_event(&EngineEvent::AssistantTextDelta {
+        session_id: sid,
+        turn_id: tid,
+        delta: "## Cached\n```rust\nfn main() {}\n```".to_owned(),
+    });
+    state.apply_event(&EngineEvent::TurnCompleted {
+        session_id: sid,
+        run_id: rid,
+        turn_id: tid,
+        finish_reason: ProviderFinishReason::Stop,
+    });
+
+    // Frame 1 populates cache (2 misses: User + completed Assistant)
+    let _ = render_oh_my_soup_to_test_buffer(&state, 80, 24);
+    let (hits1, misses1) = state.render_cache_stats();
+    assert_eq!(hits1, 0);
+    assert_eq!(misses1, 2);
+
+    // Frame 2 & 3 at same width/theme/expanded hit cache with ZERO additional misses!
+    let _ = render_oh_my_soup_to_test_buffer(&state, 80, 24);
+    let _ = render_oh_my_soup_to_test_buffer(&state, 80, 24);
+    let (hits3, misses3) = state.render_cache_stats();
+    assert_eq!(hits3, 4);
+    assert_eq!(misses3, 2);
+
+    // Changing width invalidates cache and re-renders at the new width
+    let _ = render_oh_my_soup_to_test_buffer(&state, 100, 24);
+    let (hits4, misses4) = state.render_cache_stats();
+    assert_eq!(hits4, 4);
+    assert_eq!(misses4, 4);
+}
+
+#[test]
+fn m6_help_notice_and_long_fenced_code_lines_soft_wrap_without_right_edge_clipping() {
+    let mut state = TuiAppState::oh_my_soup();
+    state.chrome.show_welcome = false;
+
+    // 1. `/help` notice wraps cleanly inside an 80-col viewport so tail commands & key hints stay visible!
+    state.execute_slash_command("/help");
+    let help_snap = buffer_to_string(&render_to_test_buffer(&state, 80, 24));
+    assert!(help_snap.contains("Warning [HELP]:"), "{help_snap}");
+    assert!(help_snap.contains("/doctor"), "wrapped /help lost /doctor:\n{help_snap}");
+    assert!(help_snap.contains("/quit"), "wrapped /help lost /quit:\n{help_snap}");
+    assert!(
+        help_snap.contains("Ctrl+C quit"),
+        "wrapped /help clipped trailing key hints:\n{help_snap}"
+    );
+
+    // 2. Long fenced code line soft-wraps with `│ ` gutter instead of clipping at column 60!
+    let mut code_state = TuiAppState::oh_my_soup();
+    code_state.chrome.show_welcome = false;
+    let sid = SessionId::initial();
+    let tid = TurnId::initial();
+    code_state.apply_event(&EngineEvent::AssistantTextDelta {
+        session_id: sid,
+        turn_id: tid,
+        delta: "```rust\nlet very_long_variable_name = \"prefix_chunk_middle_chunk_UNIQUE_TAIL_MARKER_999\";\n```"
+            .to_owned(),
+    });
+    let code_snap = buffer_to_string(&render_to_test_buffer(&code_state, 60, 20));
+    assert!(
+        code_snap.contains("UNIQUE_TAIL_MARKER_999"),
+        "long fenced code line was clipped instead of soft-wrapped:\n{code_snap}"
+    );
+    let gutter_rows = code_snap.lines().filter(|l| l.starts_with("  │ ")).count();
+    assert!(
+        gutter_rows >= 2,
+        "expected wrapped fenced code line to span >= 2 guttered rows, got {gutter_rows}:\n{code_snap}"
+    );
+}
