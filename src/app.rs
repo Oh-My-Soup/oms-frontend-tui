@@ -9,7 +9,7 @@ use std::{
     collections::{BTreeMap, HashMap},
     sync::{
         Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering},
     },
 };
 
@@ -262,11 +262,14 @@ impl UiChromeConfig {
     }
 }
 
-/// Interior-mutable record of the most recent transcript `max_scroll` computed by the renderer.
+/// Interior-mutable record of the most recent transcript layout computed by the renderer.
 #[derive(Debug, Default)]
-pub(crate) struct ScrollBounds {
+struct ScrollBounds {
     known: AtomicBool,
     max_scroll: AtomicUsize,
+    /// How much `max_scroll` has changed since `scroll_offset` was set. The offset counts from the
+    /// end, so without this new text would move away what somebody is reading.
+    growth: AtomicIsize,
 }
 
 impl Clone for ScrollBounds {
@@ -274,17 +277,18 @@ impl Clone for ScrollBounds {
         Self {
             known: AtomicBool::new(self.known.load(Ordering::Relaxed)),
             max_scroll: AtomicUsize::new(self.max_scroll.load(Ordering::Relaxed)),
+            growth: AtomicIsize::new(self.growth.load(Ordering::Relaxed)),
         }
     }
 }
 
 impl ScrollBounds {
-    pub(crate) fn record(&self, max_scroll: usize) {
+    fn record(&self, max_scroll: usize) {
         self.max_scroll.store(max_scroll, Ordering::Relaxed);
         self.known.store(true, Ordering::Release);
     }
 
-    pub(crate) fn get(&self) -> Option<usize> {
+    fn get(&self) -> Option<usize> {
         if self.known.load(Ordering::Acquire) {
             Some(self.max_scroll.load(Ordering::Relaxed))
         } else {
@@ -468,9 +472,28 @@ impl TuiAppState {
         self.clamp_scroll_to_last_layout();
     }
 
-    /// Record the maximum scrollable line offset computed during the most recent frame layout.
-    pub(crate) fn record_layout_max_scroll(&self, max_scroll: usize) {
+    /// Record that no part of the transcript is visible.
+    pub(crate) fn record_hidden_transcript(&self) {
+        self.scroll_bounds.record(0);
+    }
+
+    /// Record a layout that can scroll by `max_scroll` rows. Returns the scroll offset for it. If only
+    /// rows were added or the height has changed, the first visible row stays the same.
+    pub(crate) fn record_transcript_layout(&self, max_scroll: usize, has_same_rows: bool) -> usize {
+        let growth = match self.scroll_bounds.get() {
+            // With 0 the end was visible, and it stays visible.
+            Some(previous @ 1..) if has_same_rows && self.scroll_offset > 0 => {
+                let earlier = self.scroll_bounds.growth.load(Ordering::Relaxed);
+                let added = max_scroll.checked_signed_diff(previous).unwrap_or(0);
+                earlier.saturating_add(added)
+            }
+            _ => 0,
+        };
         self.scroll_bounds.record(max_scroll);
+        self.scroll_bounds.growth.store(growth, Ordering::Relaxed);
+        self.scroll_offset
+            .saturating_add_signed(growth)
+            .min(max_scroll)
     }
 
     /// Return the most recent layout `max_scroll`, if at least one frame has been rendered.
@@ -481,11 +504,15 @@ impl TuiAppState {
     /// Explicitly clamp `scroll_offset` to `max_scroll` and remember `max_scroll` as the active bound.
     pub fn clamp_scroll_offset(&mut self, max_scroll: usize) {
         self.scroll_bounds.record(max_scroll);
-        self.scroll_offset = self.scroll_offset.min(max_scroll);
+        self.clamp_scroll_to_last_layout();
     }
 
-    /// Clamp `scroll_offset` against the last recorded layout `max_scroll`, if known.
+    /// Move `scroll_offset` to what the last layout has shown, if known.
     pub fn clamp_scroll_to_last_layout(&mut self) {
+        let growth = std::mem::take(self.scroll_bounds.growth.get_mut());
+        if self.scroll_offset > 0 {
+            self.scroll_offset = self.scroll_offset.saturating_add_signed(growth);
+        }
         if let Some(max_scroll) = self.scroll_bounds.get() {
             self.scroll_offset = self.scroll_offset.min(max_scroll);
         }
@@ -501,6 +528,7 @@ impl TuiAppState {
 
     /// Scroll backward (upward) in the transcript by `rows`, clamped to the last known `max_scroll`.
     pub fn scroll_up(&mut self, rows: usize) {
+        self.clamp_scroll_to_last_layout();
         self.scroll_offset = self.scroll_offset.saturating_add(rows);
         self.clamp_scroll_to_last_layout();
     }

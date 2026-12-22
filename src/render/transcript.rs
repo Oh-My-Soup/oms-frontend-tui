@@ -24,13 +24,6 @@ use crate::{
     welcome::{WelcomeCardSpec, render_welcome_card},
 };
 
-/// The rows of the transcript that a frame shows.
-pub(super) struct TranscriptWindow {
-    pub lines: Vec<Line<'static>>,
-    /// How far the transcript can scroll up.
-    pub max_scroll: usize,
-}
-
 /// Rows of the transcript, from top to bottom.
 enum Section {
     /// Rows that change with the time.
@@ -39,16 +32,17 @@ enum Section {
     Cached(usize),
 }
 
-/// Lay out the transcript and take the `height` rows that are visible.
+/// Lay out the transcript and take the `height` rows that are visible. `state` learns how far it can
+/// scroll.
 ///
 /// Only visible rows are copied, because the transcript of a long session has many thousand rows
 /// and this runs for every frame.
-pub(super) fn render_transcript_window(
+pub(super) fn render_visible_transcript(
     theme: &OmsTheme,
     state: &TuiAppState,
     width: usize,
     height: usize,
-) -> TranscriptWindow {
+) -> Vec<Line<'static>> {
     // A panic while the cache was locked leaves entries that are missing, but none that are wrong.
     let mut guard = state
         .render_cache
@@ -56,6 +50,7 @@ pub(super) fn render_transcript_window(
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
     let cache = &mut *guard;
+    let has_same_rows = keep_valid_rows(theme, state, width, cache);
     let sections = lay_out_sections(theme, state, width, cache);
     let rows_of = |section: &Section| -> usize {
         match section {
@@ -66,7 +61,8 @@ pub(super) fn render_transcript_window(
 
     let total: usize = sections.iter().map(rows_of).sum();
     let max_scroll = total.saturating_sub(height);
-    let mut skip = max_scroll - state.scroll_offset.min(max_scroll);
+    let offset = state.record_transcript_layout(max_scroll, has_same_rows);
+    let mut skip = max_scroll.saturating_sub(offset);
     let mut lines = Vec::with_capacity(height.min(total));
     for section in &sections {
         let rows = match section {
@@ -82,7 +78,33 @@ pub(super) fn render_transcript_window(
             break;
         }
     }
-    TranscriptWindow { lines, max_scroll }
+    lines
+}
+
+/// Drop the rows of entries that are gone, or all rows if the layout has changed. Returns whether it is
+/// the same.
+fn keep_valid_rows(
+    theme: &OmsTheme,
+    state: &TuiAppState,
+    width: usize,
+    cache: &mut TranscriptRenderCacheInner,
+) -> bool {
+    let theme_fingerprint = fingerprint_theme(theme);
+    let is_same = cache.width == width
+        && cache.theme_fingerprint == theme_fingerprint
+        && cache.expanded == state.chrome.expanded
+        && cache.show_thinking == state.chrome.show_thinking;
+    if is_same {
+        let len = state.transcript.len();
+        cache.entries.retain(|&idx, _| idx < len);
+    } else {
+        cache.width = width;
+        cache.theme_fingerprint = theme_fingerprint;
+        cache.expanded = state.chrome.expanded;
+        cache.show_thinking = state.chrome.show_thinking;
+        cache.entries.clear();
+    }
+    is_same
 }
 
 /// Render what is not in `cache` yet, and return all sections in order.
@@ -118,24 +140,7 @@ fn lay_out_sections(
         sections.push(Section::Fresh(welcome));
     }
 
-    let theme_fp = fingerprint_theme(theme);
     let expanded = state.chrome.expanded;
-    let show_thinking = state.chrome.show_thinking;
-    if cache.width != width
-        || cache.theme_fingerprint != theme_fp
-        || cache.expanded != expanded
-        || cache.show_thinking != show_thinking
-    {
-        cache.width = width;
-        cache.theme_fingerprint = theme_fp;
-        cache.expanded = expanded;
-        cache.show_thinking = show_thinking;
-        cache.entries.clear();
-    } else {
-        let len = state.transcript.len();
-        cache.entries.retain(|&idx, _| idx < len);
-    }
-
     for (entry_index, entry) in state.transcript.iter().enumerate() {
         match entry {
             TranscriptEntry::User { text } => {
@@ -151,7 +156,7 @@ fn lay_out_sections(
                     .get(turn_id)
                     .filter(|trace| !trace.thinking_text.is_empty());
                 let visible_thought = trace
-                    .filter(|_| expanded || show_thinking)
+                    .filter(|_| expanded || state.chrome.show_thinking)
                     .map(|trace| trace.thinking_text.as_str());
                 if let (Some(trace), None) = (trace, visible_thought) {
                     // The animated glyph depends on `now_ms`.

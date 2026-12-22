@@ -248,3 +248,35 @@ fn the_end_of_a_run_completes_the_answers_of_all_its_rounds() {
         assert_eq!(ends, [(true, None), (true, reason)]);
     }
 }
+
+#[test]
+fn text_that_somebody_reads_stays_while_the_turn_goes_on() {
+    let mut state = new_state();
+    for index in 0..20 {
+        state.push_user_message(format!("message {index}"));
+    }
+    screen(&state, 60, 20);
+    state.scroll_up(12);
+    let transcript = |state: &TuiAppState| -> Vec<String> {
+        let snap = screen(state, 60, 20);
+        snap.lines().take(15).map(str::to_owned).collect()
+    };
+    let before = transcript(&state);
+
+    tool_status(&mut state, EffectLifecycleState::Dispatched);
+    assert_eq!(transcript(&state), before);
+    // The interactive session does this after every frame.
+    state.clamp_scroll_to_last_layout();
+    assistant_text(&mut state, 1, "one\ntwo\nthree\n");
+    assert_eq!(transcript(&state), before);
+    assistant_text(&mut state, 1, "four\nfive\n");
+    assert_eq!(transcript(&state), before);
+    assert_eq!(transcript(&state), before, "a frame without new text");
+
+    state.scroll_down(1);
+    assert_eq!(transcript(&state)[..14], before[1..]);
+    state.scroll_down(1_000);
+    assert!(screen(&state, 60, 20).contains("five"));
+    assistant_text(&mut state, 1, "six\n");
+    assert!(screen(&state, 60, 20).contains("six"), "follows the end");
+}

@@ -4,7 +4,7 @@ use ratatui::{Frame, buffer::Buffer, layout::Rect, style::Style, text::Line};
 
 use super::{
     approval_dialog::render_dock_approval_dialog, contract_view::render_phase2_contract_frame,
-    transcript::render_transcript_window, working_row::render_dock_working_row,
+    transcript::render_visible_transcript, working_row::render_dock_working_row,
 };
 use crate::{
     app::TuiAppState,
@@ -183,12 +183,11 @@ pub fn render_oh_my_soup_frame(frame: &mut Frame<'_>, state: &TuiAppState) {
     let transcript_h = total_height.saturating_sub(popup_h + composer_h + dock_h);
 
     if transcript_h > 0 {
-        let window = render_transcript_window(&theme, state, width, transcript_h);
-        state.record_layout_max_scroll(window.max_scroll);
+        let transcript_lines = render_visible_transcript(&theme, state, width, transcript_h);
         let transcript_rect = Rect::new(area.x, area.y, area.width, transcript_h as u16);
-        render_raw_lines(frame.buffer_mut(), transcript_rect, &window.lines);
+        render_raw_lines(frame.buffer_mut(), transcript_rect, &transcript_lines);
     } else {
-        state.record_layout_max_scroll(0);
+        state.record_hidden_transcript();
     }
 
     let mut cur_y = area.y + transcript_h as u16;
