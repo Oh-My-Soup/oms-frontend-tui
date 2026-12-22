@@ -5,7 +5,9 @@ use std::time::{Duration, Instant};
 /// How long no key may arrive after a prompt became visible before a key can answer it.
 ///
 /// Somebody who is typing needs this long to notice the prompt. The next letter could be a `y`.
-pub(super) const SETTLE_TIME: Duration = Duration::from_millis(500);
+/// It is also longer than the usual delay before a held key repeats, which is up to 660 ms.
+/// Otherwise the key that answers one prompt could also answer the next one.
+pub(super) const SETTLE_TIME: Duration = Duration::from_millis(700);
 
 /// Knows since when the current prompt is on the screen.
 #[derive(Debug)]
@@ -71,5 +73,15 @@ mod tests {
         guard.frame_drawn(None, at(9_010));
         guard.frame_drawn(Some(2), at(9_020));
         assert!(!guard.accepts_key(2, at(9_030)));
+    }
+
+    #[test]
+    fn the_first_repeat_of_a_held_key_does_not_answer_the_next_prompt() {
+        let pressed = Instant::now();
+        let mut guard = AnswerGuard::new(SETTLE_TIME);
+        // The key has just answered prompt 1, and prompt 2 opens at once.
+        guard.frame_drawn(Some(2), pressed);
+        assert!(!guard.accepts_key(2, pressed + Duration::from_millis(660)));
+        assert!(!guard.accepts_key(2, pressed + Duration::from_millis(700)));
     }
 }
