@@ -6,7 +6,10 @@ use ratatui::{
 };
 
 use super::code_highlight::highlight_code_lines;
-use crate::{text_layout::wrap_plain_text, theme::OmsTheme};
+use crate::{
+    text_layout::{expand_tabs, wrap_plain_text},
+    theme::OmsTheme,
+};
 
 /// Render assistant Markdown prose (`#`, `##`, `###` headings, `` `inline code` ``,
 /// fenced code blocks with language badges & keyword coloring, `•` bullets, and `▏` blockquotes).
@@ -43,7 +46,7 @@ pub(super) fn render_assistant_markdown(
     let mut in_fence = false;
     let mut fence_lang = String::new();
 
-    for raw_line in text.split('\n') {
+    for raw_line in expand_tabs(text).split('\n') {
         let trimmed = raw_line.trim_start();
         if let Some(after_ticks) = trimmed.strip_prefix("```") {
             if in_fence {

@@ -10,7 +10,7 @@ use ratatui::{
 use unicode_width::UnicodeWidthStr;
 
 use crate::{
-    text_layout::clip_to_cols,
+    text_layout::{clip_to_cols, display_width},
     theme::{OmsTheme, RgbColor, SymbolTable, ThinkingEffort},
     tsp::sanitize_terminal_text,
 };
@@ -334,7 +334,7 @@ fn build_left_group_spans(
     let pie = sym.effort_pie(input.thinking_effort);
     let clean_model = sanitize_terminal_text(input.model_label).replace(['\n', '\t'], " ");
     let model_full = format!("{pie} {}", clean_model.trim());
-    let model_w = UnicodeWidthStr::width(model_full.as_str());
+    let model_w = display_width(&model_full);
     let model_style = Style::default()
         .fg(theme.status_line_model.to_ratatui())
         .bg(bg);
@@ -342,7 +342,7 @@ fn build_left_group_spans(
     // 3. Workspace + optional git piece
     let (cwd_icon, short_cwd) = format_workspace_cwd(input.cwd_display, input.home_dir, sym);
     let cwd_text = format!("{cwd_icon} {short_cwd}");
-    let cwd_w = UnicodeWidthStr::width(cwd_text.as_str());
+    let cwd_w = display_width(&cwd_text);
     let cwd_style = Style::default()
         .fg(theme.status_line_path.to_ratatui())
         .bg(bg);
@@ -354,7 +354,7 @@ fn build_left_group_spans(
         .filter(|name| !name.is_empty())
         .map(|branch| {
             let txt = format!(" {} {branch}", sym.git);
-            let w = UnicodeWidthStr::width(txt.as_str());
+            let w = display_width(&txt);
             let color = if input.git_dirty {
                 theme.status_line_git_dirty
             } else {
@@ -394,7 +394,7 @@ fn build_left_group_spans(
         // Truncate model label to fit narrow width
         let avail = budget - total - sep_w;
         let truncated = clip_to_cols(&model_full, avail);
-        let tw = UnicodeWidthStr::width(truncated.as_str());
+        let tw = display_width(&truncated);
         if tw > 0 {
             out.push(Span::styled(sep_str, sep_style));
             out.push(Span::styled(truncated, model_style));

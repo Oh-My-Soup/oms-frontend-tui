@@ -1,11 +1,9 @@
 //! The transcript: welcome card, messages, thinking, tool cards and notices.
 
-use oms_contracts::EffectLifecycleState;
 use ratatui::{
     style::{Modifier, Style},
     text::{Line, Span},
 };
-use unicode_width::UnicodeWidthStr;
 
 use super::{
     cache::{
@@ -18,7 +16,7 @@ use super::{
 use crate::{
     app::{NoticeLevel, TranscriptEntry, TuiAppState},
     status_bar::format_context_window,
-    text_layout::{wrap_plain_text, wrap_soft_words},
+    text_layout::{display_width, expand_tabs, wrap_plain_text, wrap_soft_words},
     theme::OmsTheme,
     tsp::sanitize_terminal_text,
     welcome::{WelcomeCardSpec, render_welcome_card},
@@ -179,13 +177,7 @@ pub(super) fn build_oh_my_soup_transcript_lines(
                 }
             }
             TranscriptEntry::Tool(tool) => {
-                let is_active = matches!(
-                    tool.state,
-                    EffectLifecycleState::Proposed
-                        | EffectLifecycleState::Authorized
-                        | EffectLifecycleState::Dispatched
-                );
-                if is_active {
+                if tool.is_pending() {
                     lines.extend(render_tool_card(
                         theme,
                         tool,
@@ -243,9 +235,9 @@ fn render_user_bubble(theme: &OmsTheme, text: &str, width: usize) -> Vec<Line<'s
 
     let mut rows = Vec::new();
     rows.push(blank_fill.clone());
-    for raw_line in text.split('\n') {
+    for raw_line in expand_tabs(text).split('\n') {
         for wrapped in wrap_plain_text(raw_line, inner) {
-            let w = UnicodeWidthStr::width(wrapped.as_str());
+            let w = display_width(&wrapped);
             let pad = " ".repeat(inner.saturating_sub(w));
             rows.push(Line::from(Span::styled(format!(" {wrapped}{pad} "), style)));
         }
@@ -261,7 +253,7 @@ fn render_expanded_thinking(theme: &OmsTheme, thinking: &str, width: usize) -> V
         .add_modifier(Modifier::ITALIC);
     let inner = width.saturating_sub(4).max(1);
     let mut rows = Vec::new();
-    for raw_line in thinking.split('\n') {
+    for raw_line in expand_tabs(thinking).split('\n') {
         for part in wrap_plain_text(raw_line, inner) {
             rows.push(Line::from(Span::styled(format!("  {part}"), style)));
         }
@@ -330,12 +322,13 @@ fn render_notice_lines(
     let st = Style::default().fg(color.to_ratatui()).bg(term_bg);
     let bold_st = st.add_modifier(Modifier::BOLD);
     let prefix = format!("  {glyph} {label} [{code}]: ");
-    let prefix_w = UnicodeWidthStr::width(prefix.as_str());
+    let prefix_w = display_width(&prefix);
     let cont_indent = "    ";
     let cont_indent_w = cont_indent.len();
     let cont_budget = width.saturating_sub(cont_indent_w).max(1);
 
     let mut out = Vec::new();
+    let message = expand_tabs(message);
     let mut paragraphs = message.split('\n');
     let first_para = paragraphs.next().unwrap_or("");
 

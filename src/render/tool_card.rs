@@ -7,7 +7,11 @@ use ratatui::{
 };
 use unicode_width::UnicodeWidthStr;
 
-use crate::{app::ToolExecutionView, text_layout::clip_to_cols, theme::OmsTheme};
+use crate::{
+    app::ToolExecutionView,
+    text_layout::{clip_to_cols, display_width, expand_tabs, wrap_soft_words},
+    theme::OmsTheme,
+};
 
 /// Maximum tool body lines shown when collapsed (`Ctrl+O` expands all lines).
 pub const COLLAPSED_TOOL_BODY_LIMIT: usize = 6;
@@ -28,12 +32,7 @@ pub(super) fn render_tool_card(
 
     let sym = theme.symbols();
     let box_g = sym.box_round;
-    let is_active = matches!(
-        tool.state,
-        EffectLifecycleState::Proposed
-            | EffectLifecycleState::Authorized
-            | EffectLifecycleState::Dispatched
-    );
+    let is_active = tool.is_pending();
     let is_err = tool.is_error
         || matches!(
             tool.state,
@@ -46,6 +45,8 @@ pub(super) fn render_tool_card(
         (theme.tool_pending_bg, sym.spinner_at(now_ms), theme.accent)
     } else if is_err {
         (theme.tool_error_bg, sym.status_error, theme.error)
+    } else if tool.state == EffectLifecycleState::Cancelled {
+        (theme.tool_pending_bg, sym.status_warning, theme.warning)
     } else {
         (theme.tool_success_bg, sym.status_success, theme.success)
     };
@@ -66,12 +67,19 @@ pub(super) fn render_tool_card(
     let right_w = UnicodeWidthStr::width(box_g.top_right);
     let max_head = width.saturating_sub(lead_w + right_w + 1);
 
-    let summary_raw =
+    // An outcome is announced before its details arrive.
+    let summary = expand_tabs(
         tool.terminal_summary
             .as_deref()
-            .unwrap_or(if is_active { "running" } else { "completed" });
-    let name_part = format!(" {}", tool.tool_name);
-    let summary_part = format!(" {summary_raw}");
+            .unwrap_or(match tool.state {
+                EffectLifecycleState::Completed | EffectLifecycleState::Recorded => "completed",
+                EffectLifecycleState::Failed => "failed",
+                EffectLifecycleState::Denied => "denied",
+                EffectLifecycleState::Cancelled => "cancelled",
+                EffectLifecycleState::OutcomeUnknown => "outcome unknown",
+                _ => "running",
+            }),
+    );
 
     let mut top_spans = vec![Span::styled(lead, border_style)];
     let mut head_used = 0usize;
@@ -81,15 +89,17 @@ pub(super) fn render_tool_card(
         top_spans.push(Span::styled(glyph_str.to_owned(), glyph_style));
         head_used += gw;
     }
-    let nw = UnicodeWidthStr::width(name_part.as_str());
-    if head_used + nw <= max_head {
-        top_spans.push(Span::styled(name_part, title_style));
-        head_used += nw;
-    }
-    let sw = UnicodeWidthStr::width(summary_part.as_str());
-    if sw > 1 && head_used + sw <= max_head {
-        top_spans.push(Span::styled(summary_part, summary_style));
-        head_used += sw;
+    let name_part = clip_to_cols(
+        &format!(" {}", tool.tool_name.replace('\n', " ")),
+        max_head.saturating_sub(head_used),
+    );
+    head_used += display_width(&name_part);
+    top_spans.push(Span::styled(name_part, title_style));
+    let summary_width = 1 + display_width(&summary);
+    let summary_fits = !summary.contains('\n') && head_used + summary_width <= max_head;
+    if summary_fits {
+        top_spans.push(Span::styled(format!(" {summary}"), summary_style));
+        head_used += summary_width;
     }
     top_spans.push(Span::styled(" ".to_owned(), border_style));
     head_used += 1;
@@ -102,44 +112,42 @@ pub(super) fn render_tool_card(
 
     let mut rows = vec![Line::from(top_spans)];
 
-    // Collect body lines
-    let mut raw_body: Vec<String> = Vec::new();
-    for msg in &tool.progress_messages {
-        let suffix = match (tool.bytes_processed, tool.total_bytes) {
-            (Some(done), Some(total)) => format!(" ({done}/{total} bytes)"),
-            (Some(done), None) => format!(" ({done} bytes)"),
-            _ => String::new(),
-        };
-        raw_body.push(format!("{msg}{suffix}"));
-    }
-    for out_block in &tool.output_text {
-        for line in out_block.split('\n') {
-            raw_body.push(line.to_owned());
+    let inner = width.saturating_sub(4).max(1);
+    let row_limit = if expanded {
+        usize::MAX
+    } else {
+        COLLAPSED_TOOL_BODY_LIMIT
+    };
+    let mut body = BodyRows {
+        shown: Vec::new(),
+        total: 0,
+        limit: row_limit,
+    };
+    if !summary_fits {
+        for line in summary.split('\n') {
+            for row in wrap_soft_words(line, inner, inner) {
+                body.add(&row);
+            }
         }
     }
-    for det in &tool.details_lines {
-        raw_body.push(det.clone());
+    let progress_suffix = match (tool.bytes_processed, tool.total_bytes) {
+        (Some(done), Some(total)) => format!(" ({done}/{total} bytes)"),
+        (Some(done), None) => format!(" ({done} bytes)"),
+        _ => String::new(),
+    };
+    for msg in &tool.progress_messages {
+        body.add(msg);
+        body.append_to_last(&progress_suffix);
+    }
+    for text in tool.output_text.iter().chain(&tool.details_lines) {
+        body.add(text);
     }
     for art in &tool.artifacts {
-        raw_body.push(format!("artifact: {art}"));
+        body.add(&format!("artifact: {art}"));
     }
+    let hidden_count = body.total - body.shown.len();
 
-    let inner = width.saturating_sub(4).max(1);
-    let total_body = raw_body.len();
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "the sliced branch has raw_body.len() > COLLAPSED_TOOL_BODY_LIMIT"
-    )]
-    let (shown_lines, hidden_count) = if !expanded && total_body > COLLAPSED_TOOL_BODY_LIMIT {
-        (
-            &raw_body[..COLLAPSED_TOOL_BODY_LIMIT],
-            total_body - COLLAPSED_TOOL_BODY_LIMIT,
-        )
-    } else {
-        (&raw_body[..], 0usize)
-    };
-
-    for body_line in shown_lines {
+    for body_line in &body.shown {
         let line_style = if body_line.starts_with('+') {
             Style::default()
                 .fg(theme.tool_diff_added.to_ratatui())
@@ -155,7 +163,7 @@ pub(super) fn render_tool_card(
         };
 
         let clipped = clip_to_cols(body_line, inner);
-        let cw = UnicodeWidthStr::width(clipped.as_str());
+        let cw = display_width(&clipped);
         let pad = " ".repeat(inner.saturating_sub(cw));
         rows.push(Line::from(vec![
             Span::styled(format!("{} ", box_g.vertical), border_style),
@@ -170,7 +178,7 @@ pub(super) fn render_tool_card(
             sym.bracket_left, sym.bracket_right
         );
         let clipped = clip_to_cols(&hint, inner);
-        let cw = UnicodeWidthStr::width(clipped.as_str());
+        let cw = display_width(&clipped);
         let pad = " ".repeat(inner.saturating_sub(cw));
         rows.push(Line::from(vec![
             Span::styled(format!("{} ", box_g.vertical), border_style),
@@ -205,4 +213,31 @@ pub(super) fn render_tool_card(
     ]));
 
     rows
+}
+
+/// The rows of the card body, of which at most `limit` are kept.
+struct BodyRows {
+    shown: Vec<String>,
+    total: usize,
+    limit: usize,
+}
+
+impl BodyRows {
+    fn add(&mut self, text: &str) {
+        for line in text.split('\n') {
+            self.total += 1;
+            if self.shown.len() < self.limit {
+                self.shown.push(expand_tabs(line).into_owned());
+            }
+        }
+    }
+
+    /// Add `suffix` to the row that was added last, if it is shown.
+    fn append_to_last(&mut self, suffix: &str) {
+        if self.shown.len() == self.total {
+            if let Some(last) = self.shown.last_mut() {
+                last.push_str(suffix);
+            }
+        }
+    }
 }

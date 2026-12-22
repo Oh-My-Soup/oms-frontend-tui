@@ -56,6 +56,25 @@ pub struct ToolExecutionView {
     pub terminal_summary: Option<String>,
 }
 
+impl ToolExecutionView {
+    /// Whether the call has no outcome yet. It may still wait for approval.
+    pub(crate) const fn is_pending(&self) -> bool {
+        match self.state {
+            EffectLifecycleState::Proposed
+            | EffectLifecycleState::Prepared
+            | EffectLifecycleState::Authorized
+            | EffectLifecycleState::DispatchCommitted
+            | EffectLifecycleState::Dispatched => true,
+            EffectLifecycleState::Completed
+            | EffectLifecycleState::Recorded
+            | EffectLifecycleState::Failed
+            | EffectLifecycleState::Denied
+            | EffectLifecycleState::Cancelled
+            | EffectLifecycleState::OutcomeUnknown => false,
+        }
+    }
+}
+
 /// A single entry in the TUI transcript (`Main` surface region).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TranscriptEntry {

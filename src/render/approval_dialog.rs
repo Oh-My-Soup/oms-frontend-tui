@@ -9,7 +9,7 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::{
     app::{ApprovalModalSelection, ApprovalModalState, TuiAppState},
-    text_layout::{clip_to_cols, wrap_plain_text},
+    text_layout::{clip_to_cols, display_width, wrap_plain_text},
     theme::OmsTheme,
     tsp::{sanitize_approval_text, sanitize_terminal_text},
 };
@@ -146,7 +146,7 @@ pub(super) fn render_dock_approval_dialog(
         )
     };
     let title_clipped = clip_to_cols(&title_raw, width.saturating_sub(lead_w + right_w));
-    let title_w = UnicodeWidthStr::width(title_clipped.as_str());
+    let title_w = display_width(&title_clipped);
     let fill_top = width.saturating_sub(lead_w + title_w + right_w);
 
     let top_row = Line::from(vec![
@@ -160,7 +160,7 @@ pub(super) fn render_dock_approval_dialog(
 
     let boxed_row = |content: &str, style: Style| -> Line<'static> {
         let clipped = clip_to_cols(content, inner);
-        let cw = UnicodeWidthStr::width(clipped.as_str());
+        let cw = display_width(&clipped);
         let pad = " ".repeat(inner.saturating_sub(cw));
         Line::from(vec![
             Span::styled(format!("{} ", box_g.vertical), border_style),

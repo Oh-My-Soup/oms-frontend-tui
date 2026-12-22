@@ -1,0 +1,164 @@
+//! What the transcript shows of tool calls and messages, and where it scrolls.
+
+use oms_contracts::{
+    ContentBlock, EffectLifecycleState, EngineEvent, LogicalCallId, SessionId, ToolOutcome,
+    ToolOutput, ToolResultBlock, TurnId,
+};
+use oms_frontend_tui::{TuiAppState, buffer_to_string, render_oh_my_soup_to_test_buffer};
+use serde_json::json;
+
+fn new_state() -> TuiAppState {
+    let mut state = TuiAppState::oh_my_soup();
+    state.chrome.show_welcome = false;
+    state
+}
+
+fn screen(state: &TuiAppState, width: u16, height: u16) -> String {
+    buffer_to_string(&render_oh_my_soup_to_test_buffer(state, width, height))
+}
+
+fn tool_status(state: &mut TuiAppState, status: EffectLifecycleState) {
+    state.apply_event(&EngineEvent::ToolCallStatus {
+        session_id: SessionId::initial(),
+        turn_id: TurnId::initial(),
+        logical_call_id: LogicalCallId::new(1),
+        tool_name: "shell".to_owned(),
+        state: status,
+    });
+}
+
+fn finish_tool(state: &mut TuiAppState, outcome: ToolOutcome) {
+    state.apply_event(&EngineEvent::ToolCallFinished {
+        session_id: SessionId::initial(),
+        turn_id: TurnId::initial(),
+        result: ToolResultBlock {
+            logical_call_id: LogicalCallId::new(1),
+            provider_call_id: None,
+            provider_item_id: None,
+            tool_name: "shell".to_owned(),
+            outcome,
+        },
+    });
+}
+
+fn completed(text: &str, details_json: serde_json::Value) -> ToolOutcome {
+    ToolOutcome::Completed {
+        output: ToolOutput {
+            content_blocks: vec![ContentBlock::Text {
+                text: text.to_owned(),
+            }],
+            details_json,
+            is_error: false,
+            artifacts: vec![],
+        },
+    }
+}
+
+fn assistant_text(state: &mut TuiAppState, turn: u64, text: &str) {
+    state.apply_event(&EngineEvent::AssistantTextDelta {
+        session_id: SessionId::initial(),
+        turn_id: TurnId::new(turn),
+        delta: text.to_owned(),
+    });
+}
+
+#[test]
+fn only_a_finished_call_looks_finished() {
+    for (status, glyph, label) in [
+        (EffectLifecycleState::Proposed, "⣾", "running"),
+        (EffectLifecycleState::Prepared, "⣾", "running"),
+        (EffectLifecycleState::Authorized, "⣾", "running"),
+        (EffectLifecycleState::DispatchCommitted, "⣾", "running"),
+        (EffectLifecycleState::Dispatched, "⣾", "running"),
+        (EffectLifecycleState::Completed, "✔", "completed"),
+        (EffectLifecycleState::Recorded, "✔", "completed"),
+        (EffectLifecycleState::Failed, "✘", "failed"),
+        (EffectLifecycleState::Denied, "✘", "denied"),
+        (EffectLifecycleState::OutcomeUnknown, "✘", "outcome unknown"),
+        (EffectLifecycleState::Cancelled, "⚠", "cancelled"),
+    ] {
+        let mut state = new_state();
+        state.chrome.now_ms = 0;
+        tool_status(&mut state, status);
+        let snap = screen(&state, 80, 12);
+        assert!(
+            snap.contains(&format!("{glyph} shell {label} ")),
+            "{status:?}:\n{snap}"
+        );
+    }
+}
+
+#[test]
+fn a_reason_that_is_too_long_for_the_title_is_shown_below_it() {
+    let words: Vec<String> = (0..30).map(|index| format!("word{index:02}")).collect();
+    for message in [words.join(" "), words.join("\n")] {
+        let mut state = new_state();
+        finish_tool(
+            &mut state,
+            ToolOutcome::Failed {
+                error_code: "E_LONG".to_owned(),
+                message,
+                retryable: false,
+            },
+        );
+        let snap = screen(&state, 60, 50);
+        assert!(snap.contains("✘ shell"), "{snap}");
+        assert!(snap.contains("failed [E_LONG]"), "{snap}");
+        state.toggle_expanded();
+        let snap = screen(&state, 60, 50);
+        for word in &words {
+            assert!(snap.contains(word), "{word}:\n{snap}");
+        }
+    }
+}
+
+#[test]
+fn a_long_tool_name_is_cut_and_not_left_out() {
+    let mut state = new_state();
+    state.apply_event(&EngineEvent::ToolCallStatus {
+        session_id: SessionId::initial(),
+        turn_id: TurnId::initial(),
+        logical_call_id: LogicalCallId::new(1),
+        tool_name: "mcp__a_server_with_a_long_name__tool".to_owned(),
+        state: EffectLifecycleState::Dispatched,
+    });
+    let snap = screen(&state, 30, 12);
+    assert!(snap.contains("mcp__a_server"), "{snap}");
+}
+
+#[test]
+fn tabs_and_line_breaks_keep_text_apart() {
+    let mut state = new_state();
+    state.push_user_message("a\tb");
+    assistant_text(&mut state, 1, "x\ty\n```go\n\tfmt.Println()\n```");
+    finish_tool(
+        &mut state,
+        completed("1\t2", json!({ "diff": "first\nsecond" })),
+    );
+    let snap = screen(&state, 60, 40);
+    for expected in ["a    b", "x    y", "│     fmt.Println()", "1    2"] {
+        assert!(snap.contains(expected), "{expected}:\n{snap}");
+    }
+    assert!(snap.contains("│ diff: first "), "{snap}");
+    assert!(snap.contains("│ second "), "{snap}");
+}
+
+#[test]
+fn the_border_of_a_card_stays_straight() {
+    let mut state = new_state();
+    // Lam and alef are drawn in two cells, although they join into one letter.
+    finish_tool(
+        &mut state,
+        completed("لا\nسلام\n\ttab\n文字\ne\u{301}\n👨‍👩‍👧‍👦", json!({})),
+    );
+    let buffer = render_oh_my_soup_to_test_buffer(&state, 40, 20);
+    let mut rows = 0;
+    for y in 0..20 {
+        let cell = |x| buffer.cell((x, y)).unwrap().symbol();
+        if cell(0) == "│" {
+            rows += 1;
+            assert_eq!(cell(39), "│", "row {y}:\n{}", buffer_to_string(&buffer));
+        }
+    }
+    assert_eq!(rows, 6);
+}
