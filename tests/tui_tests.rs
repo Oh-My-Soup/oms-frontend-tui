@@ -374,6 +374,18 @@ fn tsp_credit_gate_prevents_frame_flooding_and_releases_on_ack() {
     assert_eq!(gate.pending_len(), 0);
 }
 
+#[test]
+fn an_acknowledgement_of_a_frame_that_was_never_sent_does_not_block_later_ones() {
+    let mut gate = CreditGate::new(1);
+    let frame = || TspFrame::new(TspVerb::Patch, json!({}));
+    assert!(gate.submit(frame()).is_some());
+    gate.on_ack(u64::MAX);
+    assert_eq!(gate.last_acked_seq(), 1);
+    assert!(gate.submit(frame()).is_some());
+    assert!(gate.submit(frame()).is_none(), "no credit left");
+    assert_eq!(gate.on_ack(2).len(), 1);
+}
+
 #[tokio::test]
 async fn trusted_approval_channel_blocks_untrusted_frontend_forgery_r16() {
     let (channel, mut driver, untrusted_ui) =

@@ -558,6 +558,8 @@ impl CreditGate {
 
     /// Process a terminal `ack` event for `ack_seq`, replenishing credits and draining sendable frames.
     pub fn on_ack(&mut self, ack_seq: u64) -> Vec<TspFrame> {
+        // A number that was never sent would make every later acknowledgement look old.
+        let ack_seq = ack_seq.min(self.next_seq.saturating_sub(1));
         if ack_seq > self.last_acked_seq {
             let released = usize::try_from(ack_seq - self.last_acked_seq)
                 .map_or(self.in_flight, |newly_acked| {
