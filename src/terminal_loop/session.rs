@@ -334,6 +334,8 @@ impl InteractiveTuiSession {
             None
         };
 
+        let open_prompt = self.state.approval_modal.clone();
+
         match dispatch_terminal_key_inner(&mut self.state, key, has_runtime_cmd) {
             KeyDispatchOutcome::None => Ok(false),
             KeyDispatchOutcome::Quit => Ok(true),
@@ -434,6 +436,7 @@ impl InteractiveTuiSession {
                     .approval_driver
                     .try_submit_trusted_key(approval_id, choice)?;
                 if !sent {
+                    self.state.approval_modal = open_prompt;
                     self.state.push_notice(
                         NoticeLevel::Warning,
                         "APPROVAL_QUEUE_FULL",
@@ -677,5 +680,20 @@ mod tests {
                 "{key:?}: {decision:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn the_prompt_stays_open_if_the_answer_could_not_be_passed_on() {
+        let (mut session, _channel) = new_session(1);
+        let yes = KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE);
+        session.state.show_approval_modal(approval_request());
+        session.handle_key_event(yes).await.unwrap();
+        assert!(session.state.approval_modal.is_none());
+
+        // Nobody has taken the first answer yet.
+        session.state.show_approval_modal(approval_request());
+        session.handle_key_event(yes).await.unwrap();
+        assert!(session.state.approval_modal.is_some());
+        assert_eq!(session.state.transcript.len(), 1, "a notice");
     }
 }
