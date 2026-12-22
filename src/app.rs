@@ -595,6 +595,29 @@ impl TuiAppState {
         }
     }
 
+    /// The run has ended with `last_turn`. A run has one turn for each answer of the model, and only
+    /// the last one is named in the event.
+    fn finish_assistant_entries(
+        &mut self,
+        last_turn: TurnId,
+        mut reason: Option<ProviderFinishReason>,
+    ) {
+        for entry in self.transcript.iter_mut().rev() {
+            if let TranscriptEntry::Assistant {
+                turn_id,
+                completed,
+                finish_reason,
+                ..
+            } = entry
+            {
+                *completed = true;
+                if *turn_id == last_turn && reason.is_some() {
+                    *finish_reason = reason.take();
+                }
+            }
+        }
+    }
+
     /// Apply a single [`EngineEvent`] from the OMS runtime to the reactive TUI state.
     pub fn apply_event(&mut self, event: &EngineEvent) {
         match event {
@@ -768,21 +791,7 @@ impl TuiAppState {
                 self.dock.active_turn_id = None;
                 self.chrome.turn_started_at_ms = None;
                 self.dock.status_label = format!("Completed ({finish_reason:?})");
-                for entry in self.transcript.iter_mut().rev() {
-                    if let TranscriptEntry::Assistant {
-                        turn_id: entry_turn,
-                        completed,
-                        finish_reason: fr,
-                        ..
-                    } = entry
-                    {
-                        if *entry_turn == *turn_id {
-                            *completed = true;
-                            *fr = Some(*finish_reason);
-                            break;
-                        }
-                    }
-                }
+                self.finish_assistant_entries(*turn_id, Some(*finish_reason));
             }
             EngineEvent::TurnFailed {
                 session_id,
@@ -804,19 +813,7 @@ impl TuiAppState {
                     self.dock.status_label = format!("Failed: {clean_code}");
                     NoticeLevel::Error
                 };
-                for entry in self.transcript.iter_mut().rev() {
-                    if let TranscriptEntry::Assistant {
-                        turn_id: entry_turn,
-                        completed,
-                        ..
-                    } = entry
-                    {
-                        if *entry_turn == *turn_id {
-                            *completed = true;
-                            break;
-                        }
-                    }
-                }
+                self.finish_assistant_entries(*turn_id, None);
                 self.transcript.push(TranscriptEntry::Notice {
                     level,
                     code: clean_code,

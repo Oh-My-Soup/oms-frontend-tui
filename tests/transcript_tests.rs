@@ -1,10 +1,12 @@
 //! What the transcript shows of tool calls and messages, and where it scrolls.
 
 use oms_contracts::{
-    ContentBlock, EffectLifecycleState, EngineEvent, LogicalCallId, SessionId, ToolOutcome,
-    ToolOutput, ToolResultBlock, TurnId,
+    ContentBlock, EffectLifecycleState, EngineEvent, LogicalCallId, ProviderFinishReason, RunId,
+    SessionId, ToolOutcome, ToolOutput, ToolResultBlock, TurnId,
 };
-use oms_frontend_tui::{TuiAppState, buffer_to_string, render_oh_my_soup_to_test_buffer};
+use oms_frontend_tui::{
+    TranscriptEntry, TuiAppState, buffer_to_string, render_oh_my_soup_to_test_buffer,
+};
 use serde_json::json;
 
 fn new_state() -> TuiAppState {
@@ -205,5 +207,44 @@ fn every_scroll_position_shows_the_same_rows_in_order() {
         for (index, line) in snap.lines().take(usize::from(height) - 4).enumerate() {
             assert_eq!(line, all[first + index], "offset {offset}, row {index}");
         }
+    }
+}
+
+#[test]
+fn the_end_of_a_run_completes_the_answers_of_all_its_rounds() {
+    let ended = [
+        EngineEvent::TurnCompleted {
+            session_id: SessionId::initial(),
+            run_id: RunId::initial(),
+            turn_id: TurnId::new(2),
+            finish_reason: ProviderFinishReason::Stop,
+        },
+        EngineEvent::TurnFailed {
+            session_id: SessionId::initial(),
+            run_id: RunId::initial(),
+            turn_id: TurnId::new(2),
+            code: "E".to_owned(),
+            message: "failed".to_owned(),
+        },
+    ];
+    for (event, reason) in ended.iter().zip([Some(ProviderFinishReason::Stop), None]) {
+        let mut state = new_state();
+        assistant_text(&mut state, 1, "first round");
+        tool_status(&mut state, EffectLifecycleState::Completed);
+        assistant_text(&mut state, 2, "second round");
+        state.apply_event(event);
+        let ends: Vec<_> = state
+            .transcript
+            .iter()
+            .filter_map(|entry| match entry {
+                TranscriptEntry::Assistant {
+                    completed,
+                    finish_reason,
+                    ..
+                } => Some((*completed, *finish_reason)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ends, [(true, None), (true, reason)]);
     }
 }
