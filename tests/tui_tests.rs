@@ -469,7 +469,7 @@ async fn trusted_approval_channel_blocks_untrusted_frontend_forgery_r16() {
 }
 
 #[test]
-fn h13_from_hex_rejects_non_ascii_3_and_6_byte_strings_without_panic() {
+fn from_hex_rejects_non_ascii_3_and_6_byte_strings_without_panic() {
     // `#€` has 3 UTF-8 bytes (`0xE2 0x82 0xAC`); `#ééé` has 6 UTF-8 bytes (`0xC3 0xA9` * 3).
     assert_eq!(RgbColor::from_hex("#€"), None);
     assert_eq!(RgbColor::from_hex("€"), None);
@@ -490,7 +490,7 @@ fn h13_from_hex_rejects_non_ascii_3_and_6_byte_strings_without_panic() {
 }
 
 #[test]
-fn h14_bidi_controls_and_chrome_osc52_tsp_escapes_are_stripped() {
+fn bidi_controls_and_chrome_osc52_tsp_escapes_are_stripped() {
     // 1. All Unicode Bidi override/isolate/control codepoints must be stripped.
     let bidi_payload = concat!(
         "safe",
@@ -574,7 +574,7 @@ fn h14_bidi_controls_and_chrome_osc52_tsp_escapes_are_stripped() {
 }
 
 #[test]
-fn m5_tsp_decoder_enforces_pre_push_cap_and_resyncs_after_stray_prefix() {
+fn tsp_decoder_enforces_pre_push_cap_and_resyncs_after_stray_prefix() {
     // 1. Pre-push cap rejects oversized chunk before mutating/growing internal buffer.
     let mut decoder = TspFrameDecoder::new(64);
     let cap = decoder.max_buffer_bytes();
@@ -623,7 +623,7 @@ fn m5_tsp_decoder_enforces_pre_push_cap_and_resyncs_after_stray_prefix() {
 }
 
 #[test]
-fn m7_tiny_terminal_4x4_keeps_r16_approval_dialog_visible() {
+fn tiny_terminal_4x4_keeps_r16_approval_dialog_visible() {
     let mut state = TuiAppState::oh_my_soup();
     state.chrome.composer_shape = ComposerShapeId::Claude;
     state.show_approval_modal(sample_approval_request("appr-tiny-1"));
@@ -654,7 +654,7 @@ fn m7_tiny_terminal_4x4_keeps_r16_approval_dialog_visible() {
 }
 
 #[test]
-fn l3_combining_marks_do_not_drift_composer_caret_column() {
+fn combining_marks_do_not_drift_composer_caret_column() {
     let theme = OmsTheme::dark();
     let mut editor = ComposerEditor::new();
     // "e" (width 1) + U+0301 combining acute accent (width 0) + "x" (width 1) => total display width 2.
@@ -683,7 +683,7 @@ fn l3_combining_marks_do_not_drift_composer_caret_column() {
 }
 
 #[tokio::test]
-async fn m6_event_loop_runs_async_select_and_drains_queued_keys_without_blocking_runtime() {
+async fn event_loop_runs_async_select_and_drains_queued_keys_without_blocking_runtime() {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use ratatui::{Terminal, backend::TestBackend};
     use tokio::sync::mpsc;

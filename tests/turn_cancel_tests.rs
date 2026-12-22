@@ -1,7 +1,6 @@
 //! `Esc` cancels the running turn, and keeps its meaning everywhere else.
 
 #![forbid(unsafe_code)]
-#![allow(clippy::unwrap_used, reason = "test code")]
 
 use std::time::Duration;
 

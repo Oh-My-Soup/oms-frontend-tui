@@ -93,7 +93,7 @@ fn sample_status<'a>(theme: &OmsTheme) -> StatusBarInput<'a> {
 }
 
 #[test]
-fn h1_backspace_normalization_readline_shortcuts_repeat_release_and_control_filtering() {
+fn backspace_normalization_readline_shortcuts_repeat_release_and_control_filtering() {
     let mut state = TuiAppState::oh_my_soup();
 
     // Backspace on empty composer is a safe no-op
@@ -171,7 +171,7 @@ fn h1_backspace_normalization_readline_shortcuts_repeat_release_and_control_filt
 
     // Backspace across newline joins lines
     state.composer.set_text("line1");
-    dispatch_terminal_key(&mut state, ctrl('j')); // M3 reliable multiline fallback
+    dispatch_terminal_key(&mut state, ctrl('j')); // works in every terminal
     assert_eq!(state.composer.text(), "line1\n");
     dispatch_terminal_key(&mut state, press(KeyCode::Backspace));
     assert_eq!(state.composer.text(), "line1");
@@ -223,7 +223,7 @@ fn h1_backspace_normalization_readline_shortcuts_repeat_release_and_control_filt
 }
 
 #[test]
-fn m2_grapheme_cluster_unicode_editing_zwj_combining_skin_tone_and_flags() {
+fn grapheme_cluster_unicode_editing_zwj_combining_skin_tone_and_flags() {
     let mut editor = ComposerEditor::new();
     // Combining acute, ZWJ family emoji, skin-tone thumbs up, regional indicator flag
     editor.set_text("e\u{0301}👨‍👩‍👧‍👦👍🏽🇺🇸");
@@ -263,7 +263,7 @@ fn m2_grapheme_cluster_unicode_editing_zwj_combining_skin_tone_and_flags() {
 }
 
 #[test]
-fn h3_soft_wrap_boundary_and_full_row_trailing_caret() {
+fn soft_wrap_boundary_and_full_row_trailing_caret() {
     let theme = OmsTheme::dark();
     let status = sample_status(&theme);
     // In `Box` shape with width = 12: content_width = 12 - 6 = 6, text_col_offset = 3, first_text_row = 1.
@@ -306,7 +306,7 @@ fn h3_soft_wrap_boundary_and_full_row_trailing_caret() {
 }
 
 #[test]
-fn h2_tall_draft_keeps_top_and_bottom_chrome_visible_and_scrolls_caret_into_viewport() {
+fn tall_draft_keeps_top_and_bottom_chrome_visible_and_scrolls_caret_into_viewport() {
     let theme = OmsTheme::dark();
     let status = sample_status(&theme);
     let mut editor = ComposerEditor::new();
@@ -379,7 +379,7 @@ fn h2_tall_draft_keeps_top_and_bottom_chrome_visible_and_scrolls_caret_into_view
 }
 
 #[tokio::test]
-async fn h4_multiline_paste_normalizes_sanitizes_never_submits_and_never_approves_modal() {
+async fn multiline_paste_normalizes_sanitizes_never_submits_and_never_approves_modal() {
     let (_ch, driver, _untrusted) =
         TrustedTuiApprovalChannel::new_isolated(8, Duration::from_secs(2));
     let (_update_tx, update_rx) = mpsc::channel(8);
@@ -432,7 +432,7 @@ async fn h4_multiline_paste_normalizes_sanitizes_never_submits_and_never_approve
 }
 
 #[tokio::test]
-async fn h5_h6_h31_nonblocking_full_queue_retains_draft_and_unified_worker_fifo_ordering() {
+async fn nonblocking_full_queue_retains_draft_and_unified_worker_fifo_ordering() {
     // Part A: Full queue (capacity 1) never blocks UI, retains draft, emits QUEUE_FULL, and allows Ctrl+C quit!
     let (_ch, driver, _untrusted) =
         TrustedTuiApprovalChannel::new_isolated(8, Duration::from_secs(2));
@@ -489,7 +489,7 @@ async fn h5_h6_h31_nonblocking_full_queue_retains_draft_and_unified_worker_fifo_
         Some(WorkerRequest::Prompt("first prompt".to_owned()))
     );
 
-    // Part B: Unified WorkerRequest FIFO ordering + H31 Shift+Tab routing
+    // Part B: Unified WorkerRequest FIFO ordering + Shift+Tab routing
     let (_ch2, driver2, _untrusted2) =
         TrustedTuiApprovalChannel::new_isolated(8, Duration::from_secs(2));
     let (_update_tx2, update_rx2) = mpsc::channel(8);
@@ -510,7 +510,7 @@ async fn h5_h6_h31_nonblocking_full_queue_retains_draft_and_unified_worker_fifo_
         .await
         .unwrap();
 
-    // 2. Shift+Tab (`H31`): routes `/model xhigh` to worker WITHOUT mutating local chrome prematurely!
+    // 2. Shift+Tab: routes `/model xhigh` to worker WITHOUT mutating local chrome prematurely!
     session2
         .handle_key_event(press(KeyCode::BackTab))
         .await
@@ -518,7 +518,7 @@ async fn h5_h6_h31_nonblocking_full_queue_retains_draft_and_unified_worker_fifo_
     assert_eq!(
         session2.state.chrome.thinking_effort,
         ThinkingEffort::High,
-        "H31: local chrome must wait for runtime confirmation instead of mutating silently"
+        "local chrome must wait for runtime confirmation instead of mutating silently"
     );
 
     // 3. Slash command `/status`
@@ -564,7 +564,7 @@ async fn h5_h6_h31_nonblocking_full_queue_retains_draft_and_unified_worker_fifo_
 }
 
 #[test]
-fn h7_reasoning_delta_and_turn_failed_clear_working_state_while_error_does_not() {
+fn reasoning_delta_and_turn_failed_clear_working_state_while_error_does_not() {
     let mut state = TuiAppState::oh_my_soup();
     state.chrome.show_welcome = false;
     let sid = SessionId::initial();
@@ -638,7 +638,7 @@ fn h7_reasoning_delta_and_turn_failed_clear_working_state_while_error_does_not()
 }
 
 #[tokio::test]
-async fn h4_h7_run_with_input_channel_handles_paste_resize_and_turn_failed_stream() {
+async fn run_with_input_channel_handles_paste_resize_and_turn_failed_stream() {
     let (_ch, driver, _untrusted) =
         TrustedTuiApprovalChannel::new_isolated(8, Duration::from_secs(2));
     let (update_tx, update_rx) = mpsc::channel(16);
@@ -709,7 +709,7 @@ async fn h4_h7_run_with_input_channel_handles_paste_resize_and_turn_failed_strea
 }
 
 #[tokio::test]
-async fn h8_approval_timeout_and_cancellation_dismiss_modal_and_release_keyboard() {
+async fn approval_timeout_and_cancellation_dismiss_modal_and_release_keyboard() {
     let (channel, driver, _untrusted) =
         TrustedTuiApprovalChannel::new_isolated(8, Duration::from_millis(60));
     let channel = Arc::new(channel);
@@ -786,7 +786,7 @@ async fn h8_approval_timeout_and_cancellation_dismiss_modal_and_release_keyboard
 }
 
 #[test]
-fn m1_history_navigation_preserves_and_restores_unsent_draft_and_detaches_on_edit() {
+fn history_navigation_preserves_and_restores_unsent_draft_and_detaches_on_edit() {
     let mut editor = ComposerEditor::new();
     editor.set_text("first sent");
     assert_eq!(editor.take_submission(), "first sent");
@@ -824,7 +824,7 @@ fn m1_history_navigation_preserves_and_restores_unsent_draft_and_detaches_on_edi
 }
 
 #[test]
-fn m4_scroll_offset_clamps_to_layout_max_scroll_and_updates_on_resize() {
+fn scroll_offset_clamps_to_layout_max_scroll_and_updates_on_resize() {
     let mut state = TuiAppState::oh_my_soup();
     state.chrome.show_welcome = false;
     for i in 0..12 {
@@ -856,7 +856,7 @@ fn m4_scroll_offset_clamps_to_layout_max_scroll_and_updates_on_resize() {
 }
 
 #[test]
-fn m5_render_cache_reuses_completed_transcript_entries_across_frames_and_invalidates_cleanly() {
+fn render_cache_reuses_completed_transcript_entries_across_frames_and_invalidates_cleanly() {
     let mut state = TuiAppState::oh_my_soup();
     state.chrome.show_welcome = false;
     let sid = SessionId::initial();
@@ -897,7 +897,7 @@ fn m5_render_cache_reuses_completed_transcript_entries_across_frames_and_invalid
 }
 
 #[test]
-fn m6_help_notice_and_long_fenced_code_lines_soft_wrap_without_right_edge_clipping() {
+fn help_notice_and_long_fenced_code_lines_soft_wrap_without_right_edge_clipping() {
     let mut state = TuiAppState::oh_my_soup();
     state.chrome.show_welcome = false;
 
@@ -945,11 +945,11 @@ fn m6_help_notice_and_long_fenced_code_lines_soft_wrap_without_right_edge_clippi
 }
 
 // ============================================================================
-// B1: `/btw` without a runtime worker
+// `/btw` without a runtime worker
 // ============================================================================
 
 #[test]
-fn b1_btw_without_runtime_shows_notice_and_is_not_sent_as_prompt() {
+fn btw_without_runtime_shows_notice_and_is_not_sent_as_prompt() {
     let mut state = TuiAppState::new();
     assert_eq!(
         state.execute_slash_command("/btw why?"),
@@ -984,11 +984,11 @@ fn b1_btw_without_runtime_shows_notice_and_is_not_sent_as_prompt() {
 }
 
 // ============================================================================
-// B2: status bar truncation keeps joined emoji whole
+// Status bar truncation keeps joined emoji whole
 // ============================================================================
 
 #[test]
-fn b2_truncated_model_label_never_splits_joined_emoji() {
+fn truncated_model_label_never_splits_joined_emoji() {
     let family = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}\u{200D}\u{1F466}";
     let members = ['\u{1F468}', '\u{1F469}', '\u{1F467}', '\u{1F466}'];
 
@@ -1011,7 +1011,7 @@ fn b2_truncated_model_label_never_splits_joined_emoji() {
 }
 
 // ============================================================================
-// R7: approval prompt shows the full request text
+// The approval prompt shows the full request text
 // ============================================================================
 
 fn approval_state(summary: &str) -> TuiAppState {
@@ -1050,7 +1050,7 @@ fn thirty_line_summary() -> String {
 }
 
 #[test]
-fn r7_long_command_is_wrapped_and_shown_in_full() {
+fn long_command_is_wrapped_and_shown_in_full() {
     let args: Vec<String> = (0..60).map(|idx| format!("arg{idx:02}")).collect();
     let summary = format!(
         "Approve tool `shell` (call 19)\ncommand: run {}",
@@ -1073,7 +1073,7 @@ fn r7_long_command_is_wrapped_and_shown_in_full() {
 }
 
 #[test]
-fn r7_multi_line_command_keeps_its_lines() {
+fn multi_line_command_keeps_its_lines() {
     let lines = [
         "Approve tool `shell` (call 19)",
         "command: set -e",
@@ -1093,7 +1093,7 @@ fn r7_multi_line_command_keeps_its_lines() {
 }
 
 #[test]
-fn r7_wrapped_value_cannot_look_like_another_argument() {
+fn wrapped_value_cannot_look_like_another_argument() {
     for padding in 1..=120 {
         let state = approval_state(&format!("command: ls{}path: tmp", " ".repeat(padding)));
         let snap = buffer_to_string(&render_oh_my_soup_to_test_buffer(&state, 60, 30));
@@ -1102,7 +1102,7 @@ fn r7_wrapped_value_cannot_look_like_another_argument() {
 }
 
 #[test]
-fn r7_control_characters_cannot_hide_the_rest_of_a_command() {
+fn control_characters_cannot_hide_the_rest_of_a_command() {
     // An unterminated OSC sequence runs to the end of the text.
     let state = approval_state("command: echo hi \x1b]0;x; rm -rf /srv\ncwd:\t/\u{202E}app");
     let snap = buffer_to_string(&render_oh_my_soup_to_test_buffer(&state, 80, 30));
@@ -1121,7 +1121,7 @@ fn r7_control_characters_cannot_hide_the_rest_of_a_command() {
 }
 
 #[test]
-fn r7_wide_characters_wrap_by_display_width() {
+fn wide_characters_wrap_by_display_width() {
     let state = approval_state(&format!("path: {}", "文".repeat(100)));
     let snap = buffer_to_string(&render_oh_my_soup_to_test_buffer(&state, 40, 24));
     assert_eq!(snap.matches('文').count(), 100, "{snap}");
@@ -1132,7 +1132,7 @@ fn r7_wide_characters_wrap_by_display_width() {
 }
 
 #[test]
-fn r7_small_terminal_scrolls_through_all_text_and_keeps_choices() {
+fn small_terminal_scrolls_through_all_text_and_keeps_choices() {
     let summary = thirty_line_summary();
     let mut state = approval_state(&summary);
     let mut unseen: Vec<&str> = summary.lines().collect();
@@ -1183,7 +1183,7 @@ fn r7_small_terminal_scrolls_through_all_text_and_keeps_choices() {
 }
 
 #[test]
-fn r7_hidden_text_is_reported_at_every_terminal_height() {
+fn hidden_text_is_reported_at_every_terminal_height() {
     let state = approval_state(&thirty_line_summary());
     for height in 1..=24 {
         let snap = buffer_to_string(&render_oh_my_soup_to_test_buffer(&state, 40, height));
@@ -1241,7 +1241,7 @@ fn wider_authority_stays_visible_at_every_size_and_scroll_position() {
 }
 
 #[test]
-fn r7_long_draft_does_not_squeeze_the_approval_text() {
+fn long_draft_does_not_squeeze_the_approval_text() {
     let mut state = approval_state(&thirty_line_summary());
     state.composer.set_text("draft\n".repeat(40));
     let snap = buffer_to_string(&render_oh_my_soup_to_test_buffer(&state, 80, 50));
@@ -1250,7 +1250,7 @@ fn r7_long_draft_does_not_squeeze_the_approval_text() {
 }
 
 #[test]
-fn r7_contract_layout_shows_and_scrolls_the_approval_text() {
+fn contract_layout_shows_and_scrolls_the_approval_text() {
     let summary = thirty_line_summary();
     let mut state = TuiAppState::new();
     let mut request = sample_approval_request("appr-text");
