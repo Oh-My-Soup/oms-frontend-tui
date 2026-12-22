@@ -351,12 +351,6 @@ impl TspFrameDecoder {
         }
     }
 
-    /// Override the maximum internal buffer capacity (at least `max_body_bytes + 64`).
-    pub fn with_max_buffer_bytes(mut self, max_buffer_bytes: usize) -> Self {
-        self.max_buffer_bytes = max_buffer_bytes.max(self.max_body_bytes.saturating_add(64));
-        self
-    }
-
     /// Maximum buffered bytes accepted before failing closed.
     pub fn max_buffer_bytes(&self) -> usize {
         self.max_buffer_bytes

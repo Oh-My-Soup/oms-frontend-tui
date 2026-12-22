@@ -503,12 +503,6 @@ impl TuiAppState {
         self.scroll_bounds.get()
     }
 
-    /// Explicitly clamp `scroll_offset` to `max_scroll` and remember `max_scroll` as the active bound.
-    pub fn clamp_scroll_offset(&mut self, max_scroll: usize) {
-        self.scroll_bounds.record(max_scroll);
-        self.clamp_scroll_to_last_layout();
-    }
-
     /// Move `scroll_offset` to what the last layout has shown, if known.
     pub fn clamp_scroll_to_last_layout(&mut self) {
         let growth = std::mem::take(self.scroll_bounds.growth.get_mut());

@@ -113,7 +113,6 @@ pub struct InteractiveTuiSession {
     approval_driver: TrustedApprovalDriver,
     update_rx: mpsc::Receiver<InteractiveRuntimeUpdate>,
     prompt_tx: mpsc::Sender<String>,
-    runtime_command_tx: Option<mpsc::Sender<String>>,
     worker_request_tx: Option<mpsc::Sender<WorkerRequest>>,
     turn_cancel_tx: Option<watch::Sender<Option<RunId>>>,
     frame_interval: Duration,
@@ -144,20 +143,12 @@ impl InteractiveTuiSession {
             approval_driver,
             update_rx,
             prompt_tx,
-            runtime_command_tx: None,
             worker_request_tx: None,
             turn_cancel_tx: None,
             frame_interval: Duration::from_millis(16), // ~60 FPS
             reduced_colors: false,
             answer_guard: AnswerGuard::new(SETTLE_TIME),
         }
-    }
-
-    /// Attach a channel receiving runtime-handled slash commands (`/model`, `/provider`,
-    /// `/tools`, `/memory`, `/beads`, `/board`, `/mode`, `/doctor`, etc.).
-    pub fn with_runtime_command_tx(mut self, tx: mpsc::Sender<String>) -> Self {
-        self.runtime_command_tx = Some(tx);
-        self
     }
 
     /// Attach a unified FIFO [`WorkerRequest`] channel carrying both user prompts and
@@ -318,7 +309,7 @@ impl InteractiveTuiSession {
         &mut self,
         key: KeyEvent,
     ) -> Result<bool, InteractiveSessionError> {
-        let has_runtime_cmd = self.worker_request_tx.is_some() || self.runtime_command_tx.is_some();
+        let has_runtime_cmd = self.worker_request_tx.is_some();
 
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
@@ -391,11 +382,6 @@ impl InteractiveTuiSession {
                             TrySendError::Full(_) => true,
                             TrySendError::Closed(_) => false,
                         })
-                } else if let Some(tx) = &self.runtime_command_tx {
-                    tx.try_send(cmd).map_err(|err| match err {
-                        TrySendError::Full(_) => true,
-                        TrySendError::Closed(_) => false,
-                    })
                 } else {
                     Ok(())
                 };

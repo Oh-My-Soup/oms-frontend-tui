@@ -139,18 +139,6 @@ impl TrustedApprovalDriver {
         }
     }
 
-    /// Poll without blocking for the next pending [`ApprovalRequest`] on the trusted prompt channel,
-    /// skipping any intervening dismissal lifecycle notifications.
-    pub fn try_next_request(&mut self) -> Option<ApprovalRequest> {
-        loop {
-            match self.lifecycle_rx.try_recv() {
-                Ok(ApprovalLifecycleEvent::Requested(req)) => return Some(req),
-                Ok(ApprovalLifecycleEvent::Dismissed { .. }) => {}
-                Err(_) => return None,
-            }
-        }
-    }
-
     /// Receive the next [`ApprovalLifecycleEvent`] (`Requested` or `Dismissed`).
     pub async fn next_lifecycle_event(&mut self) -> Option<ApprovalLifecycleEvent> {
         self.lifecycle_rx.recv().await

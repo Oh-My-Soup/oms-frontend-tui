@@ -41,11 +41,6 @@ impl RgbColor {
         }
     }
 
-    /// Format as lowercase `#rrggbb`.
-    pub fn to_hex(self) -> String {
-        format!("#{:02x}{:02x}{:02x}", self.0, self.1, self.2)
-    }
-
     /// Linearly interpolate toward pure white (`#ffffff`) by `intensity` in `[0.0, 1.0]`,
     /// matching `towardWhite` in `pixel-logo.ts`.
     #[expect(
