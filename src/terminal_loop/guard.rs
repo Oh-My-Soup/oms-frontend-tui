@@ -12,9 +12,11 @@ use crossterm::{
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
 
+use super::panic_report;
+
 /// RAII terminal mode guard entering raw mode, alternate screen, bracketed paste, and
 /// best-effort Kitty keyboard enhancement on creation, and unconditionally restoring
-/// everything on `restore()` or `Drop` (including panics).
+/// everything on `restore()` or `Drop` (including panics). Messages of panics are printed after that.
 pub struct TerminalGuard {
     active: bool,
     keyboard_enhanced: bool,
@@ -49,6 +51,7 @@ impl TerminalGuard {
         } else {
             false
         };
+        panic_report::hold();
         Ok(Self {
             active: true,
             keyboard_enhanced,
@@ -70,6 +73,7 @@ impl TerminalGuard {
         };
         let screen_res = leave_screen(&mut stdout);
         let raw_res = disable_raw_mode();
+        panic_report::print_held();
         kb_res.and(screen_res).and(raw_res)
     }
 }
@@ -89,6 +93,7 @@ impl Drop for TerminalGuard {
             }
             let _ = leave_screen(&mut stdout);
             let _ = disable_raw_mode();
+            panic_report::print_held();
         }
     }
 }

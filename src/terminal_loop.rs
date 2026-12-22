@@ -6,6 +6,7 @@ mod answer_guard;
 mod guard;
 mod input_pump;
 mod keys;
+mod panic_report;
 mod paste_detection;
 mod session;
 
