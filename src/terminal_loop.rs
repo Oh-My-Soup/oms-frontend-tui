@@ -2,37 +2,43 @@
 //! driving 30–60 FPS `oh-my-soup` rendering, `/` slash-command completion, background
 //! prompt submission, and `R16`-isolated physical keyboard approval resolution.
 
-use crate::app::{
-    ApprovalModalSelection, NoticeLevel, SlashCommandEffect, TuiAppState, UiChromeConfig,
+use std::{
+    io::{self, Stdout},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use crate::approval::{
-    ApprovalChannelError, ApprovalChoice, ApprovalDismissReason, ApprovalLifecycleEvent,
-    TrustedApprovalDriver,
-};
-use crate::render::render_oh_my_soup_frame;
-use crate::theme::ThinkingEffort;
-use crate::tsp::sanitize_terminal_text;
-use crossterm::cursor::Show;
-use crossterm::event::{
-    self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind,
-    KeyModifiers, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
-    PushKeyboardEnhancementFlags,
-};
-use crossterm::execute;
-use crossterm::terminal::{
-    disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
+
+use crossterm::{
+    cursor::Show,
+    event::{
+        self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind,
+        KeyModifiers, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
+        PushKeyboardEnhancementFlags,
+    },
+    execute,
+    terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
 use oms_contracts::{EngineEvent, ExecutionContextScope, TurnId};
-use ratatui::backend::CrosstermBackend;
-use ratatui::Terminal;
-use std::io::{self, Stdout};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use ratatui::{Terminal, backend::CrosstermBackend};
 use thiserror::Error;
-use tokio::sync::mpsc;
-use tokio::sync::mpsc::error::TrySendError;
-use tokio::time::MissedTickBehavior;
+use tokio::{
+    sync::{mpsc, mpsc::error::TrySendError},
+    time::MissedTickBehavior,
+};
+
+use crate::{
+    app::{ApprovalModalSelection, NoticeLevel, SlashCommandEffect, TuiAppState, UiChromeConfig},
+    approval::{
+        ApprovalChannelError, ApprovalChoice, ApprovalDismissReason, ApprovalLifecycleEvent,
+        TrustedApprovalDriver,
+    },
+    render::render_oh_my_soup_frame,
+    theme::ThinkingEffort,
+    tsp::sanitize_terminal_text,
+};
 
 /// Errors emitted by [`InteractiveTuiSession`] and [`TerminalGuard`].
 #[derive(Debug, Error)]
@@ -669,8 +675,7 @@ impl InteractiveTuiSession {
         &mut self,
         key: KeyEvent,
     ) -> Result<bool, InteractiveSessionError> {
-        let has_runtime_cmd =
-            self.worker_request_tx.is_some() || self.runtime_command_tx.is_some();
+        let has_runtime_cmd = self.worker_request_tx.is_some() || self.runtime_command_tx.is_some();
 
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
@@ -993,7 +998,12 @@ fn env_supports_kitty_keyboard_enhancement() -> bool {
     }
     if let Ok(term) = std::env::var("TERM") {
         let low = term.to_ascii_lowercase();
-        if low.contains("kitty") || low.contains("ghostty") || low.contains("wezterm") || low == "foot" || low.starts_with("foot-") {
+        if low.contains("kitty")
+            || low.contains("ghostty")
+            || low.contains("wezterm")
+            || low == "foot"
+            || low.starts_with("foot-")
+        {
             return true;
         }
     }

@@ -2,14 +2,19 @@
 //! Multi-line Cursor-Aware `ComposerEditor`, and `/` Slash-Command Completion Popup
 //! (`styles/composer/shapes.ts`, `modes/interactive/border-color.ts`, `styles/composer/popup.ts`).
 
-use crate::status_bar::{render_status_bar, StatusAttachment, StatusBarInput};
-use crate::theme::{OmsTheme, RgbColor, SymbolPreset, ThinkingEffort};
-use crate::tsp::sanitize_terminal_text;
-use ratatui::style::Style;
-use ratatui::text::{Line, Span};
+use ratatui::{
+    style::Style,
+    text::{Line, Span},
+};
 use serde::{Deserialize, Serialize};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
+
+use crate::{
+    status_bar::{StatusAttachment, StatusBarInput, render_status_bar},
+    theme::{OmsTheme, RgbColor, SymbolPreset, ThinkingEffort},
+    tsp::sanitize_terminal_text,
+};
 
 /// All 8 built-in `oh-my-soup` composer shapes (`packages/coding-agent/src/ui/styles/composer/shapes.ts`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
@@ -567,7 +572,10 @@ impl ComposerEditor {
             let themes = [
                 ("dark", "Default oh-my-soup dark palette (#18181e)"),
                 ("light", "Clean high-contrast daylight palette (#f8f8f8)"),
-                ("alabaster", "Warm chiseled alabaster paper palette (#fdfcfb)"),
+                (
+                    "alabaster",
+                    "Warm chiseled alabaster paper palette (#fdfcfb)",
+                ),
                 ("amethyst", "Deep violet crystal cave palette (#140f18)"),
             ];
             return themes
@@ -807,7 +815,10 @@ pub fn render_composer_in_height(
     match shape {
         ComposerShapeId::Box => {
             let left_edge = format!("{}{}{}", box_g.top_left, box_g.horizontal, box_g.horizontal);
-            let right_edge = format!("{}{}{}", box_g.horizontal, box_g.horizontal, box_g.top_right);
+            let right_edge = format!(
+                "{}{}{}",
+                box_g.horizontal, box_g.horizontal, box_g.top_right
+            );
             let fill = width.saturating_sub(6);
             let status = render_status_bar(theme, &status_in, StatusAttachment::TopBorder, fill);
             let rem = fill.saturating_sub(status.width);
@@ -1122,7 +1133,13 @@ pub fn render_slash_popup(
     let is_ascii = theme.symbol_preset == SymbolPreset::Ascii;
     let widest_glyph = entries
         .iter()
-        .map(|e| UnicodeWidthStr::width(if is_ascii { e.ascii_glyph } else { e.unicode_glyph }))
+        .map(|e| {
+            UnicodeWidthStr::width(if is_ascii {
+                e.ascii_glyph
+            } else {
+                e.unicode_glyph
+            })
+        })
         .max()
         .unwrap_or(1);
     let widest_label = entries

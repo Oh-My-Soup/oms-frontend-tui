@@ -1,10 +1,11 @@
 //! Authentic `oh-my-soup` Theme & Symbol Preset Engine (`dark.json`, `light.json`,
 //! `alabaster`, `amethyst`, custom JSON themes, and `symbols.json` presets).
 
+use std::collections::BTreeMap;
+
 use ratatui::style::Color;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
 use thiserror::Error;
 
 /// Compact 24-bit RGB color tuple matching upstream `oh-my-soup` truecolor tokens.
@@ -87,7 +88,11 @@ impl RgbColor {
         } else {
             60.0 * (((r - g) / delta) + 4.0)
         };
-        let s = if max <= f64::EPSILON { 0.0 } else { delta / max };
+        let s = if max <= f64::EPSILON {
+            0.0
+        } else {
+            delta / max
+        };
         let v = max;
 
         let s2 = (s * s_scale).clamp(0.0, 1.0);
@@ -1015,7 +1020,8 @@ impl OmsTheme {
         let mut vars: BTreeMap<String, RgbColor> = BTreeMap::new();
         if let Some(vars_obj) = obj.get("vars").and_then(Value::as_object) {
             for (k, v) in vars_obj {
-                let rgb = resolve_raw_color(k, v, &BTreeMap::new(), RgbColor::new(0xd4, 0xd4, 0xd4))?;
+                let rgb =
+                    resolve_raw_color(k, v, &BTreeMap::new(), RgbColor::new(0xd4, 0xd4, 0xd4))?;
                 vars.insert(k.clone(), rgb);
             }
         }

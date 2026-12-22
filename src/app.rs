@@ -1,19 +1,27 @@
 //! Reactive TUI application state (`TuiAppState`) consuming `oms_contracts::EngineEvent`s
 //! and rendering structured tool details without raw ANSI from tools (RFC-0001 §4.4 Slot 6).
 
-use crate::composer::{ComposerEditor, ComposerShapeId, BUILTIN_SLASH_COMMANDS};
-use crate::theme::{OmsTheme, SymbolPreset, ThinkingEffort};
-use crate::tsp::{sanitize_json_value, sanitize_terminal_text, SurfaceRegion, TspFrame, TspVerb};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+};
+
 use oms_contracts::{
     ApprovalRequest, BranchId, ContentBlock, EffectLifecycleState, EngineEvent, HostUiRequest,
     LeaseEpoch, LogicalCallId, ProviderFinishReason, RunId, SessionId, ToolOutcome, ToolOutput,
     TurnId,
 };
 use ratatui::text::Line;
-use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Mutex;
+use serde_json::{Value, json};
+
+use crate::{
+    composer::{BUILTIN_SLASH_COMMANDS, ComposerEditor, ComposerShapeId},
+    theme::{OmsTheme, SymbolPreset, ThinkingEffort},
+    tsp::{SurfaceRegion, TspFrame, TspVerb, sanitize_json_value, sanitize_terminal_text},
+};
 
 /// Severity of an inline notice rendered in the transcript.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -602,19 +610,8 @@ impl TuiAppState {
                 });
                 SlashCommandEffect::Handled
             }
-            "/status"
-            | "/session"
-            | "/tools"
-            | "/plan"
-            | "/goal"
-            | "/compact"
-            | "/provider"
-            | "/providers"
-            | "/memory"
-            | "/beads"
-            | "/board"
-            | "/mode"
-            | "/doctor" => {
+            "/status" | "/session" | "/tools" | "/plan" | "/goal" | "/compact" | "/provider"
+            | "/providers" | "/memory" | "/beads" | "/board" | "/mode" | "/doctor" => {
                 let info = format!(
                     "{cmd} · session={:?} · branch={:?} · lease={:?} · status={}",
                     self.dock.session_id,
@@ -745,19 +742,20 @@ impl TuiAppState {
                     }
                 }
                 let idx = self.transcript.len();
-                self.transcript.push(TranscriptEntry::Tool(ToolExecutionView {
-                    logical_call_id: *logical_call_id,
-                    tool_name: clean_name,
-                    state: *state,
-                    progress_messages: Vec::new(),
-                    bytes_processed: None,
-                    total_bytes: None,
-                    output_text: Vec::new(),
-                    details_lines: Vec::new(),
-                    artifacts: Vec::new(),
-                    is_error: false,
-                    terminal_summary: None,
-                }));
+                self.transcript
+                    .push(TranscriptEntry::Tool(ToolExecutionView {
+                        logical_call_id: *logical_call_id,
+                        tool_name: clean_name,
+                        state: *state,
+                        progress_messages: Vec::new(),
+                        bytes_processed: None,
+                        total_bytes: None,
+                        output_text: Vec::new(),
+                        details_lines: Vec::new(),
+                        artifacts: Vec::new(),
+                        is_error: false,
+                        terminal_summary: None,
+                    }));
                 self.tool_index.insert(*logical_call_id, idx);
             }
             EngineEvent::ToolProgress(update) => {
@@ -771,19 +769,20 @@ impl TuiAppState {
                     }
                 }
                 let idx = self.transcript.len();
-                self.transcript.push(TranscriptEntry::Tool(ToolExecutionView {
-                    logical_call_id: update.logical_call_id,
-                    tool_name: "tool".to_owned(),
-                    state: EffectLifecycleState::Dispatched,
-                    progress_messages: vec![clean_msg],
-                    bytes_processed: update.bytes_processed,
-                    total_bytes: update.total_bytes,
-                    output_text: Vec::new(),
-                    details_lines: Vec::new(),
-                    artifacts: Vec::new(),
-                    is_error: false,
-                    terminal_summary: None,
-                }));
+                self.transcript
+                    .push(TranscriptEntry::Tool(ToolExecutionView {
+                        logical_call_id: update.logical_call_id,
+                        tool_name: "tool".to_owned(),
+                        state: EffectLifecycleState::Dispatched,
+                        progress_messages: vec![clean_msg],
+                        bytes_processed: update.bytes_processed,
+                        total_bytes: update.total_bytes,
+                        output_text: Vec::new(),
+                        details_lines: Vec::new(),
+                        artifacts: Vec::new(),
+                        is_error: false,
+                        terminal_summary: None,
+                    }));
                 self.tool_index.insert(update.logical_call_id, idx);
             }
             EngineEvent::ToolCallFinished {
@@ -798,19 +797,20 @@ impl TuiAppState {
                     Some(i) => i,
                     None => {
                         let i = self.transcript.len();
-                        self.transcript.push(TranscriptEntry::Tool(ToolExecutionView {
-                            logical_call_id: result.logical_call_id,
-                            tool_name: clean_name.clone(),
-                            state: EffectLifecycleState::Completed,
-                            progress_messages: Vec::new(),
-                            bytes_processed: None,
-                            total_bytes: None,
-                            output_text: Vec::new(),
-                            details_lines: Vec::new(),
-                            artifacts: Vec::new(),
-                            is_error: false,
-                            terminal_summary: None,
-                        }));
+                        self.transcript
+                            .push(TranscriptEntry::Tool(ToolExecutionView {
+                                logical_call_id: result.logical_call_id,
+                                tool_name: clean_name.clone(),
+                                state: EffectLifecycleState::Completed,
+                                progress_messages: Vec::new(),
+                                bytes_processed: None,
+                                total_bytes: None,
+                                output_text: Vec::new(),
+                                details_lines: Vec::new(),
+                                artifacts: Vec::new(),
+                                is_error: false,
+                                terminal_summary: None,
+                            }));
                         self.tool_index.insert(result.logical_call_id, i);
                         i
                     }

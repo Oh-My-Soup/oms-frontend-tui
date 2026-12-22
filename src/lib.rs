@@ -29,9 +29,9 @@ pub mod tsp;
 pub mod welcome;
 
 pub use app::{
-    format_structured_details, ApprovalModalSelection, ApprovalModalState, DockStatus, NoticeLevel,
-    SlashCommandEffect, ThinkingTrace, ToolExecutionView, TranscriptEntry, TuiAppState,
-    TuiLayoutMode, UiChromeConfig,
+    ApprovalModalSelection, ApprovalModalState, DockStatus, NoticeLevel, SlashCommandEffect,
+    ThinkingTrace, ToolExecutionView, TranscriptEntry, TuiAppState, TuiLayoutMode, UiChromeConfig,
+    format_structured_details,
 };
 pub use approval::{
     ApprovalChannelError, ApprovalChoice, ApprovalDismissReason, ApprovalLifecycleEvent,
@@ -39,34 +39,34 @@ pub use approval::{
     UntrustedFrontendUiHandle, UntrustedUiEvent,
 };
 pub use composer::{
-    composer_border_color, render_composer, render_composer_in_height, render_slash_popup,
-    ComposerEditor, ComposerInputMode, ComposerShapeId, PopupEntry, RenderedComposer,
-    SlashCommandSpec, BUILTIN_SLASH_COMMANDS,
+    BUILTIN_SLASH_COMMANDS, ComposerEditor, ComposerInputMode, ComposerShapeId, PopupEntry,
+    RenderedComposer, SlashCommandSpec, composer_border_color, render_composer,
+    render_composer_in_height, render_slash_popup,
 };
 pub use render::{
-    buffer_to_string, render_frame, render_oh_my_soup_frame, render_oh_my_soup_to_test_buffer,
-    render_to_test_buffer, COLLAPSED_TOOL_BODY_LIMIT,
+    COLLAPSED_TOOL_BODY_LIMIT, buffer_to_string, render_frame, render_oh_my_soup_frame,
+    render_oh_my_soup_to_test_buffer, render_to_test_buffer,
 };
 pub use status_bar::{
-    format_context_window, format_workspace_cwd, render_context_gauge_spans, render_status_bar,
-    RenderedStatus, StatusAttachment, StatusBarInput,
+    RenderedStatus, StatusAttachment, StatusBarInput, format_context_window, format_workspace_cwd,
+    render_context_gauge_spans, render_status_bar,
 };
 pub use terminal_loop::{
-    dispatch_terminal_key, sanitize_pasted_text, InteractiveRuntimeUpdate, InteractiveSessionError,
-    InteractiveTuiSession, KeyDispatchOutcome, TerminalGuard, TerminalInputEvent, WorkerRequest,
+    InteractiveRuntimeUpdate, InteractiveSessionError, InteractiveTuiSession, KeyDispatchOutcome,
+    TerminalGuard, TerminalInputEvent, WorkerRequest, dispatch_terminal_key, sanitize_pasted_text,
 };
 pub use theme::{
-    xterm_256_to_rgb, BoxGlyphs, OmsTheme, RgbColor, SoupLogoPalette, SymbolPreset, SymbolTable,
-    ThemeError, ThinkingEffort, ASCII_SYMBOLS, NERD_SYMBOLS, UNICODE_SYMBOLS,
+    ASCII_SYMBOLS, BoxGlyphs, NERD_SYMBOLS, OmsTheme, RgbColor, SoupLogoPalette, SymbolPreset,
+    SymbolTable, ThemeError, ThinkingEffort, UNICODE_SYMBOLS, xterm_256_to_rgb,
 };
 pub use tsp::{
+    CreditGate, SurfaceRegion, TSP_APC_PREFIX, TSP_DEFAULT_APC_LIMIT, TSP_DEFAULT_CREDITS,
+    TSP_ST_SUFFIX, TSP_VERSION, TspCodec, TspError, TspFrame, TspFrameDecoder, TspVerb,
     decode_tsp_frame, decode_tsp_frame_with_limit, encode_tsp_frame, encode_tsp_frame_with_limit,
-    sanitize_json_value, sanitize_terminal_text, CreditGate, SurfaceRegion, TspCodec, TspError,
-    TspFrame, TspFrameDecoder, TspVerb, TSP_APC_PREFIX, TSP_DEFAULT_APC_LIMIT,
-    TSP_DEFAULT_CREDITS, TSP_ST_SUFFIX, TSP_VERSION,
+    sanitize_json_value, sanitize_terminal_text,
 };
 pub use welcome::{
-    intro_shine_at, rainbow_new_badge_spans, render_soup_bowl_lines, render_welcome_card,
-    ShineConfig, WelcomeCardSpec, INTRO_MS, LOCKUP_GAP, SOUP_LOGO_GRID, SOUP_LOGO_ROWS,
-    SOUP_LOGO_WIDTH, VERSION_ROW, WELCOME_TIPS, WORDMARK, WORDMARK_WIDTH,
+    INTRO_MS, LOCKUP_GAP, SOUP_LOGO_GRID, SOUP_LOGO_ROWS, SOUP_LOGO_WIDTH, ShineConfig,
+    VERSION_ROW, WELCOME_TIPS, WORDMARK, WORDMARK_WIDTH, WelcomeCardSpec, intro_shine_at,
+    rainbow_new_badge_spans, render_soup_bowl_lines, render_welcome_card,
 };

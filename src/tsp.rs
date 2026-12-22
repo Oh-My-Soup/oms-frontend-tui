@@ -7,9 +7,10 @@
 //! ESC _ tsp ; <verb> ; <json_body> ESC \
 //! ```
 
+use std::collections::VecDeque;
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::collections::VecDeque;
 use thiserror::Error;
 
 /// Protocol version spoken by this codec.
@@ -317,8 +318,7 @@ pub fn encode_tsp_frame_with_limit(
         seq: frame.seq,
         payload: sanitized_payload,
     };
-    let json_body =
-        serde_json::to_string(&envelope).map_err(|e| TspError::Json(e.to_string()))?;
+    let json_body = serde_json::to_string(&envelope).map_err(|e| TspError::Json(e.to_string()))?;
 
     if json_body.len() > max_body_bytes {
         return Err(TspError::PayloadTooLarge {
@@ -354,10 +354,7 @@ pub fn decode_tsp_frame(raw: &str) -> Result<TspFrame, TspError> {
 /// - Embedded raw ESC/BEL/NUL/C1 control sequences (preventing split-APC injection)
 /// - Unknown verbs or oversized payloads
 /// - And sanitizes decoded string fields to neutralize JSON `\u001b` escape smuggling.
-pub fn decode_tsp_frame_with_limit(
-    raw: &str,
-    max_body_bytes: usize,
-) -> Result<TspFrame, TspError> {
+pub fn decode_tsp_frame_with_limit(raw: &str, max_body_bytes: usize) -> Result<TspFrame, TspError> {
     let without_prefix = raw
         .strip_prefix(TSP_APC_PREFIX)
         .ok_or(TspError::MissingApcPrefix)?;
@@ -369,9 +366,9 @@ pub fn decode_tsp_frame_with_limit(
         return Err(TspError::UnsafeControlSequence);
     }
 
-    let (verb_raw, json_raw) = inner
-        .split_once(';')
-        .ok_or_else(|| TspError::MalformedFrame("missing `;` separator between verb and body".to_owned()))?;
+    let (verb_raw, json_raw) = inner.split_once(';').ok_or_else(|| {
+        TspError::MalformedFrame("missing `;` separator between verb and body".to_owned())
+    })?;
 
     let verb = TspVerb::parse_wire(verb_raw)?;
     if json_raw.len() > max_body_bytes {
@@ -510,7 +507,10 @@ impl TspFrameDecoder {
 
             let raw_frame = self.buffer[..end].to_owned();
             self.buffer.drain(..end);
-            frames.push(decode_tsp_frame_with_limit(&raw_frame, self.max_body_bytes)?);
+            frames.push(decode_tsp_frame_with_limit(
+                &raw_frame,
+                self.max_body_bytes,
+            )?);
         }
 
         Ok(frames)

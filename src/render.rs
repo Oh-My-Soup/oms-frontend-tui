@@ -1,28 +1,34 @@
 //! Deterministic `ratatui` ANSI renderer for [`TuiAppState`] supporting both
 //! 1:1 graphical `oh-my-soup` `AppFrame` parity and Phase 2 contract region views.
 
-use crate::app::{
-    ApprovalModalSelection, NoticeLevel, ToolExecutionView, TranscriptEntry, TuiAppState,
+use std::{
+    collections::hash_map::DefaultHasher,
+    hash::{Hash, Hasher},
 };
-use crate::composer::{
-    composer_border_color, render_composer, render_composer_in_height, render_slash_popup,
-};
-use crate::status_bar::{format_context_window, StatusBarInput};
-use crate::theme::OmsTheme;
-use crate::tsp::sanitize_terminal_text;
-use crate::welcome::{render_welcome_card, WelcomeCardSpec};
+
 use oms_contracts::EffectLifecycleState;
-use ratatui::backend::TestBackend;
-use ratatui::buffer::Buffer;
-use ratatui::layout::{Constraint, Direction, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
-use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
-use ratatui::{Frame, Terminal};
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
+use ratatui::{
+    Frame, Terminal,
+    backend::TestBackend,
+    buffer::Buffer,
+    layout::{Constraint, Direction, Layout, Rect},
+    style::{Color, Modifier, Style},
+    text::{Line, Span},
+    widgets::{Block, Borders, Clear, Paragraph, Wrap},
+};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
+
+use crate::{
+    app::{ApprovalModalSelection, NoticeLevel, ToolExecutionView, TranscriptEntry, TuiAppState},
+    composer::{
+        composer_border_color, render_composer, render_composer_in_height, render_slash_popup,
+    },
+    status_bar::{StatusBarInput, format_context_window},
+    theme::OmsTheme,
+    tsp::sanitize_terminal_text,
+    welcome::{WelcomeCardSpec, render_welcome_card},
+};
 
 /// Maximum tool body lines shown when collapsed (`Ctrl+O` expands all lines).
 pub const COLLAPSED_TOOL_BODY_LIMIT: usize = 6;
@@ -80,11 +86,8 @@ pub fn render_oh_my_soup_frame(frame: &mut Frame<'_>, state: &TuiAppState) {
         .as_deref()
         .map(sanitize_terminal_text);
 
-    let border_rgb = composer_border_color(
-        &theme,
-        state.composer.text(),
-        state.chrome.thinking_effort,
-    );
+    let border_rgb =
+        composer_border_color(&theme, state.composer.text(), state.chrome.thinking_effort);
     let status_input = StatusBarInput {
         model_label: &clean_model,
         thinking_effort: state.chrome.thinking_effort,
@@ -101,7 +104,8 @@ pub fn render_oh_my_soup_frame(frame: &mut Frame<'_>, state: &TuiAppState) {
         unused_gauge_color: border_rgb,
     };
 
-    let (popup_lines, popup_h, dock_lines, dock_h, composer_out, composer_h) = if awaiting_approval {
+    let (popup_lines, popup_h, dock_lines, dock_h, composer_out, composer_h) = if awaiting_approval
+    {
         // R16 security invariant: when an Approval Dialog is active and capturing
         // physical keyboard shortcuts (`y`/`s`/`n`/`Enter`/`Esc`), reserve dock
         // height BEFORE allocating composer rows so tiny terminals (e.g. 4x4)
@@ -132,7 +136,14 @@ pub fn render_oh_my_soup_frame(frame: &mut Frame<'_>, state: &TuiAppState) {
             Some(composer_budget),
         );
         let composer_h = composer_out.lines.len().min(composer_budget);
-        (Vec::new(), 0usize, dock_lines, dock_h, composer_out, composer_h)
+        (
+            Vec::new(),
+            0usize,
+            dock_lines,
+            dock_h,
+            composer_out,
+            composer_h,
+        )
     } else {
         // 1. Slash popup (under composer when active)
         let max_popup = total_height.saturating_sub(4).min(8);
@@ -170,7 +181,14 @@ pub fn render_oh_my_soup_frame(frame: &mut Frame<'_>, state: &TuiAppState) {
 
         let dock_budget = total_height.saturating_sub(popup_h + composer_h);
         let dock_h = dock_lines.len().min(dock_budget);
-        (popup_lines, popup_h, dock_lines, dock_h, composer_out, composer_h)
+        (
+            popup_lines,
+            popup_h,
+            dock_lines,
+            dock_h,
+            composer_out,
+            composer_h,
+        )
     };
 
     // 4. Shell transcript takes remaining top rows
@@ -415,13 +433,8 @@ fn build_oh_my_soup_transcript_lines(
                     {
                         lines.extend(cached);
                     } else {
-                        let mut rendered = render_tool_card(
-                            theme,
-                            tool,
-                            expanded,
-                            state.chrome.now_ms,
-                            width,
-                        );
+                        let mut rendered =
+                            render_tool_card(theme, tool, expanded, state.chrome.now_ms, width);
                         rendered.push(Line::from(""));
                         cache_store(cache_guard.as_deref_mut(), entry_index, fp, &rendered);
                         lines.extend(rendered);
@@ -530,7 +543,11 @@ fn fingerprint_user(text: &str) -> u64 {
     h.finish()
 }
 
-fn fingerprint_assistant(turn_id: oms_contracts::TurnId, text: &str, thinking: Option<&str>) -> u64 {
+fn fingerprint_assistant(
+    turn_id: oms_contracts::TurnId,
+    text: &str,
+    thinking: Option<&str>,
+) -> u64 {
     let mut h = DefaultHasher::new();
     1u8.hash(&mut h);
     turn_id.as_u64().hash(&mut h);
@@ -688,7 +705,10 @@ fn render_assistant_markdown(theme: &OmsTheme, text: &str, width: usize) -> Vec<
                 in_fence = true;
                 fence_lang = after_ticks.trim().to_owned();
                 let badge = if fence_lang.is_empty() {
-                    format!("{}{} code", sym.box_round.top_left, sym.box_round.horizontal)
+                    format!(
+                        "{}{} code",
+                        sym.box_round.top_left, sym.box_round.horizontal
+                    )
                 } else {
                     let icon = sym.language_icon(&fence_lang, theme.symbol_preset);
                     format!(
@@ -716,7 +736,13 @@ fn render_assistant_markdown(theme: &OmsTheme, text: &str, width: usize) -> Vec<
         }
 
         if in_fence {
-            out.extend(highlight_code_lines(theme, raw_line, &fence_lang, inset, width));
+            out.extend(highlight_code_lines(
+                theme,
+                raw_line,
+                &fence_lang,
+                inset,
+                width,
+            ));
             continue;
         }
 
@@ -895,9 +921,36 @@ fn highlight_code_lines(
         code_spans.push((line.to_owned(), comment_style));
     } else {
         const KEYWORDS: &[&str] = &[
-            "fn", "let", "mut", "pub", "struct", "enum", "impl", "trait", "use", "mod", "match",
-            "if", "else", "for", "while", "loop", "return", "async", "await", "const", "static",
-            "type", "where", "function", "export", "import", "from", "class", "interface", "def",
+            "fn",
+            "let",
+            "mut",
+            "pub",
+            "struct",
+            "enum",
+            "impl",
+            "trait",
+            "use",
+            "mod",
+            "match",
+            "if",
+            "else",
+            "for",
+            "while",
+            "loop",
+            "return",
+            "async",
+            "await",
+            "const",
+            "static",
+            "type",
+            "where",
+            "function",
+            "export",
+            "import",
+            "from",
+            "class",
+            "interface",
+            "def",
         ];
 
         let chars: Vec<char> = line.chars().collect();
@@ -1034,11 +1087,7 @@ fn render_tool_card(
     let dim_style = Style::default().fg(theme.dim.to_ratatui()).bg(bg);
 
     // Top edge: `╭─── <glyph> <tool_name> <summary> ─────────╮`
-    let lead = format!(
-        "{}{} ",
-        box_g.top_left,
-        box_g.horizontal.repeat(3)
-    );
+    let lead = format!("{}{} ", box_g.top_left, box_g.horizontal.repeat(3));
     let lead_w = UnicodeWidthStr::width(lead.as_str());
     let right_w = UnicodeWidthStr::width(box_g.top_right);
     let max_head = width.saturating_sub(lead_w + right_w + 1);
@@ -1168,7 +1217,11 @@ fn render_tool_card(
         Span::styled(foot_lead, border_style),
         Span::styled(foot_clipped, dim_style),
         Span::styled(
-            format!("{}{}", box_g.horizontal.repeat(fill_bot), box_g.bottom_right),
+            format!(
+                "{}{}",
+                box_g.horizontal.repeat(fill_bot),
+                box_g.bottom_right
+            ),
             border_style,
         ),
     ]));
@@ -1211,7 +1264,10 @@ fn render_notice_lines(
             Span::styled(first_chunk, st),
         ]));
         for chunk in iter {
-            out.push(Line::from(Span::styled(format!("{cont_indent}{chunk}"), st)));
+            out.push(Line::from(Span::styled(
+                format!("{cont_indent}{chunk}"),
+                st,
+            )));
         }
     } else {
         // Very narrow viewport: wrap header line and message independently so nothing clips.
@@ -1231,7 +1287,10 @@ fn render_notice_lines(
             out.push(Line::from(""));
         } else {
             for chunk in wrap_soft_words(para, cont_budget, cont_budget) {
-                out.push(Line::from(Span::styled(format!("{cont_indent}{chunk}"), st)));
+                out.push(Line::from(Span::styled(
+                    format!("{cont_indent}{chunk}"),
+                    st,
+                )));
             }
         }
     }
@@ -1773,7 +1832,8 @@ fn render_phase2_dock(frame: &mut Frame<'_>, area: Rect, state: &TuiAppState) {
         )),
     ]);
 
-    let dock = Paragraph::new(dock_line).block(Block::default().title(" Dock ").borders(Borders::ALL));
+    let dock =
+        Paragraph::new(dock_line).block(Block::default().title(" Dock ").borders(Borders::ALL));
     frame.render_widget(dock, area);
 }
 
@@ -1830,7 +1890,10 @@ fn render_phase2_approval_modal(frame: &mut Frame<'_>, area: Rect, state: &TuiAp
             req.binding.policy_epoch.as_u64(),
             req.binding.capability_epoch.as_u64()
         )),
-        Line::from(format!("Capabilities: {}", sanitize_terminal_text(&caps_summary))),
+        Line::from(format!(
+            "Capabilities: {}",
+            sanitize_terminal_text(&caps_summary)
+        )),
         Line::from(""),
         Line::from(vec![
             selected_marker(ApprovalModalSelection::ApproveOnce, "y: Approve Once"),

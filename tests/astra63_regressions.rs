@@ -1,3 +1,5 @@
+use std::{sync::Arc, time::Duration};
+
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers};
 use oms_contracts::{
     ApprovalDecision, ApprovalRequest, ApprovalSeverity, ArtifactDigest, AuthorizationBinding,
@@ -6,18 +8,15 @@ use oms_contracts::{
     SessionId, SpeculationClass, TurnId,
 };
 use oms_frontend_tui::{
-    buffer_to_string, dispatch_terminal_key, render_composer, render_composer_in_height,
-    render_oh_my_soup_frame, render_oh_my_soup_to_test_buffer, render_to_test_buffer,
-    sanitize_pasted_text, ApprovalDismissReason, ApprovalLifecycleEvent, ComposerEditor,
-    ComposerShapeId, InteractiveRuntimeUpdate, InteractiveTuiSession, KeyDispatchOutcome,
-    NoticeLevel, OmsTheme, StatusBarInput, TerminalInputEvent, ThinkingEffort, TranscriptEntry,
-    TrustedTuiApprovalChannel, TuiAppState, UiChromeConfig, WorkerRequest,
+    ApprovalDismissReason, ApprovalLifecycleEvent, ComposerEditor, ComposerShapeId,
+    InteractiveRuntimeUpdate, InteractiveTuiSession, KeyDispatchOutcome, NoticeLevel, OmsTheme,
+    StatusBarInput, TerminalInputEvent, ThinkingEffort, TranscriptEntry, TrustedTuiApprovalChannel,
+    TuiAppState, UiChromeConfig, WorkerRequest, buffer_to_string, dispatch_terminal_key,
+    render_composer, render_composer_in_height, render_oh_my_soup_frame,
+    render_oh_my_soup_to_test_buffer, render_to_test_buffer, sanitize_pasted_text,
 };
 use oms_sdk::TrustedApprovalChannel;
-use ratatui::backend::TestBackend;
-use ratatui::Terminal;
-use std::sync::Arc;
-use std::time::Duration;
+use ratatui::{Terminal, backend::TestBackend};
 use tokio::sync::mpsc;
 
 fn key_with(code: KeyCode, modifiers: KeyModifiers, kind: KeyEventKind) -> KeyEvent {
@@ -34,7 +33,11 @@ fn press(code: KeyCode) -> KeyEvent {
 }
 
 fn ctrl(ch: char) -> KeyEvent {
-    key_with(KeyCode::Char(ch), KeyModifiers::CONTROL, KeyEventKind::Press)
+    key_with(
+        KeyCode::Char(ch),
+        KeyModifiers::CONTROL,
+        KeyEventKind::Press,
+    )
 }
 
 fn sample_approval_request(approval_id: &str) -> ApprovalRequest {
@@ -116,20 +119,32 @@ fn h1_backspace_normalization_readline_shortcuts_repeat_release_and_control_filt
     // CSI-u 127 & 8 delivered with CONTROL/SHIFT variants or Repeat kind also delete backward
     dispatch_terminal_key(
         &mut state,
-        key_with(KeyCode::Char('\u{7f}'), KeyModifiers::NONE, KeyEventKind::Repeat),
+        key_with(
+            KeyCode::Char('\u{7f}'),
+            KeyModifiers::NONE,
+            KeyEventKind::Repeat,
+        ),
     );
     assert_eq!(state.composer.text(), "ab");
 
     dispatch_terminal_key(
         &mut state,
-        key_with(KeyCode::Char('\u{8}'), KeyModifiers::CONTROL, KeyEventKind::Press),
+        key_with(
+            KeyCode::Char('\u{8}'),
+            KeyModifiers::CONTROL,
+            KeyEventKind::Press,
+        ),
     );
     assert_eq!(state.composer.text(), "a");
 
     // KeyEventKind::Release MUST be ignored!
     dispatch_terminal_key(
         &mut state,
-        key_with(KeyCode::Backspace, KeyModifiers::NONE, KeyEventKind::Release),
+        key_with(
+            KeyCode::Backspace,
+            KeyModifiers::NONE,
+            KeyEventKind::Release,
+        ),
     );
     assert_eq!(state.composer.text(), "a");
 
@@ -164,7 +179,11 @@ fn h1_backspace_normalization_readline_shortcuts_repeat_release_and_control_filt
     assert_eq!(state.composer.text(), "one two three ");
     dispatch_terminal_key(
         &mut state,
-        key_with(KeyCode::Backspace, KeyModifiers::CONTROL, KeyEventKind::Press),
+        key_with(
+            KeyCode::Backspace,
+            KeyModifiers::CONTROL,
+            KeyEventKind::Press,
+        ),
     );
     assert_eq!(state.composer.text(), "one two ");
     dispatch_terminal_key(
@@ -193,7 +212,10 @@ fn h1_backspace_normalization_readline_shortcuts_repeat_release_and_control_filt
 
     // Ctrl+M submits like Enter
     let outcome = dispatch_terminal_key(&mut state, ctrl('m'));
-    assert_eq!(outcome, KeyDispatchOutcome::PromptSubmit("clean".to_owned()));
+    assert_eq!(
+        outcome,
+        KeyDispatchOutcome::PromptSubmit("clean".to_owned())
+    );
     assert!(state.composer.is_empty());
 }
 
@@ -292,8 +314,14 @@ fn h2_tall_draft_keeps_top_and_bottom_chrome_visible_and_scrolls_caret_into_view
     editor.set_text(draft);
 
     // 1. Constrained Claude shape (1 top chrome + 2 bottom chrome) in height 7 -> 4 visible draft rows
-    let claude =
-        render_composer_in_height(&theme, ComposerShapeId::Claude, &editor, &status, 80, Some(7));
+    let claude = render_composer_in_height(
+        &theme,
+        ComposerShapeId::Claude,
+        &editor,
+        &status,
+        80,
+        Some(7),
+    );
     assert_eq!(claude.lines.len(), 7);
     let claude_text: String = claude
         .lines
@@ -319,7 +347,10 @@ fn h2_tall_draft_keeps_top_and_bottom_chrome_visible_and_scrolls_caret_into_view
         .unwrap();
     let snap = buffer_to_string(terminal.backend().buffer());
     assert!(snap.contains("╭──"), "missing Box top chrome:\n{snap}");
-    assert!(snap.contains("╰─ draft-line-24"), "missing Box merged bottom chrome & caret line:\n{snap}");
+    assert!(
+        snap.contains("╰─ draft-line-24"),
+        "missing Box merged bottom chrome & caret line:\n{snap}"
+    );
     let cursor = terminal.get_cursor_position().unwrap();
     assert!(
         cursor.y < 10 && cursor.y >= 1,
@@ -338,7 +369,10 @@ fn h2_tall_draft_keeps_top_and_bottom_chrome_visible_and_scrolls_caret_into_view
     assert!(snap_top.contains("draft-line-00"), "{snap_top}");
     assert!(snap_top.contains("╰─ "), "{snap_top}");
     let cursor_top = terminal.get_cursor_position().unwrap();
-    assert_eq!(cursor_top.y, 1, "caret on line 0 should sit right below top chrome");
+    assert_eq!(
+        cursor_top.y, 1,
+        "caret on line 0 should sit right below top chrome"
+    );
 }
 
 #[tokio::test]
@@ -348,12 +382,8 @@ async fn h4_multiline_paste_normalizes_sanitizes_never_submits_and_never_approve
     let (_update_tx, update_rx) = mpsc::channel(8);
     let (prompt_tx, mut prompt_rx) = mpsc::channel(8);
 
-    let mut session = InteractiveTuiSession::new(
-        UiChromeConfig::default(),
-        driver,
-        update_rx,
-        prompt_tx,
-    );
+    let mut session =
+        InteractiveTuiSession::new(UiChromeConfig::default(), driver, update_rx, prompt_tx);
 
     // Pure sanitizer check
     assert_eq!(
@@ -413,7 +443,12 @@ async fn h5_h6_h31_nonblocking_full_queue_retains_draft_and_unified_worker_fifo_
 
     // Fill queue capacity (1) with first prompt
     session.state.composer.set_text("first prompt");
-    assert!(!session.handle_key_event(press(KeyCode::Enter)).await.unwrap());
+    assert!(
+        !session
+            .handle_key_event(press(KeyCode::Enter))
+            .await
+            .unwrap()
+    );
 
     // Submit second prompt while queue is FULL: must return immediately without blocking!
     session.state.composer.set_text("precious unsent draft");
@@ -461,10 +496,16 @@ async fn h5_h6_h31_nonblocking_full_queue_retains_draft_and_unified_worker_fifo_
 
     // 1. Prompt
     session2.state.composer.set_text("msg 1");
-    session2.handle_key_event(press(KeyCode::Enter)).await.unwrap();
+    session2
+        .handle_key_event(press(KeyCode::Enter))
+        .await
+        .unwrap();
 
     // 2. Shift+Tab (`H31`): routes `/model xhigh` to worker WITHOUT mutating local chrome prematurely!
-    session2.handle_key_event(press(KeyCode::BackTab)).await.unwrap();
+    session2
+        .handle_key_event(press(KeyCode::BackTab))
+        .await
+        .unwrap();
     assert_eq!(
         session2.state.chrome.thinking_effort,
         ThinkingEffort::High,
@@ -473,11 +514,17 @@ async fn h5_h6_h31_nonblocking_full_queue_retains_draft_and_unified_worker_fifo_
 
     // 3. Slash command `/status`
     session2.state.composer.set_text("/status");
-    session2.handle_key_event(press(KeyCode::Enter)).await.unwrap();
+    session2
+        .handle_key_event(press(KeyCode::Enter))
+        .await
+        .unwrap();
 
     // 4. Prompt 2
     session2.state.composer.set_text("msg 2");
-    session2.handle_key_event(press(KeyCode::Enter)).await.unwrap();
+    session2
+        .handle_key_event(press(KeyCode::Enter))
+        .await
+        .unwrap();
 
     // Verify exact FIFO order across prompts and commands!
     assert_eq!(
@@ -675,7 +722,10 @@ async fn h8_approval_timeout_and_cancellation_dismiss_modal_and_release_keyboard
     assert!(session.state.approval_modal.is_some());
 
     // While modal is open, typing 'z' is intercepted and does NOT enter the composer
-    session.handle_key_event(press(KeyCode::Char('z'))).await.unwrap();
+    session
+        .handle_key_event(press(KeyCode::Char('z')))
+        .await
+        .unwrap();
     assert_eq!(session.state.composer.text(), "");
 
     // Wait for timeout -> fail-closed Denied + Expired lifecycle dismissal!
@@ -688,7 +738,10 @@ async fn h8_approval_timeout_and_cancellation_dismiss_modal_and_release_keyboard
         "timed-out approval modal MUST vanish automatically"
     );
     // Keyboard is immediately freed for composer typing!
-    session.handle_key_event(press(KeyCode::Char('z'))).await.unwrap();
+    session
+        .handle_key_event(press(KeyCode::Char('z')))
+        .await
+        .unwrap();
     assert_eq!(session.state.composer.text(), "z");
 
     // 2. Cancellation (dropped future) also emits Dismissed { Cancelled }!
@@ -841,8 +894,14 @@ fn m6_help_notice_and_long_fenced_code_lines_soft_wrap_without_right_edge_clippi
     state.execute_slash_command("/help");
     let help_snap = buffer_to_string(&render_to_test_buffer(&state, 80, 24));
     assert!(help_snap.contains("Warning [HELP]:"), "{help_snap}");
-    assert!(help_snap.contains("/doctor"), "wrapped /help lost /doctor:\n{help_snap}");
-    assert!(help_snap.contains("/quit"), "wrapped /help lost /quit:\n{help_snap}");
+    assert!(
+        help_snap.contains("/doctor"),
+        "wrapped /help lost /doctor:\n{help_snap}"
+    );
+    assert!(
+        help_snap.contains("/quit"),
+        "wrapped /help lost /quit:\n{help_snap}"
+    );
     assert!(
         help_snap.contains("Ctrl+C quit"),
         "wrapped /help clipped trailing key hints:\n{help_snap}"

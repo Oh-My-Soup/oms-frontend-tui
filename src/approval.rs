@@ -10,19 +10,20 @@
 //!   [`UntrustedFrontendUiHandle`], which CANNOT construct `TrustedKeyDecision` and
 //!   explicitly rejects any attempt to inject an approval decision!
 
-use async_trait::async_trait;
-use oms_contracts::{
-    ApprovalDecision, ApprovalRequest, ExecutionContextScope, HostUiResponse,
-};
-use oms_sdk::{SdkError, TrustedApprovalChannel};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use async_trait::async_trait;
+use oms_contracts::{ApprovalDecision, ApprovalRequest, ExecutionContextScope, HostUiResponse};
+use oms_sdk::{SdkError, TrustedApprovalChannel};
 use thiserror::Error;
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{Mutex, mpsc};
 
 /// Errors emitted when an untrusted frontend channel attempts privileged approval actions.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum ApprovalChannelError {
-    #[error("untrusted frontend UI channel is forbidden from answering approval requests (RFC-0001 R16)")]
+    #[error(
+        "untrusted frontend UI channel is forbidden from answering approval requests (RFC-0001 R16)"
+    )]
     UntrustedChannelRejected,
 
     #[error("trusted approval input channel is closed")]
@@ -99,7 +100,10 @@ pub struct UntrustedFrontendUiHandle {
 
 impl UntrustedFrontendUiHandle {
     /// Submit an ordinary UI event; rejects any approval injection attempt immediately.
-    pub async fn submit_ui_event(&self, event: UntrustedUiEvent) -> Result<(), ApprovalChannelError> {
+    pub async fn submit_ui_event(
+        &self,
+        event: UntrustedUiEvent,
+    ) -> Result<(), ApprovalChannelError> {
         match event {
             UntrustedUiEvent::HostUi(resp) => self
                 .host_ui_tx

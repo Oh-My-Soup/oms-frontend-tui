@@ -1,23 +1,25 @@
+use std::{sync::Arc, time::Duration};
+
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use oms_contracts::{
     ApprovalDecision, ApprovalRequest, ApprovalSeverity, ArtifactDigest, AuthorizationBinding,
     BranchId, CapabilityEpoch, CapabilitySpec, ContentBlock, ContentDigest, EffectLifecycleState,
     EngineEvent, FsConstraints, LeaseEpoch, LogicalCallId, PolicyEpoch, ProviderFinishReason,
-    ResourceHandleId, RunId, SessionId, SpeculationClass, ToolOutcome, ToolOutput,
-    ToolResultBlock, TurnId,
+    ResourceHandleId, RunId, SessionId, SpeculationClass, ToolOutcome, ToolOutput, ToolResultBlock,
+    TurnId,
 };
 use oms_frontend_tui::{
-    buffer_to_string, dispatch_terminal_key, render_to_test_buffer, ApprovalChannelError,
-    ComposerShapeId, InteractiveRuntimeUpdate, InteractiveTuiSession, KeyDispatchOutcome,
-    OmsTheme, RgbColor, SymbolPreset, ThinkingEffort, TrustedTuiApprovalChannel, TuiAppState,
-    UiChromeConfig, UntrustedUiEvent,
+    ApprovalChannelError, ComposerShapeId, InteractiveRuntimeUpdate, InteractiveTuiSession,
+    KeyDispatchOutcome, OmsTheme, RgbColor, SymbolPreset, ThinkingEffort,
+    TrustedTuiApprovalChannel, TuiAppState, UiChromeConfig, UntrustedUiEvent, buffer_to_string,
+    dispatch_terminal_key, render_to_test_buffer,
 };
 use oms_sdk::TrustedApprovalChannel;
-use ratatui::buffer::Buffer;
-use ratatui::style::{Color, Modifier};
+use ratatui::{
+    buffer::Buffer,
+    style::{Color, Modifier},
+};
 use serde_json::json;
-use std::sync::Arc;
-use std::time::Duration;
 use tokio::sync::mpsc;
 
 fn key(code: KeyCode) -> KeyEvent {
@@ -200,18 +202,21 @@ fn visual_2_powerline_top_border_status_bar_and_context_gauge() {
     assert!(snap.contains("╭──"), "{snap}");
     assert!(snap.contains("🍜"), "{snap}");
     assert!(snap.contains(" > "), "{snap}");
-    assert!(
-        snap.contains("◒ Qwen3-32B FP8 (local-vllm)"),
-        "{snap}"
-    );
+    assert!(snap.contains("◒ Qwen3-32B FP8 (local-vllm)"), "{snap}");
     assert!(snap.contains("📁 ~"), "{snap}");
     assert!(snap.contains("⎇ main"), "{snap}");
     assert!(snap.contains("▶"), "{snap}");
     assert!(snap.contains("╎"), "missing speculation tick ╎:\n{snap}");
     assert!(snap.contains("┃"), "missing compaction tick ┃:\n{snap}");
     assert!(snap.contains("131K"), "missing 131K window label:\n{snap}");
-    assert!(snap.contains("╰─ "), "missing ╰─ merged bottom border:\n{snap}");
-    assert!(snap.contains(" ─╯"), "missing ─╯ merged bottom border:\n{snap}");
+    assert!(
+        snap.contains("╰─ "),
+        "missing ╰─ merged bottom border:\n{snap}"
+    );
+    assert!(
+        snap.contains(" ─╯"),
+        "missing ─╯ merged bottom border:\n{snap}"
+    );
 
     // Verify exact statusLine colors (#121212 bg, #d787af model, #00afaf path, #5faf5f git clean)
     assert!(buffer_has_bg(&buf, Color::Rgb(0x12, 0x12, 0x12)));
@@ -249,25 +254,46 @@ fn visual_3_all_eight_composer_shapes_and_dynamic_mode_border_colors() {
         );
         match shape {
             ComposerShapeId::Box => {
-                assert!(snap.contains("╭──") && snap.contains("╰─ hello soup"), "{snap}");
+                assert!(
+                    snap.contains("╭──") && snap.contains("╰─ hello soup"),
+                    "{snap}"
+                );
             }
             ComposerShapeId::Band => {
-                assert!(!snap.contains("╭──") && snap.contains("╰─ hello soup"), "{snap}");
+                assert!(
+                    !snap.contains("╭──") && snap.contains("╰─ hello soup"),
+                    "{snap}"
+                );
             }
             ComposerShapeId::Claude => {
-                assert!(snap.contains("❯ hello soup") && snap.contains("131K"), "{snap}");
+                assert!(
+                    snap.contains("❯ hello soup") && snap.contains("131K"),
+                    "{snap}"
+                );
             }
             ComposerShapeId::Pi => {
-                assert!(snap.contains("\n hello soup\n") && snap.contains("────"), "{snap}");
+                assert!(
+                    snap.contains("\n hello soup\n") && snap.contains("────"),
+                    "{snap}"
+                );
             }
             ComposerShapeId::Borderless => {
-                assert!(snap.contains("❯ hello soup") && !snap.contains("╭──"), "{snap}");
+                assert!(
+                    snap.contains("❯ hello soup") && !snap.contains("╭──"),
+                    "{snap}"
+                );
             }
             ComposerShapeId::Rule => {
-                assert!(snap.contains("❯ hello soup") && snap.contains("131K"), "{snap}");
+                assert!(
+                    snap.contains("❯ hello soup") && snap.contains("131K"),
+                    "{snap}"
+                );
             }
             ComposerShapeId::Field => {
-                assert!(snap.contains("▐ hello soup") && snap.contains("▌"), "{snap}");
+                assert!(
+                    snap.contains("▐ hello soup") && snap.contains("▌"),
+                    "{snap}"
+                );
             }
             ComposerShapeId::Rail => {
                 assert!(snap.contains("▎ hello soup"), "{snap}");
@@ -463,7 +489,10 @@ fn visual_5_transcript_user_bubble_thinking_markdown_tool_cards_and_ctrl_o_expan
         "thinking text must stay hidden while collapsed"
     );
     // Markdown heading, blockquote, bullet, language badge, and code colors
-    assert!(collapsed_snap.contains("Parser Upgrade"), "{collapsed_snap}");
+    assert!(
+        collapsed_snap.contains("Parser Upgrade"),
+        "{collapsed_snap}"
+    );
     assert!(
         collapsed_snap.contains("▏ Zero-copy slice borrowing verified"),
         "{collapsed_snap}"
@@ -488,7 +517,10 @@ fn visual_5_transcript_user_bubble_thinking_markdown_tool_cards_and_ctrl_o_expan
         collapsed_snap.contains("… 2 more lines ⟦ctrl+o: Expand⟧"),
         "{collapsed_snap}"
     );
-    assert!(!collapsed_snap.contains("hidden line 8"), "{collapsed_snap}");
+    assert!(
+        !collapsed_snap.contains("hidden line 8"),
+        "{collapsed_snap}"
+    );
     assert!(buffer_has_bg(&collapsed_buf, Color::Rgb(0x16, 0x1a, 0x1f))); // toolSuccessBg
     assert!(buffer_has_fg(&collapsed_buf, Color::Rgb(0x89, 0xd2, 0x81))); // + diff green
     assert!(buffer_has_fg(&collapsed_buf, Color::Rgb(0xff, 0x5c, 0x61))); // - diff red
@@ -645,7 +677,10 @@ async fn visual_6_working_shimmer_and_dock_approval_dialog_r16_keyboard_resoluti
             forged_approve: true,
         })
         .await;
-    assert_eq!(forge_res, Err(ApprovalChannelError::UntrustedChannelRejected));
+    assert_eq!(
+        forge_res,
+        Err(ApprovalChannelError::UntrustedChannelRejected)
+    );
 
     // Physical keyboard Enter on `❯ Allow once` mints `TrustedInputToken` inside `TrustedApprovalDriver`!
     session.handle_key_event(key(KeyCode::Enter)).await.unwrap();
@@ -762,12 +797,18 @@ fn visual_7_builtin_themes_custom_json_theme_and_symbol_presets() {
     let parsed_theme = OmsTheme::from_json_str(custom_json).expect("parse custom theme JSON");
     assert_eq!(parsed_theme.name, "cyber-soup");
     assert_eq!(parsed_theme.accent, RgbColor::new(0x00, 0xff, 0xcc));
-    assert_eq!(parsed_theme.status_line_sep, RgbColor::new(0x80, 0x80, 0x80)); // xterm 244
+    assert_eq!(
+        parsed_theme.status_line_sep,
+        RgbColor::new(0x80, 0x80, 0x80)
+    ); // xterm 244
     assert_eq!(parsed_theme.logo.bowl, RgbColor::new(0xe9, 0xa8, 0x3b)); // SOUP_LOGO_DEFAULTS fallback
 
     state.chrome.custom_theme = Some(parsed_theme);
     let custom_buf = render_to_test_buffer(&state, 120, 36);
-    assert_eq!(custom_buf.cell((0, 0)).unwrap().bg, Color::Rgb(0x07, 0x09, 0x0f));
+    assert_eq!(
+        custom_buf.cell((0, 0)).unwrap().bg,
+        Color::Rgb(0x07, 0x09, 0x0f)
+    );
     state.chrome.custom_theme = None;
     state.chrome.theme_name = "dark".to_owned();
 

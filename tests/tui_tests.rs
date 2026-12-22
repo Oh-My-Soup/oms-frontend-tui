@@ -1,23 +1,23 @@
+use std::{sync::Arc, time::Duration};
+
 use oms_contracts::{
     ApprovalDecision, ApprovalRequest, ApprovalSeverity, ArtifactDigest, AuthorizationBinding,
     BranchId, CapabilityEpoch, CapabilitySpec, ContentBlock, ContentDigest, ContractSlot,
     EffectLifecycleState, EngineEvent, ExecutionContextScope, FsConstraints, HostUiResponse,
-    LeaseEpoch, LogicalCallId, ModuleManifest, PolicyEpoch, ProviderFinishReason,
-    ResourceHandleId, RunId, SessionId, SpeculationClass, ToolOutcome, ToolOutput,
-    ToolProgressUpdate, ToolResultBlock, TurnId,
+    LeaseEpoch, LogicalCallId, ModuleManifest, PolicyEpoch, ProviderFinishReason, ResourceHandleId,
+    RunId, SessionId, SpeculationClass, ToolOutcome, ToolOutput, ToolProgressUpdate,
+    ToolResultBlock, TurnId,
 };
 use oms_frontend_tui::{
-    buffer_to_string, decode_tsp_frame, encode_tsp_frame, render_composer,
-    render_oh_my_soup_to_test_buffer, render_to_test_buffer, sanitize_terminal_text,
     ApprovalChannelError, ApprovalChoice, ComposerEditor, ComposerShapeId, CreditGate,
-    InteractiveTuiSession, OmsTheme, RgbColor, StatusBarInput, SurfaceRegion, ThinkingEffort,
-    TrustedTuiApprovalChannel, TspError, TspFrame, TspFrameDecoder, TspVerb, TuiAppState,
-    UiChromeConfig, UntrustedUiEvent, TSP_APC_PREFIX, TSP_ST_SUFFIX,
+    InteractiveTuiSession, OmsTheme, RgbColor, StatusBarInput, SurfaceRegion, TSP_APC_PREFIX,
+    TSP_ST_SUFFIX, ThinkingEffort, TrustedTuiApprovalChannel, TspError, TspFrame, TspFrameDecoder,
+    TspVerb, TuiAppState, UiChromeConfig, UntrustedUiEvent, buffer_to_string, decode_tsp_frame,
+    encode_tsp_frame, render_composer, render_oh_my_soup_to_test_buffer, render_to_test_buffer,
+    sanitize_terminal_text,
 };
 use oms_sdk::TrustedApprovalChannel;
 use serde_json::json;
-use std::sync::Arc;
-use std::time::Duration;
 
 fn sample_approval_request(approval_id: &str) -> ApprovalRequest {
     ApprovalRequest {
@@ -143,25 +143,46 @@ fn ratatui_test_backend_renders_streaming_transcript_structured_details_and_moda
     let buf = render_to_test_buffer(&state, 100, 26);
     let snapshot = buffer_to_string(&buf);
     assert!(snapshot.contains("OMS Transcript [Main]"), "{snapshot}");
-    assert!(snapshot.contains("You: Inspect Cargo.toml safely"), "{snapshot}");
+    assert!(
+        snapshot.contains("You: Inspect Cargo.toml safely"),
+        "{snapshot}"
+    );
     assert!(
         snapshot.contains("Assistant (turn:1): Reading workspace manifest..."),
         "{snapshot}"
     );
-    assert!(snapshot.contains("[tool read_file #42] Completed - completed"), "{snapshot}");
-    assert!(snapshot.contains("progress: streaming chunk (128/256 bytes)"), "{snapshot}");
-    assert!(snapshot.contains("output: [package] name = \"oms\""), "{snapshot}");
+    assert!(
+        snapshot.contains("[tool read_file #42] Completed - completed"),
+        "{snapshot}"
+    );
+    assert!(
+        snapshot.contains("progress: streaming chunk (128/256 bytes)"),
+        "{snapshot}"
+    );
+    assert!(
+        snapshot.contains("output: [package] name = \"oms\""),
+        "{snapshot}"
+    );
     assert!(snapshot.contains("path: Cargo.toml"), "{snapshot}");
     assert!(snapshot.contains("lines: 18"), "{snapshot}");
     assert!(snapshot.contains("truncated: false"), "{snapshot}");
-    assert!(snapshot.contains("[ERROR E_TEST] non-fatal notice"), "{snapshot}");
+    assert!(
+        snapshot.contains("[ERROR E_TEST] non-fatal notice"),
+        "{snapshot}"
+    );
     assert!(
         snapshot.contains("session:1 | branch:1 | lease_epoch:2"),
         "{snapshot}"
     );
     // Crucial: zero raw ESC or injected clipboard bytes in rendered output!
-    assert!(!snapshot.contains('\x1b'), "raw ESC leaked into render buffer!");
-    assert!(!snapshot.contains("ZXZpbA=="), "OSC payload leaked into render buffer!");
+    assert!(
+        !snapshot.contains('\x1b'),
+        "raw ESC leaked into render buffer!"
+    );
+    assert!(
+        !snapshot.contains("ZXZpbA=="),
+        "OSC payload leaked into render buffer!"
+    );
 
     // Now render with Trusted Approval Modal active in Layer region
     state.show_approval_modal(sample_approval_request("appr-99"));
@@ -171,7 +192,10 @@ fn ratatui_test_backend_renders_streaming_transcript_structured_details_and_moda
         modal_snapshot.contains("Trusted Approval Required [Layer]"),
         "{modal_snapshot}"
     );
-    assert!(modal_snapshot.contains("Approval ID: appr-99"), "{modal_snapshot}");
+    assert!(
+        modal_snapshot.contains("Approval ID: appr-99"),
+        "{modal_snapshot}"
+    );
     assert!(
         modal_snapshot.contains("Tool: fs_write | Write workspace file src/main.rs"),
         "{modal_snapshot}"
@@ -180,7 +204,10 @@ fn ratatui_test_backend_renders_streaming_transcript_structured_details_and_moda
         modal_snapshot.contains("Epochs: lease=3 policy=2 cap=4"),
         "{modal_snapshot}"
     );
-    assert!(modal_snapshot.contains("y: Approve Once"), "{modal_snapshot}");
+    assert!(
+        modal_snapshot.contains("y: Approve Once"),
+        "{modal_snapshot}"
+    );
 
     // Project state to all 3 TSP surface regions (Main, Dock, Layer)
     let tsp_frames = state.project_tsp_frames("surf-1");
@@ -254,9 +281,15 @@ fn tsp_blocks_escape_and_apc_injection_attacks() {
         .unwrap()
         .strip_suffix(TSP_ST_SUFFIX)
         .unwrap();
-    assert!(!inner.contains('\x1b'), "ESC leaked into APC inner payload: {inner}");
+    assert!(
+        !inner.contains('\x1b'),
+        "ESC leaked into APC inner payload: {inner}"
+    );
     assert!(!inner.contains('\x07'), "BEL leaked into APC inner payload");
-    assert!(!inner.contains('\u{009B}'), "C1 CSI leaked into APC inner payload");
+    assert!(
+        !inner.contains('\u{009B}'),
+        "C1 CSI leaked into APC inner payload"
+    );
 
     let decoded = decode_tsp_frame(&encoded).expect("decode sanitized frame");
     assert_eq!(decoded.body["text"], json!("safe RED BREAKOUT   end"));
@@ -268,7 +301,8 @@ fn tsp_blocks_escape_and_apc_injection_attacks() {
     assert_eq!(err, TspError::UnsafeControlSequence);
 
     // 3. Inbound JSON-escaped `\u001b` smuggling is sanitized on decode!
-    let smuggled_unicode = "\x1b_tsp;input;{\"text\":\"hello \\u001b[31mpwn\\u001b[0m world\"}\x1b\\";
+    let smuggled_unicode =
+        "\x1b_tsp;input;{\"text\":\"hello \\u001b[31mpwn\\u001b[0m world\"}\x1b\\";
     let decoded_smuggled = decode_tsp_frame(smuggled_unicode).expect("valid JSON decoded safely");
     assert_eq!(decoded_smuggled.body["text"], json!("hello pwn world"));
 
@@ -286,10 +320,18 @@ fn tsp_credit_gate_prevents_frame_flooding_and_releases_on_ack() {
     assert_eq!(gate.in_flight(), 0);
 
     let f1 = gate
-        .submit(TspFrame::for_region(TspVerb::Frame, SurfaceRegion::Main, json!({"n": 1})))
+        .submit(TspFrame::for_region(
+            TspVerb::Frame,
+            SurfaceRegion::Main,
+            json!({"n": 1}),
+        ))
         .expect("credit 1 available");
     let f2 = gate
-        .submit(TspFrame::for_region(TspVerb::Patch, SurfaceRegion::Main, json!({"n": 2})))
+        .submit(TspFrame::for_region(
+            TspVerb::Patch,
+            SurfaceRegion::Main,
+            json!({"n": 2}),
+        ))
         .expect("credit 2 available");
     assert_eq!(f1.seq, Some(1));
     assert_eq!(f2.seq, Some(2));
@@ -302,13 +344,14 @@ fn tsp_credit_gate_prevents_frame_flooding_and_releases_on_ack() {
 
     // Flooding 5 frames while 0 credits available stays bounded at max_pending=3 (drops 2 oldest!)
     for n in 3..=7 {
-        assert!(gate
-            .submit(TspFrame::for_region(
+        assert!(
+            gate.submit(TspFrame::for_region(
                 TspVerb::Patch,
                 SurfaceRegion::Main,
                 json!({"n": n})
             ))
-            .is_none());
+            .is_none()
+        );
     }
     assert_eq!(gate.pending_len(), 3);
     assert_eq!(gate.dropped_frames(), 2);
@@ -342,7 +385,10 @@ async fn trusted_approval_channel_blocks_untrusted_frontend_forgery_r16() {
     let approval_task = tokio::spawn(async move { ch_clone.request_approval(req_clone).await });
 
     // Trusted presenter sees the request
-    let received_req = driver.next_request().await.expect("trusted driver receives request");
+    let received_req = driver
+        .next_request()
+        .await
+        .expect("trusted driver receives request");
     assert_eq!(received_req.approval_id, "appr-secret-1");
 
     // Untrusted frontend plugin attempts to forge an ApprovalDecision via UI events!
@@ -430,7 +476,10 @@ fn h13_from_hex_rejects_non_ascii_3_and_6_byte_strings_without_panic() {
     assert_eq!(RgbColor::from_hex("#ff00é"), None);
 
     // Valid ASCII hex colors continue to parse identically.
-    assert_eq!(RgbColor::from_hex("#abc"), Some(RgbColor::new(0xaa, 0xbb, 0xcc)));
+    assert_eq!(
+        RgbColor::from_hex("#abc"),
+        Some(RgbColor::new(0xaa, 0xbb, 0xcc))
+    );
     assert_eq!(
         RgbColor::from_hex("#1a2b3c"),
         Some(RgbColor::new(0x1a, 0x2b, 0x3c))
@@ -456,11 +505,26 @@ fn h14_bidi_controls_and_chrome_osc52_tsp_escapes_are_stripped() {
     req.summary = "Write \u{202E}gpj.txt\u{202C} safely".to_owned();
     state.show_approval_modal(req);
     let modal_snap = buffer_to_string(&render_oh_my_soup_to_test_buffer(&state, 100, 24));
-    assert!(!modal_snap.contains('\u{202E}'), "RLO leaked into approval dialog");
-    assert!(!modal_snap.contains('\u{2066}'), "LRI leaked into approval dialog");
-    assert!(!modal_snap.contains('\u{2069}'), "PDI leaked into approval dialog");
-    assert!(!modal_snap.contains('\u{202C}'), "PDF leaked into approval dialog");
-    assert!(modal_snap.contains("Approve fs_write (appr-1)"), "{modal_snap}");
+    assert!(
+        !modal_snap.contains('\u{202E}'),
+        "RLO leaked into approval dialog"
+    );
+    assert!(
+        !modal_snap.contains('\u{2066}'),
+        "LRI leaked into approval dialog"
+    );
+    assert!(
+        !modal_snap.contains('\u{2069}'),
+        "PDI leaked into approval dialog"
+    );
+    assert!(
+        !modal_snap.contains('\u{202C}'),
+        "PDF leaked into approval dialog"
+    );
+    assert!(
+        modal_snap.contains("Approve fs_write (appr-1)"),
+        "{modal_snap}"
+    );
 
     // 3. Chrome fields (`cwd_display`, `git_branch`, `model_label`, `version`, `custom_tip`)
     //    and composer draft text must strip OSC 52 and TSP APC injection sequences.
@@ -470,15 +534,35 @@ fn h14_bidi_controls_and_chrome_osc52_tsp_escapes_are_stripped() {
     state.chrome.model_label = "model\x1b[31m-x\x1b[0m".to_owned();
     state.chrome.version = "0.2.0\x1b]52;c;dmVy\x07".to_owned();
     state.chrome.custom_tip = Some("tip \x1b_tsp;frame;{}\x1b\\ clean".to_owned());
-    state.composer.set_text("hello \x1b]52;c;Y29tcA==\x07\x1b_tsp;close;{}\x1b\\world");
+    state
+        .composer
+        .set_text("hello \x1b]52;c;Y29tcA==\x07\x1b_tsp;close;{}\x1b\\world");
 
     let snap = buffer_to_string(&render_oh_my_soup_to_test_buffer(&state, 120, 36));
-    assert!(!snap.contains('\x1b'), "raw ESC leaked into rendered frame:\n{snap}");
-    assert!(!snap.contains('\x07'), "raw BEL leaked into rendered frame:\n{snap}");
-    assert!(!snap.contains('\u{202E}'), "RLO leaked into rendered frame:\n{snap}");
-    assert!(!snap.contains("ZXZpbA=="), "OSC 52 payload leaked from cwd_display:\n{snap}");
-    assert!(!snap.contains("dmVy"), "OSC 52 payload leaked from version:\n{snap}");
-    assert!(!snap.contains("Y29tcA=="), "OSC 52 payload leaked from composer:\n{snap}");
+    assert!(
+        !snap.contains('\x1b'),
+        "raw ESC leaked into rendered frame:\n{snap}"
+    );
+    assert!(
+        !snap.contains('\x07'),
+        "raw BEL leaked into rendered frame:\n{snap}"
+    );
+    assert!(
+        !snap.contains('\u{202E}'),
+        "RLO leaked into rendered frame:\n{snap}"
+    );
+    assert!(
+        !snap.contains("ZXZpbA=="),
+        "OSC 52 payload leaked from cwd_display:\n{snap}"
+    );
+    assert!(
+        !snap.contains("dmVy"),
+        "OSC 52 payload leaked from version:\n{snap}"
+    );
+    assert!(
+        !snap.contains("Y29tcA=="),
+        "OSC 52 payload leaked from composer:\n{snap}"
+    );
     assert!(snap.contains("/repo/dir"), "{snap}");
     assert!(snap.contains("main"), "{snap}");
     assert!(snap.contains("model-x"), "{snap}");
@@ -523,10 +607,12 @@ fn m5_tsp_decoder_enforces_pre_push_cap_and_resyncs_after_stray_prefix() {
 
     // 3. Also verify resync works when the stray prefix arrives in an earlier chunk.
     let mut chunked_decoder = TspFrameDecoder::new(512);
-    assert!(chunked_decoder
-        .push(&format!("{TSP_APC_PREFIX}abandoned_partial_body"))
-        .unwrap()
-        .is_empty());
+    assert!(
+        chunked_decoder
+            .push(&format!("{TSP_APC_PREFIX}abandoned_partial_body"))
+            .unwrap()
+            .is_empty()
+    );
     let decoded2 = chunked_decoder
         .push(&encoded_valid)
         .expect("resync across chunks must recover valid frame");
@@ -596,8 +682,7 @@ fn l3_combining_marks_do_not_drift_composer_caret_column() {
 #[tokio::test]
 async fn m6_event_loop_runs_async_select_and_drains_queued_keys_without_blocking_runtime() {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-    use ratatui::backend::TestBackend;
-    use ratatui::Terminal;
+    use ratatui::{Terminal, backend::TestBackend};
     use tokio::sync::mpsc;
 
     let (_ch, driver, _untrusted) =
@@ -606,13 +691,9 @@ async fn m6_event_loop_runs_async_select_and_drains_queued_keys_without_blocking
     let (prompt_tx, mut prompt_rx) = mpsc::channel(8);
     let (key_tx, mut key_rx) = mpsc::channel(32);
 
-    let mut session = InteractiveTuiSession::new(
-        UiChromeConfig::default(),
-        driver,
-        update_rx,
-        prompt_tx,
-    )
-    .with_frame_interval(Duration::from_millis(16));
+    let mut session =
+        InteractiveTuiSession::new(UiChromeConfig::default(), driver, update_rx, prompt_tx)
+            .with_frame_interval(Duration::from_millis(16));
 
     // Spawn a concurrent task on the SAME single-threaded Tokio runtime to prove it is never starved.
     let feeder = tokio::spawn(async move {
@@ -627,10 +708,7 @@ async fn m6_event_loop_runs_async_select_and_drains_queued_keys_without_blocking
             .await
             .unwrap();
         key_tx
-            .send(Ok(KeyEvent::new(
-                KeyCode::Char('c'),
-                KeyModifiers::CONTROL,
-            )))
+            .send(Ok(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)))
             .await
             .unwrap();
     });

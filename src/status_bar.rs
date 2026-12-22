@@ -1,11 +1,16 @@
 //! Signature Powerline Top-Border Status Bar & Embedded Context Gauge
 //! (`packages/coding-agent/src/ui/styles/status/top.ts`).
 
-use crate::theme::{OmsTheme, RgbColor, SymbolTable, ThinkingEffort};
-use crate::tsp::sanitize_terminal_text;
-use ratatui::style::{Modifier, Style};
-use ratatui::text::Span;
+use ratatui::{
+    style::{Modifier, Style},
+    text::Span,
+};
 use unicode_width::UnicodeWidthStr;
+
+use crate::{
+    theme::{OmsTheme, RgbColor, SymbolTable, ThinkingEffort},
+    tsp::sanitize_terminal_text,
+};
 
 /// Where a composer shape attaches its status bar (`shapes.ts` + `top.ts`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -392,10 +397,7 @@ pub fn render_context_gauge_spans(
 
     let rule_ch = sym.box_round.horizontal.chars().next().unwrap_or('─');
     if window_tokens == 0 {
-        return vec![Span::styled(
-            rule_ch.to_string().repeat(width),
-            lit_style,
-        )];
+        return vec![Span::styled(rule_ch.to_string().repeat(width), lit_style)];
     }
 
     let pct = (used_tokens as f64 / window_tokens as f64) * 100.0;
@@ -496,22 +498,23 @@ pub fn render_context_gauge_spans(
     let mut current_style: Option<Style> = None;
 
     for i in 0..width {
-        let (ch_str, style) = if let Some(ps) = percent_start.filter(|&ps| i >= ps && i < ps + p_chars.len()) {
-            (
-                p_chars[i - ps].to_string(),
-                if overflow { error_style } else { lit_style },
-            )
-        } else if compaction_at == Some(i) {
-            (comp_sym.to_string(), dimmed_style)
-        } else if speculation_at == Some(i) {
-            (spec_sym.to_string(), muted_style)
-        } else if let Some(ws) = window_start.filter(|&ws| i >= ws && i < ws + w_chars.len()) {
-            (w_chars[i - ws].to_string(), dimmed_style)
-        } else if i < used {
-            (rule_ch.to_string(), lit_style)
-        } else {
-            (rule_ch.to_string(), unused_style)
-        };
+        let (ch_str, style) =
+            if let Some(ps) = percent_start.filter(|&ps| i >= ps && i < ps + p_chars.len()) {
+                (
+                    p_chars[i - ps].to_string(),
+                    if overflow { error_style } else { lit_style },
+                )
+            } else if compaction_at == Some(i) {
+                (comp_sym.to_string(), dimmed_style)
+            } else if speculation_at == Some(i) {
+                (spec_sym.to_string(), muted_style)
+            } else if let Some(ws) = window_start.filter(|&ws| i >= ws && i < ws + w_chars.len()) {
+                (w_chars[i - ws].to_string(), dimmed_style)
+            } else if i < used {
+                (rule_ch.to_string(), lit_style)
+            } else {
+                (rule_ch.to_string(), unused_style)
+            };
 
         if current_style == Some(style) {
             current_text.push_str(&ch_str);

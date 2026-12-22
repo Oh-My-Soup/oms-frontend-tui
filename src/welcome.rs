@@ -1,11 +1,16 @@
 //! Authentic 24×20 Half-Block Pixel Soup Bowl + `oms` Wordmark + Diagonal Intro Sweep + Tips
 //! (`packages/coding-agent/src/ui/welcome/pixel-logo.ts`, `logo.ts`, `styles/welcome/welcome.ts`, `tips.txt`).
 
-use crate::theme::{OmsTheme, RgbColor};
-use crate::tsp::sanitize_terminal_text;
-use ratatui::style::{Modifier, Style};
-use ratatui::text::{Line, Span};
+use ratatui::{
+    style::{Modifier, Style},
+    text::{Line, Span},
+};
 use unicode_width::UnicodeWidthStr;
+
+use crate::{
+    theme::{OmsTheme, RgbColor},
+    tsp::sanitize_terminal_text,
+};
 
 /// Width of the soup-bowl pixel logo in pixels (and terminal columns at scale 1).
 pub const SOUP_LOGO_WIDTH: usize = 24;
@@ -280,7 +285,8 @@ pub fn render_welcome_card(
         } else {
             0.0
         };
-        let tip_lines = render_centered_tip_lines(theme, &raw_tip, width, room.min(TIP_MEASURE), phase);
+        let tip_lines =
+            render_centered_tip_lines(theme, &raw_tip, width, room.min(TIP_MEASURE), phase);
         if !tip_lines.is_empty() {
             out.push(Line::from(""));
             out.extend(tip_lines);
@@ -296,7 +302,8 @@ pub fn rainbow_new_badge_spans(phase: f64) -> Vec<Span<'static>> {
     TAG.iter()
         .enumerate()
         .map(|(i, ch)| {
-            let hue = ((i as f64 / TAG.len() as f64 + phase.rem_euclid(1.0)).rem_euclid(1.0)) * 360.0;
+            let hue =
+                ((i as f64 / TAG.len() as f64 + phase.rem_euclid(1.0)).rem_euclid(1.0)) * 360.0;
             let rgb = RgbColor::from_hsl(hue, 0.95, 0.60);
             Span::styled(
                 ch.to_string(),
