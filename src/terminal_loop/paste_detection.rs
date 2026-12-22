@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
-use super::session::TerminalInputEvent;
+use super::{keys::ends_session, session::TerminalInputEvent};
 
 /// Keys that arrive without a pause of this length belong together. Shorter than the time a key
 /// is held down.
@@ -148,9 +148,7 @@ impl PasteDetector {
 /// Whether pasted text can hold what a console reports as this key, which is not text. Keys that end
 /// the program always work.
 fn may_be_pasted(key: KeyEvent) -> bool {
-    let ends_program = key.modifiers.contains(KeyModifiers::CONTROL)
-        && matches!(key.code, KeyCode::Char('c' | 'C' | 'q' | 'Q'));
-    matches!(key.code, KeyCode::Char(_)) && !ends_program
+    matches!(key.code, KeyCode::Char(_)) && !ends_session(key)
 }
 
 /// The character that a console reports as `key`. `None` for keys that are not text.

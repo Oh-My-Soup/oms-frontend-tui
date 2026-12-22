@@ -2,6 +2,7 @@
 //! driving 30–60 FPS `oh-my-soup` rendering, `/` slash-command completion, background
 //! prompt submission, and `R16`-isolated physical keyboard approval resolution.
 
+mod answer_guard;
 mod guard;
 mod input_pump;
 mod keys;

@@ -354,6 +354,8 @@ pub struct TuiAppState {
     tool_index: BTreeMap<LogicalCallId, usize>,
     scroll_bounds: ScrollBounds,
     approval_viewport: ApprovalViewport,
+    /// How many approval prompts were shown. Tells apart prompts with the same ID.
+    approval_prompts: u64,
     pub(crate) render_cache: TranscriptRenderCache,
 }
 
@@ -552,7 +554,15 @@ impl TuiAppState {
             scroll: 0,
         });
         self.approval_viewport = ApprovalViewport::default();
+        self.approval_prompts = self.approval_prompts.saturating_add(1);
         "Awaiting Trusted Approval".clone_into(&mut self.dock.status_label);
+    }
+
+    /// The number of the approval prompt that is open now.
+    pub(crate) fn open_approval_prompt(&self) -> Option<u64> {
+        self.approval_modal
+            .is_some()
+            .then_some(self.approval_prompts)
     }
 
     /// Move the cursor up in the displayed approval dialog (display-only; `R16`).

@@ -28,6 +28,12 @@ pub enum KeyDispatchOutcome {
     Quit,
 }
 
+/// Whether `key` ends the session wherever it is pressed.
+pub(super) fn ends_session(key: KeyEvent) -> bool {
+    key.modifiers.contains(KeyModifiers::CONTROL)
+        && matches!(key.code, KeyCode::Char('c' | 'C' | 'q' | 'Q'))
+}
+
 /// Whether the terminal reports `AltGr` as `Ctrl` and `Alt` together.
 const ALTGR_IS_CTRL_ALT: bool = cfg!(windows);
 
@@ -52,7 +58,7 @@ pub(super) fn dispatch_terminal_key_inner(
     let shift = key.modifiers.contains(KeyModifiers::SHIFT);
 
     // 1. Global exit & expand toggles
-    if ctrl && matches!(key.code, KeyCode::Char('c' | 'C' | 'q' | 'Q')) {
+    if ends_session(key) {
         return KeyDispatchOutcome::Quit;
     }
     if ctrl && matches!(key.code, KeyCode::Char('o' | 'O')) {

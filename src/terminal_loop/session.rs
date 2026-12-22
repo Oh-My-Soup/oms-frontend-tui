@@ -6,10 +6,10 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use oms_contracts::{EngineEvent, RunId, TurnId};
 use ratatui::{Frame, Terminal, backend::CrosstermBackend};
 use thiserror::Error;
@@ -19,9 +19,10 @@ use tokio::{
 };
 
 use super::{
+    answer_guard::{AnswerGuard, SETTLE_TIME},
     guard::{TerminalGuard, env_lacks_true_color},
     input_pump::pump_terminal_input,
-    keys::{KeyDispatchOutcome, dispatch_terminal_key_inner},
+    keys::{KeyDispatchOutcome, dispatch_terminal_key_inner, ends_session},
 };
 use crate::{
     app::{NoticeLevel, TuiAppState, UiChromeConfig},
@@ -118,6 +119,7 @@ pub struct InteractiveTuiSession {
     frame_interval: Duration,
     /// Whether the terminal knows only 256 colors.
     reduced_colors: bool,
+    answer_guard: AnswerGuard,
 }
 
 impl InteractiveTuiSession {
@@ -147,6 +149,7 @@ impl InteractiveTuiSession {
             turn_cancel_tx: None,
             frame_interval: Duration::from_millis(16), // ~60 FPS
             reduced_colors: false,
+            answer_guard: AnswerGuard::new(SETTLE_TIME),
         }
     }
 
@@ -464,59 +467,37 @@ impl InteractiveTuiSession {
         Ok(())
     }
 
-    /// Drive the non-blocking frame/key select loop against an explicit `Backend` and async key stream.
-    ///
-    /// Selects between `tokio::time::interval(self.frame_interval)` and incoming keys, draining
-    /// all queued keys per frame without ever blocking the Tokio worker thread.
+    /// Drive the frame loop like [`Self::run_with_input_channel`], with keys as the only input.
     pub async fn run_with_key_channel<B: ratatui::backend::Backend>(
         &mut self,
         terminal: &mut Terminal<B>,
         key_rx: &mut mpsc::Receiver<io::Result<KeyEvent>>,
     ) -> Result<(), InteractiveSessionError> {
-        let mut ticker = tokio::time::interval(self.frame_interval);
-        ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
-
-        loop {
-            let now = wall_clock_ms();
-            self.drain_pending_updates(now);
-            terminal.draw(|frame| self.render_frame(frame))?;
-            self.state.clamp_scroll_to_last_layout();
-
-            tokio::select! {
-                _ = ticker.tick() => {}
-                maybe_key = key_rx.recv() => {
-                    match maybe_key {
-                        Some(Ok(key)) => {
-                            if self.handle_key_event(key).await? {
-                                return Ok(());
-                            }
-                        }
-                        Some(Err(err)) => return Err(InteractiveSessionError::Io(err)),
-                        None => return Ok(()),
-                    }
-                }
-            }
-
-            // Drain all queued key events accumulated for this frame without blocking.
-            while let Ok(item) = key_rx.try_recv() {
-                match item {
-                    Ok(key) => {
-                        if self.handle_key_event(key).await? {
-                            return Ok(());
-                        }
-                    }
-                    Err(err) => return Err(InteractiveSessionError::Io(err)),
-                }
-            }
-        }
+        self.run_frames(terminal, key_rx, TerminalInputEvent::Key)
+            .await
     }
 
     /// Drive the non-blocking frame/input select loop against an explicit `Backend` and
     /// [`TerminalInputEvent`] stream (`Key`, `Paste`, `Resize`).
+    ///
+    /// An approval prompt takes no answer until it was visible for a moment without any key, so that
+    /// nobody approves a request by typing on.
     pub async fn run_with_input_channel<B: ratatui::backend::Backend>(
         &mut self,
         terminal: &mut Terminal<B>,
         input_rx: &mut mpsc::Receiver<io::Result<TerminalInputEvent>>,
+    ) -> Result<(), InteractiveSessionError> {
+        self.run_frames(terminal, input_rx, std::convert::identity)
+            .await
+    }
+
+    /// Selects between `tokio::time::interval(self.frame_interval)` and incoming events, draining
+    /// all queued events per frame without ever blocking the Tokio worker thread.
+    async fn run_frames<B: ratatui::backend::Backend, E>(
+        &mut self,
+        terminal: &mut Terminal<B>,
+        input_rx: &mut mpsc::Receiver<io::Result<E>>,
+        to_event: fn(E) -> TerminalInputEvent,
     ) -> Result<(), InteractiveSessionError> {
         let mut ticker = tokio::time::interval(self.frame_interval);
         ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -526,34 +507,36 @@ impl InteractiveTuiSession {
             self.drain_pending_updates(now);
             terminal.draw(|frame| self.render_frame(frame))?;
             self.state.clamp_scroll_to_last_layout();
+            self.answer_guard
+                .frame_drawn(self.state.open_approval_prompt(), Instant::now());
 
-            tokio::select! {
-                _ = ticker.tick() => {}
-                maybe_ev = input_rx.recv() => {
-                    match maybe_ev {
-                        Some(Ok(ev)) => {
-                            if self.handle_input_event(ev).await? {
-                                return Ok(());
-                            }
-                        }
-                        Some(Err(err)) => return Err(InteractiveSessionError::Io(err)),
-                        None => return Ok(()),
-                    }
+            let mut next = tokio::select! {
+                _ = ticker.tick() => input_rx.try_recv().ok(),
+                received = input_rx.recv() => match received {
+                    Some(item) => Some(item),
+                    None => return Ok(()),
+                },
+            };
+            while let Some(item) = next {
+                let event = to_event(item?);
+                if !self.is_early_answer(&event) && self.handle_input_event(event).await? {
+                    return Ok(());
                 }
-            }
-
-            // Drain all queued input events accumulated for this frame without blocking.
-            while let Ok(item) = input_rx.try_recv() {
-                match item {
-                    Ok(ev) => {
-                        if self.handle_input_event(ev).await? {
-                            return Ok(());
-                        }
-                    }
-                    Err(err) => return Err(InteractiveSessionError::Io(err)),
-                }
+                next = input_rx.try_recv().ok();
             }
         }
+    }
+
+    /// Whether `event` is a key for an approval prompt that the user may not have seen yet.
+    fn is_early_answer(&mut self, event: &TerminalInputEvent) -> bool {
+        let (Some(prompt), TerminalInputEvent::Key(key)) =
+            (self.state.open_approval_prompt(), event)
+        else {
+            return false;
+        };
+        key.kind != KeyEventKind::Release
+            && !ends_session(*key)
+            && !self.answer_guard.accepts_key(prompt, Instant::now())
     }
 
     fn render_frame(&self, frame: &mut Frame<'_>) {
@@ -605,4 +588,94 @@ fn wall_clock_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(3_000, |elapsed| elapsed.as_millis() as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use oms_contracts::{
+        ApprovalDecision, ApprovalRequest, ApprovalSeverity, ArtifactDigest, AuthorizationBinding,
+        BranchId, CapabilityEpoch, ContentDigest, LeaseEpoch, LogicalCallId, PolicyEpoch,
+        ResourceHandleId, SessionId, SpeculationClass,
+    };
+    use oms_sdk::TrustedApprovalChannel;
+    use ratatui::backend::TestBackend;
+
+    use super::*;
+    use crate::TrustedTuiApprovalChannel;
+
+    fn approval_request() -> ApprovalRequest {
+        ApprovalRequest {
+            approval_id: "approval-1".to_owned(),
+            severity: ApprovalSeverity::High,
+            summary: "Run a command".to_owned(),
+            requested_capabilities: Vec::new(),
+            binding: AuthorizationBinding {
+                module_digest: ArtifactDigest::sha256_of(b"module"),
+                tool_id: "shell".to_owned(),
+                finalized_op_digest: ContentDigest::sha256_of(b"operation"),
+                resolved_resource_ids: vec![ResourceHandleId::new("workspace").unwrap()],
+                logical_call_id: LogicalCallId::new(1),
+                session_id: SessionId::initial(),
+                branch_id: BranchId::initial(),
+                lease_epoch: LeaseEpoch::initial(),
+                policy_epoch: PolicyEpoch::initial(),
+                capability_epoch: CapabilityEpoch::initial(),
+            },
+            speculation_class: SpeculationClass::None,
+        }
+    }
+
+    fn new_session(capacity: usize) -> (InteractiveTuiSession, TrustedTuiApprovalChannel) {
+        let (channel, driver, _untrusted) =
+            TrustedTuiApprovalChannel::new_isolated(capacity, Duration::from_secs(60));
+        let (_update_tx, update_rx) = mpsc::channel(1);
+        let (prompt_tx, _prompt_rx) = mpsc::channel(1);
+        let session =
+            InteractiveTuiSession::new(UiChromeConfig::default(), driver, update_rx, prompt_tx);
+        (session, channel)
+    }
+
+    /// The decision on a request whose prompt opens while `keys` wait to be read.
+    async fn decision_after(settle_time: Duration, keys: &[KeyCode]) -> ApprovalDecision {
+        let (mut session, channel) = new_session(4);
+        session.answer_guard = AnswerGuard::new(settle_time);
+        let (key_tx, mut key_rx) = mpsc::channel(8);
+        for &code in keys {
+            let key = KeyEvent::new(code, KeyModifiers::NONE);
+            key_tx.try_send(Ok(key)).unwrap();
+        }
+        let quit = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        key_tx.try_send(Ok(quit)).unwrap();
+
+        let run_session = async move {
+            let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+            session
+                .run_with_key_channel(&mut terminal, &mut key_rx)
+                .await
+                .unwrap();
+        };
+        // The request is polled first, so its prompt is in the first frame.
+        let (decision, ()) = tokio::join!(
+            biased;
+            channel.request_approval(approval_request()),
+            run_session
+        );
+        decision.unwrap()
+    }
+
+    #[tokio::test]
+    async fn keys_typed_before_the_prompt_was_seen_do_not_answer_it() {
+        for key in [KeyCode::Char('y'), KeyCode::Char('s'), KeyCode::Enter] {
+            let decision = decision_after(Duration::from_secs(3_600), &[key, key]).await;
+            assert!(
+                matches!(decision, ApprovalDecision::Denied { .. }),
+                "{key:?}: {decision:?}"
+            );
+            let decision = decision_after(Duration::ZERO, &[key]).await;
+            assert!(
+                !matches!(decision, ApprovalDecision::Denied { .. }),
+                "{key:?}: {decision:?}"
+            );
+        }
+    }
 }
