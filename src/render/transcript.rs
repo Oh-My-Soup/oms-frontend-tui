@@ -1,5 +1,7 @@
 //! The transcript: welcome card, messages, thinking, tool cards and notices.
 
+use std::sync::PoisonError;
+
 use ratatui::{
     style::{Modifier, Style},
     text::{Line, Span},
@@ -7,14 +9,14 @@ use ratatui::{
 
 use super::{
     cache::{
-        cache_lookup, cache_store, fingerprint_assistant, fingerprint_notice, fingerprint_theme,
+        ensure_cached, fingerprint_assistant, fingerprint_notice, fingerprint_theme,
         fingerprint_tool, fingerprint_user,
     },
     markdown::render_assistant_markdown,
     tool_card::render_tool_card,
 };
 use crate::{
-    app::{NoticeLevel, TranscriptEntry, TuiAppState},
+    app::{NoticeLevel, TranscriptEntry, TranscriptRenderCacheInner, TuiAppState},
     status_bar::format_context_window,
     text_layout::{display_width, expand_tabs, wrap_plain_text, wrap_soft_words},
     theme::OmsTheme,
@@ -22,12 +24,75 @@ use crate::{
     welcome::{WelcomeCardSpec, render_welcome_card},
 };
 
-pub(super) fn build_oh_my_soup_transcript_lines(
+/// The rows of the transcript that a frame shows.
+pub(super) struct TranscriptWindow {
+    pub lines: Vec<Line<'static>>,
+    /// How far the transcript can scroll up.
+    pub max_scroll: usize,
+}
+
+/// Rows of the transcript, from top to bottom.
+enum Section {
+    /// Rows that change with the time.
+    Fresh(Vec<Line<'static>>),
+    /// The cached rows of the entry with this index.
+    Cached(usize),
+}
+
+/// Lay out the transcript and take the `height` rows that are visible.
+///
+/// Only visible rows are copied, because the transcript of a long session has many thousand rows
+/// and this runs for every frame.
+pub(super) fn render_transcript_window(
     theme: &OmsTheme,
     state: &TuiAppState,
     width: usize,
-) -> Vec<Line<'static>> {
-    let mut lines: Vec<Line<'static>> = Vec::new();
+    height: usize,
+) -> TranscriptWindow {
+    // A panic while the cache was locked leaves entries that are missing, but none that are wrong.
+    let mut guard = state
+        .render_cache
+        .inner
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let cache = &mut *guard;
+    let sections = lay_out_sections(theme, state, width, cache);
+    let rows_of = |section: &Section| -> usize {
+        match section {
+            Section::Fresh(lines) => lines.len(),
+            Section::Cached(index) => cache.entries.get(index).map_or(0, |(_, lines)| lines.len()),
+        }
+    };
+
+    let total: usize = sections.iter().map(rows_of).sum();
+    let max_scroll = total.saturating_sub(height);
+    let mut skip = max_scroll - state.scroll_offset.min(max_scroll);
+    let mut lines = Vec::with_capacity(height.min(total));
+    for section in &sections {
+        let rows = match section {
+            Section::Fresh(rows) => rows.as_slice(),
+            Section::Cached(index) => cache
+                .entries
+                .get(index)
+                .map_or(&[][..], |(_, rows)| rows.as_slice()),
+        };
+        lines.extend(rows.iter().skip(skip).take(height - lines.len()).cloned());
+        skip = skip.saturating_sub(rows.len());
+        if lines.len() == height {
+            break;
+        }
+    }
+    TranscriptWindow { lines, max_scroll }
+}
+
+/// Render what is not in `cache` yet, and return all sections in order.
+fn lay_out_sections(
+    theme: &OmsTheme,
+    state: &TuiAppState,
+    width: usize,
+    cache: &mut TranscriptRenderCacheInner,
+) -> Vec<Section> {
+    let mut sections = Vec::with_capacity(state.transcript.len() + 1);
 
     if state.chrome.show_welcome {
         let clean_version = sanitize_terminal_text(&state.chrome.version);
@@ -36,7 +101,7 @@ pub(super) fn build_oh_my_soup_transcript_lines(
             .custom_tip
             .as_deref()
             .map(sanitize_terminal_text);
-        let welcome = render_welcome_card(
+        let mut welcome = render_welcome_card(
             theme,
             width,
             &WelcomeCardSpec {
@@ -47,158 +112,88 @@ pub(super) fn build_oh_my_soup_transcript_lines(
                 now_ms: state.chrome.now_ms,
             },
         );
-        lines.extend(welcome);
         if !state.transcript.is_empty() {
-            lines.push(Line::from(""));
+            welcome.push(Line::from(""));
         }
+        sections.push(Section::Fresh(welcome));
     }
 
     let theme_fp = fingerprint_theme(theme);
     let expanded = state.chrome.expanded;
     let show_thinking = state.chrome.show_thinking;
-
-    let mut cache_guard = state.render_cache.inner.lock().ok();
-    if let Some(cache) = cache_guard.as_deref_mut() {
-        if cache.width != width
-            || cache.theme_fingerprint != theme_fp
-            || cache.expanded != expanded
-            || cache.show_thinking != show_thinking
-        {
-            cache.width = width;
-            cache.theme_fingerprint = theme_fp;
-            cache.expanded = expanded;
-            cache.show_thinking = show_thinking;
-            cache.entries.clear();
-        } else {
-            let len = state.transcript.len();
-            cache.entries.retain(|&idx, _| idx < len);
-        }
+    if cache.width != width
+        || cache.theme_fingerprint != theme_fp
+        || cache.expanded != expanded
+        || cache.show_thinking != show_thinking
+    {
+        cache.width = width;
+        cache.theme_fingerprint = theme_fp;
+        cache.expanded = expanded;
+        cache.show_thinking = show_thinking;
+        cache.entries.clear();
+    } else {
+        let len = state.transcript.len();
+        cache.entries.retain(|&idx, _| idx < len);
     }
 
     for (entry_index, entry) in state.transcript.iter().enumerate() {
         match entry {
             TranscriptEntry::User { text } => {
-                let fp = fingerprint_user(text);
-                if let Some(cached) = cache_lookup(cache_guard.as_deref_mut(), entry_index, fp) {
-                    lines.extend(cached);
-                } else {
+                ensure_cached(cache, entry_index, fingerprint_user(text), || {
                     let mut rendered = render_user_bubble(theme, text, width);
                     rendered.push(Line::from(""));
-                    cache_store(cache_guard.as_deref_mut(), entry_index, fp, &rendered);
-                    lines.extend(rendered);
-                }
+                    rendered
+                });
             }
-            TranscriptEntry::Assistant {
-                turn_id,
-                text,
-                completed,
-                ..
-            } => {
+            TranscriptEntry::Assistant { turn_id, text, .. } => {
                 let trace = state
                     .thinking_traces
                     .get(turn_id)
                     .filter(|trace| !trace.thinking_text.is_empty());
-                let show_collapsed_pulse = trace.is_some() && !(expanded || show_thinking);
-
-                if *completed {
-                    if let Some(trace) = trace.filter(|_| show_collapsed_pulse) {
-                        // Animated pulse glyph depends on `now_ms`; render it fresh and cache the
-                        // expensive completed Markdown body below.
-                        lines.push(render_collapsed_thinking_pulse(
-                            theme,
-                            trace.tokens,
-                            state.chrome.tok_per_sec,
-                            state.chrome.now_ms,
-                        ));
-                        if !text.is_empty() {
-                            lines.push(Line::from(""));
-                        }
-                        let fp = fingerprint_assistant(*turn_id, text, None);
-                        if let Some(cached) =
-                            cache_lookup(cache_guard.as_deref_mut(), entry_index, fp)
-                        {
-                            lines.extend(cached);
-                        } else {
-                            let mut rendered = if text.is_empty() {
-                                Vec::new()
-                            } else {
-                                render_assistant_markdown(theme, text, width)
-                            };
-                            rendered.push(Line::from(""));
-                            cache_store(cache_guard.as_deref_mut(), entry_index, fp, &rendered);
-                            lines.extend(rendered);
-                        }
-                    } else {
-                        let thinking_str = trace.map(|thought| thought.thinking_text.as_str());
-                        let fp = fingerprint_assistant(*turn_id, text, thinking_str);
-                        if let Some(cached) =
-                            cache_lookup(cache_guard.as_deref_mut(), entry_index, fp)
-                        {
-                            lines.extend(cached);
-                        } else {
-                            let mut rendered = Vec::new();
-                            if let Some(thinking) = thinking_str {
-                                rendered.extend(render_expanded_thinking(theme, thinking, width));
-                                rendered.push(Line::from(""));
-                            }
-                            if !text.is_empty() {
-                                rendered.extend(render_assistant_markdown(theme, text, width));
-                            }
-                            rendered.push(Line::from(""));
-                            cache_store(cache_guard.as_deref_mut(), entry_index, fp, &rendered);
-                            lines.extend(rendered);
-                        }
+                let visible_thought = trace
+                    .filter(|_| expanded || show_thinking)
+                    .map(|trace| trace.thinking_text.as_str());
+                if let (Some(trace), None) = (trace, visible_thought) {
+                    // The animated glyph depends on `now_ms`.
+                    let mut pulse = vec![render_collapsed_thinking_pulse(
+                        theme,
+                        trace.tokens,
+                        state.chrome.tok_per_sec,
+                        state.chrome.now_ms,
+                    )];
+                    if !text.is_empty() {
+                        pulse.push(Line::from(""));
                     }
-                } else {
-                    if let Some(trace) = trace {
-                        if expanded || show_thinking {
-                            lines.extend(render_expanded_thinking(
-                                theme,
-                                &trace.thinking_text,
-                                width,
-                            ));
-                            lines.push(Line::from(""));
-                        } else {
-                            lines.push(render_collapsed_thinking_pulse(
-                                theme,
-                                trace.tokens,
-                                state.chrome.tok_per_sec,
-                                state.chrome.now_ms,
-                            ));
-                            if !text.is_empty() {
-                                lines.push(Line::from(""));
-                            }
-                        }
+                    sections.push(Section::Fresh(pulse));
+                }
+                let fp = fingerprint_assistant(*turn_id, text, visible_thought);
+                ensure_cached(cache, entry_index, fp, || {
+                    let mut rendered = Vec::new();
+                    if let Some(thinking) = visible_thought {
+                        rendered.extend(render_expanded_thinking(theme, thinking, width));
+                        rendered.push(Line::from(""));
                     }
                     if !text.is_empty() {
-                        lines.extend(render_assistant_markdown(theme, text, width));
+                        rendered.extend(render_assistant_markdown(theme, text, width));
                     }
-                    lines.push(Line::from(""));
-                }
+                    rendered.push(Line::from(""));
+                    rendered
+                });
+            }
+            TranscriptEntry::Tool(tool) if tool.is_pending() => {
+                // The spinner depends on `now_ms`.
+                let mut card = render_tool_card(theme, tool, expanded, state.chrome.now_ms, width);
+                card.push(Line::from(""));
+                sections.push(Section::Fresh(card));
+                continue;
             }
             TranscriptEntry::Tool(tool) => {
-                if tool.is_pending() {
-                    lines.extend(render_tool_card(
-                        theme,
-                        tool,
-                        expanded,
-                        state.chrome.now_ms,
-                        width,
-                    ));
-                    lines.push(Line::from(""));
-                } else {
-                    let fp = fingerprint_tool(tool);
-                    if let Some(cached) = cache_lookup(cache_guard.as_deref_mut(), entry_index, fp)
-                    {
-                        lines.extend(cached);
-                    } else {
-                        let mut rendered =
-                            render_tool_card(theme, tool, expanded, state.chrome.now_ms, width);
-                        rendered.push(Line::from(""));
-                        cache_store(cache_guard.as_deref_mut(), entry_index, fp, &rendered);
-                        lines.extend(rendered);
-                    }
-                }
+                ensure_cached(cache, entry_index, fingerprint_tool(tool), || {
+                    let mut card =
+                        render_tool_card(theme, tool, expanded, state.chrome.now_ms, width);
+                    card.push(Line::from(""));
+                    card
+                });
             }
             TranscriptEntry::Notice {
                 level,
@@ -206,19 +201,17 @@ pub(super) fn build_oh_my_soup_transcript_lines(
                 message,
             } => {
                 let fp = fingerprint_notice(*level, code, message);
-                if let Some(cached) = cache_lookup(cache_guard.as_deref_mut(), entry_index, fp) {
-                    lines.extend(cached);
-                } else {
+                ensure_cached(cache, entry_index, fp, || {
                     let mut rendered = render_notice_lines(theme, *level, code, message, width);
                     rendered.push(Line::from(""));
-                    cache_store(cache_guard.as_deref_mut(), entry_index, fp, &rendered);
-                    lines.extend(rendered);
-                }
+                    rendered
+                });
             }
         }
+        sections.push(Section::Cached(entry_index));
     }
 
-    lines
+    sections
 }
 
 /// Render a user message as a `#221d1a`-filled (`userMessageBg`) bubble with 1 blank filled row

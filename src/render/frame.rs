@@ -4,7 +4,7 @@ use ratatui::{Frame, buffer::Buffer, layout::Rect, style::Style, text::Line};
 
 use super::{
     approval_dialog::render_dock_approval_dialog, contract_view::render_phase2_contract_frame,
-    transcript::build_oh_my_soup_transcript_lines, working_row::render_dock_working_row,
+    transcript::render_transcript_window, working_row::render_dock_working_row,
 };
 use crate::{
     app::TuiAppState,
@@ -184,22 +184,10 @@ pub fn render_oh_my_soup_frame(frame: &mut Frame<'_>, state: &TuiAppState) {
     let transcript_h = total_height.saturating_sub(popup_h + composer_h + dock_h);
 
     if transcript_h > 0 {
-        let transcript_lines = build_oh_my_soup_transcript_lines(&theme, state, width);
-        let max_scroll = transcript_lines.len().saturating_sub(transcript_h);
-        state.record_layout_max_scroll(max_scroll);
-        #[expect(
-            clippy::indexing_slicing,
-            reason = "the sliced branch has len > transcript_h and start + transcript_h <= len"
-        )]
-        let visible_slice = if transcript_lines.len() <= transcript_h {
-            &transcript_lines[..]
-        } else {
-            let clamped = state.scroll_offset.min(max_scroll);
-            let start = max_scroll - clamped;
-            &transcript_lines[start..start + transcript_h]
-        };
+        let window = render_transcript_window(&theme, state, width, transcript_h);
+        state.record_layout_max_scroll(window.max_scroll);
         let transcript_rect = Rect::new(area.x, area.y, area.width, transcript_h as u16);
-        render_raw_lines(frame.buffer_mut(), transcript_rect, visible_slice);
+        render_raw_lines(frame.buffer_mut(), transcript_rect, &window.lines);
     } else {
         state.record_layout_max_scroll(0);
     }

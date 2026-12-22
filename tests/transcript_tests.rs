@@ -162,3 +162,48 @@ fn the_border_of_a_card_stays_straight() {
     }
     assert_eq!(rows, 6);
 }
+
+#[test]
+fn unchanged_entries_are_rendered_once_also_while_a_turn_runs() {
+    let mut state = new_state();
+    state.push_user_message("question");
+    assistant_text(&mut state, 1, "first round");
+    tool_status(&mut state, EffectLifecycleState::Completed);
+    assistant_text(&mut state, 2, "second round");
+    for _ in 0..3 {
+        screen(&state, 80, 24);
+    }
+    assert_eq!(state.render_cache_stats(), (8, 4));
+
+    assistant_text(&mut state, 2, " goes on");
+    let snap = screen(&state, 80, 24);
+    assert!(snap.contains("second round goes on"), "{snap}");
+    assert_eq!(state.render_cache_stats(), (11, 5));
+}
+
+#[test]
+fn every_scroll_position_shows_the_same_rows_in_order() {
+    let mut state = new_state();
+    state.chrome.show_welcome = true;
+    for index in 0..10 {
+        state.push_user_message(format!("message {index}"));
+        assistant_text(&mut state, index, &format!("answer {index}\n\nend"));
+    }
+    state.push_assistant_thinking(TurnId::new(9), "a thought", 3);
+    tool_status(&mut state, EffectLifecycleState::Dispatched);
+
+    let all = screen(&state, 60, 200);
+    let all: Vec<&str> = all.lines().collect();
+    let height = 20;
+    screen(&state, 60, height);
+    let max_scroll = state.last_max_scroll().unwrap();
+    for offset in 0..=max_scroll {
+        state.scroll_offset = offset;
+        let snap = screen(&state, 60, height);
+        let first = max_scroll - offset;
+        // The last rows of the screen belong to the composer.
+        for (index, line) in snap.lines().take(usize::from(height) - 4).enumerate() {
+            assert_eq!(line, all[first + index], "offset {offset}, row {index}");
+        }
+    }
+}

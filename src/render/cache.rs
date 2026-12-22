@@ -13,31 +13,21 @@ use crate::{
     theme::OmsTheme,
 };
 
-pub(super) fn cache_lookup(
-    cache: Option<&mut TranscriptRenderCacheInner>,
+/// Make sure that the cache holds the rows of an entry with the fingerprint `fp`.
+pub(super) fn ensure_cached(
+    cache: &mut TranscriptRenderCacheInner,
     entry_index: usize,
     fp: u64,
-) -> Option<Vec<Line<'static>>> {
-    let cache = cache?;
-    if let Some((stored_fp, lines)) = cache.entries.get(&entry_index) {
+    render: impl FnOnce() -> Vec<Line<'static>>,
+) {
+    if let Some((stored_fp, _)) = cache.entries.get(&entry_index) {
         if *stored_fp == fp {
             cache.hits = cache.hits.saturating_add(1);
-            return Some(lines.clone());
+            return;
         }
     }
-    None
-}
-
-pub(super) fn cache_store(
-    cache: Option<&mut TranscriptRenderCacheInner>,
-    entry_index: usize,
-    fp: u64,
-    lines: &[Line<'static>],
-) {
-    if let Some(cache) = cache {
-        cache.misses = cache.misses.saturating_add(1);
-        cache.entries.insert(entry_index, (fp, lines.to_vec()));
-    }
+    cache.misses = cache.misses.saturating_add(1);
+    cache.entries.insert(entry_index, (fp, render()));
 }
 
 pub(super) fn fingerprint_theme(theme: &OmsTheme) -> u64 {
