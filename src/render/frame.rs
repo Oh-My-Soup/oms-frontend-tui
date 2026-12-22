@@ -156,7 +156,7 @@ pub fn render_oh_my_soup_frame(frame: &mut Frame<'_>, state: &TuiAppState) {
             0
         };
 
-        // 3. Composer with caret-tracking viewport (`H2`)
+        // 3. Composer with caret-tracking viewport
         let composer_budget = total_height.saturating_sub(popup_h + dock_reserve);
         let composer_out = render_composer_in_height(
             &theme,

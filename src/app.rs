@@ -292,7 +292,7 @@ impl Clone for ApprovalViewport {
     }
 }
 
-/// Lightweight per-entry render cache for completed [`TranscriptEntry`] items (`M5`).
+/// Lightweight per-entry render cache for completed [`TranscriptEntry`] items.
 #[derive(Debug, Default)]
 pub(crate) struct TranscriptRenderCacheInner {
     pub width: usize,

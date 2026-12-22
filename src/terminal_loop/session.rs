@@ -57,14 +57,14 @@ pub enum TerminalInputEvent {
     Resize(u16, u16),
 }
 
-/// Unified FIFO request sent from [`InteractiveTuiSession`] to a background runtime worker (`H6`).
+/// Unified FIFO request sent from [`InteractiveTuiSession`] to a background runtime worker.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkerRequest {
     Prompt(String),
     Command(String),
 }
 
-/// Normalize and sanitize bracketed-paste text (`H4`):
+/// Normalize and sanitize bracketed-paste text:
 /// - Normalizes `\r\n` and `\r` to `\n`
 /// - Strips ANSI escapes, Unicode Bidi controls, and C0/C1 control characters other than `\n` and `\t`
 /// - Expands `\t` to 4 spaces so terminal cell widths match `unicode-width`
@@ -158,7 +158,7 @@ impl InteractiveTuiSession {
     }
 
     /// Attach a unified FIFO [`WorkerRequest`] channel carrying both user prompts and
-    /// runtime-handled slash commands in exact submission order (`H6`).
+    /// runtime-handled slash commands in exact submission order.
     pub fn with_worker_request_tx(mut self, tx: mpsc::Sender<WorkerRequest>) -> Self {
         self.worker_request_tx = Some(tx);
         self
@@ -265,7 +265,7 @@ impl InteractiveTuiSession {
         }
     }
 
-    /// Handle bracketed paste input (`H4`), inserting normalized/sanitized text atomically into
+    /// Handle bracketed paste input, inserting normalized/sanitized text atomically into
     /// the composer without ever submitting on newlines or driving an active approval modal.
     pub fn handle_paste(&mut self, text: &str) {
         if self.state.approval_modal.is_some() {
@@ -304,7 +304,7 @@ impl InteractiveTuiSession {
     }
 
     /// Process a single physical [`KeyEvent`], forwarding prompt submissions, runtime commands,
-    /// and `R16` trusted approval decisions without ever blocking the UI loop (`H5`/`H6`).
+    /// and `R16` trusted approval decisions without ever blocking the UI loop.
     /// Returns `Ok(true)` when the session should exit.
     #[expect(
         clippy::unused_async,

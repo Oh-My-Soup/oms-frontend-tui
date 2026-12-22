@@ -134,7 +134,7 @@ pub(super) fn dispatch_terminal_key_inner(
         }
     }
 
-    // 3. Global effort cycling (`H31`) & transcript scrolling
+    // 3. Global effort cycling & transcript scrolling
     if key.code == KeyCode::BackTab {
         let next = state.chrome.thinking_effort.cycle_next();
         if delegate_runtime_slash {
@@ -187,7 +187,7 @@ pub(super) fn dispatch_terminal_key_inner(
         }
     }
 
-    // 5. Multi-line Composer editing & submission (`H1`, `M2`, `M3`)
+    // 5. Multi-line Composer editing & submission
     match key.code {
         KeyCode::Enter if shift || alt => {
             state.composer.insert_newline();

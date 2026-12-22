@@ -3,7 +3,7 @@
 //! Security invariant (`R16`):
 //! - [`TrustedTuiApprovalChannel`] receives operator decisions exclusively over a private
 //!   `mpsc::Receiver<TrustedKeyDecision>` whose [`TrustedKeyDecision`] values carry an
-//!   unforgeable crate-private [`TrustedInputToken`].
+//!   unforgeable token that is private to this module.
 //! - Only the host TTY input owner holding [`TrustedApprovalDriver`] can mint and submit
 //!   a [`TrustedKeyDecision`].
 //! - Unprivileged frontend views, plugins, or `HostUiPort` handlers receive only
@@ -68,7 +68,7 @@ struct TrustedInputToken(());
 /// Authenticated key decision traveling exclusively over the private trusted input channel.
 ///
 /// External callers and unprivileged UI views CANNOT construct this struct directly because
-/// `token` is crate-private.
+/// the token is private to this module.
 #[derive(Debug, Clone)]
 pub struct TrustedKeyDecision {
     pub approval_id: String,
@@ -229,6 +229,9 @@ impl TrustedTuiApprovalChannel {
     ) -> (Self, TrustedApprovalDriver, UntrustedFrontendUiHandle) {
         let cap = channel_capacity.max(1);
         let (decision_tx, decision_rx) = mpsc::channel(cap);
+        // A drop guard sends the dismissal, so sending must not wait. Requests take turns, and each
+        // one sends only its start and its end, so the terminal loop, which empties this channel for
+        // every frame, never finds more than a few events.
         let (lifecycle_tx, lifecycle_rx) = mpsc::unbounded_channel();
         let (host_ui_tx, host_ui_rx) = mpsc::channel(cap);
 

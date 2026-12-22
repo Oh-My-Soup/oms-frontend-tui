@@ -4,7 +4,7 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 /// Soft-wrap text on whitespace boundaries, falling back to grapheme-cluster breaks for tokens
-/// wider than the line budget so text never clips at the right viewport edge (`M6`).
+/// wider than the line budget so text never clips at the right viewport edge.
 pub(crate) fn wrap_soft_words(text: &str, first_max: usize, cont_max: usize) -> Vec<String> {
     let first_limit = first_max.max(1);
     let cont_limit = cont_max.max(1);
