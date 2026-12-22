@@ -6,8 +6,8 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifi
 use oms_contracts::{
     ApprovalDecision, ApprovalRequest, ApprovalSeverity, ArtifactDigest, AuthorizationBinding,
     BranchId, CapabilityEpoch, CapabilitySpec, ContentDigest, EngineEvent, FsConstraints,
-    LeaseEpoch, LogicalCallId, PolicyEpoch, ProviderFinishReason, ResourceHandleId, RunId,
-    SessionId, SpeculationClass, TurnId,
+    HOST_FILESYSTEM_HANDLE, LeaseEpoch, LogicalCallId, PolicyEpoch, ProviderFinishReason,
+    ResourceHandleId, RunId, SessionId, SpeculationClass, TurnId,
 };
 use oms_frontend_tui::{
     ApprovalChoice, ApprovalDismissReason, ApprovalLifecycleEvent, ComposerEditor, ComposerShapeId,
@@ -1183,6 +1183,47 @@ fn r7_hidden_text_is_reported_at_every_terminal_height() {
         assert!(snap.contains('+'), "width {width}:\n{snap}");
         assert!(snap.contains("y/n?"), "width {width}:\n{snap}");
     }
+}
+
+#[test]
+fn wider_authority_stays_visible_at_every_size_and_scroll_position() {
+    let mut request = sample_approval_request("appr-wide");
+    request.summary = thirty_line_summary();
+    request.requested_capabilities = vec![
+        CapabilitySpec::ProcessSpawn {
+            allowed_program_handles: vec![ResourceHandleId::new("posix-shell").unwrap()],
+            allow_network: true,
+        },
+        CapabilitySpec::FsWrite {
+            root_handle: ResourceHandleId::new(HOST_FILESYSTEM_HANDLE).unwrap(),
+            subpath: None,
+            max_write_bytes: None,
+        },
+    ];
+    let mut state = TuiAppState::oh_my_soup();
+    state.show_approval_modal(request.clone());
+    let mut contract = TuiAppState::new();
+    contract.show_approval_modal(request);
+    for page in 0..3 {
+        for (width, height) in (1..=24)
+            .flat_map(|height| [(40, height), (80, height)])
+            .chain([(11, 6), (10, 3)])
+        {
+            let snap = buffer_to_string(&render_oh_my_soup_to_test_buffer(&state, width, height));
+            assert!(
+                snap.contains("NO SANDBOX"),
+                "page {page}, {width}x{height}:\n{snap}"
+            );
+        }
+        let snap = buffer_to_string(&render_to_test_buffer(&contract, 100, 26));
+        assert!(snap.contains("NO SANDBOX"), "page {page}:\n{snap}");
+        state.approval_page_down();
+        contract.approval_page_down();
+    }
+
+    let narrow = approval_state("command: ls");
+    let snap = buffer_to_string(&render_oh_my_soup_to_test_buffer(&narrow, 80, 24));
+    assert!(!snap.contains("NO SANDBOX"), "{snap}");
 }
 
 #[test]

@@ -1,5 +1,6 @@
 //! The trusted approval dialog in the dock (`R16`).
 
+use oms_contracts::wide_authority_notice;
 use ratatui::{
     style::{Modifier, Style},
     text::{Line, Span},
@@ -55,6 +56,13 @@ pub(super) fn render_dock_approval_dialog(
     let req = &modal.request;
     let clean_tool = sanitize_terminal_text(&req.binding.tool_id);
     let clean_id = sanitize_terminal_text(&req.approval_id);
+    // Part of the title, because the text scrolls and the capabilities row is cut.
+    let notice = wide_authority_notice(&req.requested_capabilities);
+    let header_style = if notice.is_some() {
+        deny_style
+    } else {
+        title_style
+    };
 
     // Ultra-narrow fallback (`width < 12`, e.g. `4×4` terminal)
     if width < 12 {
@@ -65,14 +73,15 @@ pub(super) fn render_dock_approval_dialog(
         let hidden = text.len().saturating_sub(visible);
 
         let mut compact = Vec::new();
+        let name = notice.unwrap_or("APPR");
         let header = if body == 0 {
-            format!("APPR +{hidden}")
+            format!("{name} +{hidden}")
         } else {
-            format!("APPR {clean_tool}")
+            format!("{name} {clean_tool}")
         };
         compact.push(Line::from(Span::styled(
             clip_to_cols(&header, width),
-            title_style,
+            header_style,
         )));
         compact.extend(
             visible_approval_rows(state, modal, &text, visible)
@@ -121,16 +130,20 @@ pub(super) fn render_dock_approval_dialog(
     let lead = format!("{}{}", box_g.top_left, box_g.horizontal.repeat(3));
     let lead_w = UnicodeWidthStr::width(lead.as_str());
     let right_w = UnicodeWidthStr::width(box_g.top_right);
+    let notice_part = notice.map_or_else(String::new, |notice| format!("{notice} · "));
     let title_raw = if max_height <= 2 {
         // No room for the text itself.
         format!(
-            " {} {} · Approve {} ",
+            " {} {notice_part}{} · Approve {} ",
             sym.shield,
             hidden_lines_label(text.len()),
             clean_tool
         )
     } else {
-        format!(" {} Approve {} ({}) ", sym.shield, clean_tool, clean_id)
+        format!(
+            " {} {notice_part}Approve {} ({}) ",
+            sym.shield, clean_tool, clean_id
+        )
     };
     let title_clipped = clip_to_cols(&title_raw, width.saturating_sub(lead_w + right_w));
     let title_w = UnicodeWidthStr::width(title_clipped.as_str());
@@ -138,7 +151,7 @@ pub(super) fn render_dock_approval_dialog(
 
     let top_row = Line::from(vec![
         Span::styled(lead, border_style),
-        Span::styled(title_clipped, title_style),
+        Span::styled(title_clipped, header_style),
         Span::styled(
             format!("{}{}", box_g.horizontal.repeat(fill_top), box_g.top_right),
             border_style,
@@ -194,8 +207,13 @@ pub(super) fn render_dock_approval_dialog(
                 ApprovalModalSelection::ApproveForScope => ("Allow for session", title_style),
                 ApprovalModalSelection::Deny => ("Deny", deny_style),
             };
+            let untitled_notice = if max_height == 3 {
+                notice_part.as_str()
+            } else {
+                ""
+            };
             rows.push(boxed_row(
-                &format!("{} {sel_label}", sym.nav_cursor),
+                &format!("{} {untitled_notice}{sel_label}", sym.nav_cursor),
                 sel_style,
             ));
         }

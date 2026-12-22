@@ -10,11 +10,11 @@ use std::{
 };
 
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyModifiers};
-use oms_contracts::{EngineEvent, TurnId};
+use oms_contracts::{EngineEvent, RunId, TurnId};
 use ratatui::{Terminal, backend::CrosstermBackend};
 use thiserror::Error;
 use tokio::{
-    sync::{mpsc, mpsc::error::TrySendError},
+    sync::{mpsc, mpsc::error::TrySendError, watch},
     time::MissedTickBehavior,
 };
 
@@ -110,6 +110,7 @@ pub struct InteractiveTuiSession {
     prompt_tx: mpsc::Sender<String>,
     runtime_command_tx: Option<mpsc::Sender<String>>,
     worker_request_tx: Option<mpsc::Sender<WorkerRequest>>,
+    turn_cancel_tx: Option<watch::Sender<Option<RunId>>>,
     frame_interval: Duration,
 }
 
@@ -137,6 +138,7 @@ impl InteractiveTuiSession {
             prompt_tx,
             runtime_command_tx: None,
             worker_request_tx: None,
+            turn_cancel_tx: None,
             frame_interval: Duration::from_millis(16), // ~60 FPS
         }
     }
@@ -152,6 +154,16 @@ impl InteractiveTuiSession {
     /// runtime-handled slash commands in exact submission order (`H6`).
     pub fn with_worker_request_tx(mut self, tx: mpsc::Sender<WorkerRequest>) -> Self {
         self.worker_request_tx = Some(tx);
+        self
+    }
+
+    /// Let `Esc` cancel the running turn. `tx` gets the run to cancel.
+    ///
+    /// The run can end before the request arrives, so the receiver must compare the ID with the
+    /// run that is active then. Without this channel `Esc` does nothing while a turn runs.
+    pub fn with_turn_cancel_tx(mut self, tx: watch::Sender<Option<RunId>>) -> Self {
+        self.turn_cancel_tx = Some(tx);
+        self.state.turn_cancel_connected = true;
         self
     }
 
@@ -309,6 +321,12 @@ impl InteractiveTuiSession {
         match dispatch_terminal_key_inner(&mut self.state, key, has_runtime_cmd) {
             KeyDispatchOutcome::None => Ok(false),
             KeyDispatchOutcome::Quit => Ok(true),
+            KeyDispatchOutcome::CancelTurn(run_id) => {
+                if let Some(tx) = &self.turn_cancel_tx {
+                    tx.send_replace(Some(run_id));
+                }
+                Ok(false)
+            }
             KeyDispatchOutcome::PromptSubmit(prompt) => {
                 let send_res = if let Some(tx) = &self.worker_request_tx {
                     tx.try_send(WorkerRequest::Prompt(prompt))

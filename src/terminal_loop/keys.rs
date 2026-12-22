@@ -1,7 +1,7 @@
 //! Translation of physical keys into state changes and requests.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use oms_contracts::ExecutionContextScope;
+use oms_contracts::{ExecutionContextScope, RunId};
 
 use crate::{
     app::{ApprovalModalSelection, SlashCommandEffect, TuiAppState},
@@ -22,6 +22,8 @@ pub enum KeyDispatchOutcome {
         approval_id: String,
         choice: ApprovalChoice,
     },
+    /// Operator pressed `Esc` to cancel this run.
+    CancelTurn(RunId),
     /// Operator requested session exit (`Ctrl+C`, `Ctrl+Q`, or `/quit`).
     Quit,
 }
@@ -261,6 +263,13 @@ pub(super) fn dispatch_terminal_key_inner(
             state.composer.move_end();
             KeyDispatchOutcome::None
         }
+        KeyCode::Esc => match state.run_cancelled_by_esc() {
+            Some(run_id) => {
+                "Cancelling".clone_into(&mut state.dock.status_label);
+                KeyDispatchOutcome::CancelTurn(run_id)
+            }
+            None => KeyDispatchOutcome::None,
+        },
         KeyCode::Up => {
             state.composer.history_prev();
             KeyDispatchOutcome::None

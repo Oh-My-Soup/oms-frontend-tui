@@ -1,5 +1,6 @@
 //! Phase 2 contract view (preserves untouched `TuiAppState::new()` snapshots).
 
+use oms_contracts::wide_authority_notice;
 use ratatui::{
     Frame,
     layout::{Constraint, Direction, Layout, Rect},
@@ -300,9 +301,13 @@ fn render_phase2_approval_modal(frame: &mut Frame<'_>, area: Rect, state: &TuiAp
     }
     lines.extend(choice_rows);
 
+    let title = wide_authority_notice(&req.requested_capabilities).map_or_else(
+        || " Trusted Approval Required [Layer] ".to_owned(),
+        |notice| format!(" {notice} · Trusted Approval Required [Layer] "),
+    );
     let modal_widget = Paragraph::new(lines).block(
         Block::default()
-            .title(" Trusted Approval Required [Layer] ")
+            .title(title)
             .borders(Borders::ALL)
             .border_style(Style::default().fg(Color::Yellow)),
     );

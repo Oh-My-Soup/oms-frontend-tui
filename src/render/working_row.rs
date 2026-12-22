@@ -21,7 +21,11 @@ pub(super) fn render_dock_working_row(
     let mid_style = Style::default().fg(theme.accent.to_ratatui()).bg(term_bg);
     let high_style = mid_style.add_modifier(Modifier::BOLD);
 
-    let lead = format!("  {} esc ", sym.esc);
+    let lead = if state.run_cancelled_by_esc().is_some() {
+        format!("  {} esc to cancel  ", sym.esc)
+    } else {
+        format!("  {} esc ", sym.esc)
+    };
     let mut used = UnicodeWidthStr::width(lead.as_str());
     let mut spans = vec![Span::styled(lead, muted_style)];
 

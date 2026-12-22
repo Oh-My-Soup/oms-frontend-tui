@@ -27,6 +27,9 @@ use crate::{
     tsp::sanitize_terminal_text,
 };
 
+/// Code of the `TurnFailed` event for a turn that the user cancelled.
+const CANCELLED_TURN_CODE: &str = "CANCELLED";
+
 /// Severity of an inline notice rendered in the transcript.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NoticeLevel {
@@ -323,6 +326,8 @@ pub struct TuiAppState {
     pub thinking_traces: BTreeMap<TurnId, ThinkingTrace>,
     pub scroll_offset: usize,
     pub layout_mode: TuiLayoutMode,
+    /// Whether somebody listens for a request to cancel the running turn.
+    pub(crate) turn_cancel_connected: bool,
     tool_index: BTreeMap<LogicalCallId, usize>,
     scroll_bounds: ScrollBounds,
     approval_viewport: ApprovalViewport,
@@ -369,6 +374,18 @@ impl TuiAppState {
                     || self.scroll_offset > 0
             }
         }
+    }
+
+    /// The run that `Esc` cancels now, if any.
+    ///
+    /// An approval prompt and the command list have their own use of `Esc`, and a draft in the
+    /// composer protects the turn from an accidental key press.
+    pub fn run_cancelled_by_esc(&self) -> Option<RunId> {
+        let is_free = self.turn_cancel_connected
+            && self.dock.active_turn_id.is_some()
+            && self.approval_modal.is_none()
+            && self.composer.is_empty();
+        self.dock.active_run_id.filter(|_| is_free)
     }
 
     /// Record a user message in the transcript (sanitized of raw control escapes).
@@ -761,7 +778,13 @@ impl TuiAppState {
                 self.chrome.turn_started_at_ms = None;
                 let clean_code = sanitize_terminal_text(code);
                 let clean_msg = sanitize_terminal_text(message);
-                self.dock.status_label = format!("Failed: {clean_code}");
+                let level = if code == CANCELLED_TURN_CODE {
+                    "Cancelled".clone_into(&mut self.dock.status_label);
+                    NoticeLevel::Warning
+                } else {
+                    self.dock.status_label = format!("Failed: {clean_code}");
+                    NoticeLevel::Error
+                };
                 for entry in self.transcript.iter_mut().rev() {
                     if let TranscriptEntry::Assistant {
                         turn_id: entry_turn,
@@ -776,7 +799,7 @@ impl TuiAppState {
                     }
                 }
                 self.transcript.push(TranscriptEntry::Notice {
-                    level: NoticeLevel::Error,
+                    level,
                     code: clean_code,
                     message: clean_msg,
                 });
