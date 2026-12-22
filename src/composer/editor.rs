@@ -1,6 +1,6 @@
 //! Editing of the draft: cursor, prompt history and popup selection.
 
-use unicode_segmentation::UnicodeSegmentation;
+use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
 
 use crate::slash::{PopupEntry, slash_popup_entries};
 
@@ -404,22 +404,19 @@ impl ComposerEditor {
         self.saved_draft = None;
     }
 
+    /// The last border between two grapheme clusters that is not behind `idx`.
     fn clamped_grapheme_boundary(&self, idx: usize) -> usize {
         let clamped = idx.min(self.text.len());
-        if clamped == 0 || clamped == self.text.len() {
-            return clamped;
+        // Looks only at the text around the position, which can be far into a large paste.
+        let mut cursor = GraphemeCursor::new(clamped, self.text.len(), true);
+        match cursor.is_boundary(&self.text, 0) {
+            Ok(true) => clamped,
+            _ => cursor
+                .prev_boundary(&self.text, 0)
+                .ok()
+                .flatten()
+                .unwrap_or(0),
         }
-        let mut last = 0usize;
-        for (start, _) in self.text.grapheme_indices(true) {
-            if start > clamped {
-                break;
-            }
-            last = start;
-            if start == clamped {
-                return start;
-            }
-        }
-        last
     }
 }
 

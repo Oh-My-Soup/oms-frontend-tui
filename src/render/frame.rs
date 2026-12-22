@@ -8,9 +8,7 @@ use super::{
 };
 use crate::{
     app::TuiAppState,
-    composer::{
-        composer_border_color, render_composer, render_composer_in_height, render_slash_popup,
-    },
+    composer::{composer_border_color, render_composer_in_height, render_slash_popup},
     status_bar::StatusBarInput,
     tsp::sanitize_terminal_text,
 };
@@ -101,17 +99,18 @@ pub fn render_oh_my_soup_frame(frame: &mut Frame<'_>, state: &TuiAppState) {
         // physical keyboard shortcuts (`y`/`s`/`n`/`Enter`/`Esc`), reserve dock
         // height BEFORE allocating composer rows so tiny terminals (e.g. 4x4)
         // never hide the active approval prompt behind the composer or slash popup.
-        let composer_want = render_composer(
+        let composer_want = render_composer_in_height(
             &theme,
             state.chrome.composer_shape,
             &state.composer,
             &status_input,
             width,
+            Some(APPROVAL_COMPOSER_ROWS),
         )
         .lines
         .len();
         let dock_budget = total_height
-            .saturating_sub(composer_want.min(APPROVAL_COMPOSER_ROWS))
+            .saturating_sub(composer_want)
             .max(total_height.min(APPROVAL_MIN_ROWS));
         let dock_lines = render_dock_approval_dialog(&theme, state, width, dock_budget);
         let dock_h = dock_lines.len().min(total_height);

@@ -12,10 +12,11 @@ use oms_contracts::{
 use oms_frontend_tui::{
     ApprovalChoice, ApprovalDismissReason, ApprovalLifecycleEvent, ComposerEditor, ComposerShapeId,
     InteractiveRuntimeUpdate, InteractiveTuiSession, KeyDispatchOutcome, NoticeLevel, OmsTheme,
-    SlashCommandEffect, StatusBarInput, TerminalInputEvent, ThinkingEffort, TranscriptEntry,
-    TrustedTuiApprovalChannel, TuiAppState, UiChromeConfig, WorkerRequest, buffer_to_string,
-    dispatch_terminal_key, render_composer, render_composer_in_height, render_oh_my_soup_frame,
-    render_oh_my_soup_to_test_buffer, render_to_test_buffer, sanitize_pasted_text,
+    RenderedComposer, SlashCommandEffect, StatusBarInput, TerminalInputEvent, ThinkingEffort,
+    TranscriptEntry, TrustedTuiApprovalChannel, TuiAppState, UiChromeConfig, WorkerRequest,
+    buffer_to_string, dispatch_terminal_key, render_composer, render_composer_in_height,
+    render_oh_my_soup_frame, render_oh_my_soup_to_test_buffer, render_to_test_buffer,
+    sanitize_pasted_text,
 };
 use oms_sdk::TrustedApprovalChannel;
 use ratatui::{Terminal, backend::TestBackend};
@@ -1268,4 +1269,53 @@ fn contract_layout_shows_and_scrolls_the_approval_text() {
         state.approval_page_down();
     }
     assert_eq!(unseen, [] as [&str; 0]);
+}
+
+/// The text of the draft rows without the prompt sign or the indentation in front of them.
+fn draft_rows(rendered: &RenderedComposer) -> Vec<String> {
+    let rows = rendered.lines.iter().take(rendered.lines.len() - 1);
+    rows.map(|line| line.to_string().chars().skip(2).collect())
+        .collect()
+}
+
+#[test]
+fn a_limited_composer_shows_the_rows_around_the_caret_of_the_whole_draft() {
+    let theme = OmsTheme::dark();
+    let status = sample_status(&theme);
+    let shape = ComposerShapeId::Borderless;
+    let mut editor = ComposerEditor::new();
+    editor.set_text("one\n\nabcdefgh\n文字文字文字\n\n\nlong long long line\nabcdefgh");
+    loop {
+        let full = render_composer(&theme, shape, &editor, &status, 10);
+        let all = draft_rows(&full);
+        let (full_x, full_y) = full.cursor_pos.unwrap();
+        for height in 2..=16_usize {
+            let limited =
+                render_composer_in_height(&theme, shape, &editor, &status, 10, Some(height));
+            let budget = height - 1;
+            let start = (usize::from(full_y) + 1).saturating_sub(budget);
+            let end = (start + budget).min(all.len());
+            let context = format!("caret {}, height {height}", editor.cursor_byte());
+            assert_eq!(draft_rows(&limited), all[start..end], "{context}");
+            let (x, y) = limited.cursor_pos.unwrap();
+            assert_eq!(
+                (x, usize::from(y) + start),
+                (full_x, full_y.into()),
+                "{context}"
+            );
+        }
+        if editor.cursor_byte() == 0 {
+            break;
+        }
+        editor.move_left();
+    }
+}
+
+#[test]
+fn a_character_that_joins_its_neighbours_leaves_the_caret_at_a_border() {
+    let mut editor = ComposerEditor::new();
+    editor.set_text("a👨👩");
+    editor.move_left();
+    editor.insert_char('\u{200D}');
+    assert_eq!(editor.cursor_byte(), 1, "in front of the joined emoji");
 }

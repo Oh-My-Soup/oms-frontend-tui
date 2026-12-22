@@ -56,25 +56,7 @@ pub fn render_composer_in_height(
 
     let sym = theme.symbols();
     let box_g = sym.box_round;
-    let raw_text = editor.text();
-    let clean_text = sanitize_terminal_text(raw_text);
-    #[expect(
-        clippy::string_slice,
-        reason = "raw_cursor is walked back to a char boundary within raw_text before slicing"
-    )]
-    let clean_cursor_byte = if clean_text.len() == raw_text.len() {
-        editor.cursor_byte()
-    } else {
-        let mut raw_cursor = editor.cursor_byte().min(raw_text.len());
-        while raw_cursor > 0 && !raw_text.is_char_boundary(raw_cursor) {
-            raw_cursor -= 1;
-        }
-        sanitize_terminal_text(&raw_text[..raw_cursor])
-            .len()
-            .min(clean_text.len())
-    };
-
-    let border_rgb = composer_border_color(theme, &clean_text, status_input.thinking_effort);
+    let border_rgb = composer_border_color(theme, editor.text(), status_input.thinking_effort);
     let mut status_in = status_input.clone();
     status_in.unused_gauge_color = border_rgb;
 
@@ -95,9 +77,6 @@ pub fn render_composer_in_height(
         ComposerShapeId::Pi => (width.saturating_sub(2).max(1), 1),
         ComposerShapeId::Field | ComposerShapeId::Rail => (width.saturating_sub(4).max(1), 2),
     };
-
-    let (wrapped_rows, caret_row, caret_col) =
-        wrap_editor_lines_with_cursor(&clean_text, clean_cursor_byte, content_width);
 
     // 1. Fixed top chrome lines
     let mut top_lines: Vec<Line<'static>> = Vec::new();
@@ -180,7 +159,7 @@ pub fn render_composer_in_height(
 
     // 3. Compute caret-tracking visible draft window inside available height budget
     let (kept_top, kept_bottom, body_budget) = match max_height {
-        None => (top_lines, bottom_lines, wrapped_rows.len().max(1)),
+        None => (top_lines, bottom_lines, usize::MAX),
         Some(limit) => {
             let full_chrome = top_lines.len() + bottom_lines.len();
             if limit > full_chrome {
@@ -199,13 +178,16 @@ pub fn render_composer_in_height(
         }
     };
 
+    let (text, cursor_byte) = draft_around_caret(editor, body_budget);
+    let (wrapped_rows, caret_row, caret_col) =
+        wrap_editor_lines_with_cursor(&text, cursor_byte, content_width);
     let total_wrapped = wrapped_rows.len();
     let visible_start = if total_wrapped <= body_budget || caret_row < body_budget {
         0
     } else {
         (caret_row + 1 - body_budget).min(total_wrapped - body_budget)
     };
-    let visible_end = (visible_start + body_budget).min(total_wrapped);
+    let visible_end = visible_start.saturating_add(body_budget).min(total_wrapped);
     #[expect(
         clippy::indexing_slicing,
         reason = "visible_start <= visible_end <= wrapped_rows.len() by the min() bounds above"
@@ -220,8 +202,6 @@ pub fn render_composer_in_height(
 
     // 4. Render visible content rows
     for (rel_idx, (row_str, row_w)) in visible_slice.iter().enumerate() {
-        let abs_idx = visible_start + rel_idx;
-        let is_first_prompt_row = abs_idx == 0;
         let is_last_visible = rel_idx + 1 == visible_count;
         let pad = " ".repeat(content_width.saturating_sub(*row_w));
 
@@ -247,7 +227,7 @@ pub fn render_composer_in_height(
                 }
             }
             ComposerShapeId::Band => {
-                let gutter = if is_first_prompt_row || rel_idx == 0 {
+                let gutter = if rel_idx == 0 {
                     format!("{}{} ", box_g.bottom_left, box_g.horizontal)
                 } else {
                     "   ".to_owned()
@@ -258,7 +238,7 @@ pub fn render_composer_in_height(
                 ]));
             }
             ComposerShapeId::Claude | ComposerShapeId::Borderless | ComposerShapeId::Rule => {
-                let gutter = if is_first_prompt_row || rel_idx == 0 {
+                let gutter = if rel_idx == 0 {
                     format!("{} ", sym.nav_cursor)
                 } else {
                     "  ".to_owned()
@@ -340,6 +320,30 @@ fn render_top_rule_with_chip(
     spans.extend(chip.spans);
     spans.push(Span::styled(horiz.to_owned(), border_style));
     Line::from(spans)
+}
+
+/// The lines of the draft that can be among the `rows` rows around the caret, and the position of
+/// the caret in them. A line takes at least one row, so `rows` lines in each direction are enough.
+///
+/// The rest of a large paste would otherwise be wrapped again for every frame.
+fn draft_around_caret(editor: &ComposerEditor, rows: usize) -> (String, usize) {
+    let (before, after) = editor
+        .text()
+        .split_at_checked(editor.cursor_byte())
+        .unwrap_or((editor.text(), ""));
+    let start = before
+        .rmatch_indices('\n')
+        .nth(rows)
+        .map_or(0, |(newline, _)| newline + 1);
+    let end = after
+        .match_indices('\n')
+        .nth(rows)
+        .map_or(after.len(), |(newline, _)| newline);
+    let before = before.get(start..).unwrap_or(before);
+    let after = after.get(..end).unwrap_or(after);
+    let text = sanitize_terminal_text(&format!("{before}{after}"));
+    let cursor_byte = sanitize_terminal_text(before).len().min(text.len());
+    (text, cursor_byte)
 }
 
 fn wrap_editor_lines_with_cursor(
