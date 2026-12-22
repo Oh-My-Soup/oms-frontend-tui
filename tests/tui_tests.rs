@@ -232,7 +232,9 @@ fn tsp_encode_decode_roundtrip_all_verbs_and_regions() {
     let mut wire_stream = String::new();
     for (idx, (verb, region)) in verbs.iter().enumerate() {
         let mut frame = match region {
-            Some(r) => TspFrame::for_region(*verb, *r, json!({ "idx": idx, "ok": true })),
+            Some(surface) => {
+                TspFrame::for_region(*verb, *surface, json!({ "idx": idx, "ok": true }))
+            }
             None => TspFrame::new(*verb, json!({ "idx": idx, "ok": true })),
         };
         frame.seq = Some((idx + 1) as u64);
@@ -426,8 +428,9 @@ async fn trusted_approval_channel_blocks_untrusted_frontend_forgery_r16() {
     // Now test genuine trusted operator input + cross-request ID rejection
     let req2 = sample_approval_request("appr-real-2");
     let ch_clone2 = Arc::clone(&channel);
-    let req2_clone = req2.clone();
-    let approval_task2 = tokio::spawn(async move { ch_clone2.request_approval(req2_clone).await });
+    let spawned_request = req2.clone();
+    let approval_task2 =
+        tokio::spawn(async move { ch_clone2.request_approval(spawned_request).await });
 
     let _ = driver.next_request().await.unwrap();
     // Stale/wrong approval_id is ignored and cannot cross-approve req2
@@ -600,23 +603,23 @@ fn m5_tsp_decoder_enforces_pre_push_cap_and_resyncs_after_stray_prefix() {
     let corrupted_stream = format!(
         "noise {TSP_APC_PREFIX}stray_unclosed_1 {TSP_APC_PREFIX}stray_unclosed_2 {encoded_valid}"
     );
-    let decoded = decoder
+    let resynced_frames = decoder
         .push(&corrupted_stream)
         .expect("decoder must resync to last TSP_APC_PREFIX before ST");
-    assert_eq!(decoded, vec![valid_frame.clone()]);
+    assert_eq!(resynced_frames, vec![valid_frame.clone()]);
 
     // 3. Also verify resync works when the stray prefix arrives in an earlier chunk.
     let mut chunked_decoder = TspFrameDecoder::new(512);
-    assert!(
+    assert_eq!(
         chunked_decoder
             .push(&format!("{TSP_APC_PREFIX}abandoned_partial_body"))
-            .unwrap()
-            .is_empty()
+            .unwrap(),
+        [] as [TspFrame; 0]
     );
-    let decoded2 = chunked_decoder
+    let chunked_frames = chunked_decoder
         .push(&encoded_valid)
         .expect("resync across chunks must recover valid frame");
-    assert_eq!(decoded2, vec![valid_frame]);
+    assert_eq!(chunked_frames, vec![valid_frame]);
 }
 
 #[test]
@@ -638,15 +641,15 @@ fn m7_tiny_terminal_4x4_keeps_r16_approval_dialog_visible() {
     );
 
     // 40×4 tiny height terminal with tall 4-row Claude composer: approval dialog MUST stay visible.
-    let buf_40x4 = render_oh_my_soup_to_test_buffer(&state, 40, 4);
-    let snap_40x4 = buffer_to_string(&buf_40x4);
+    let short_buf = render_oh_my_soup_to_test_buffer(&state, 40, 4);
+    let short_snap = buffer_to_string(&short_buf);
     assert!(
-        snap_40x4.contains("Approve fs_write"),
-        "40x4 terminal hid active R16 approval dialog behind composer:\n{snap_40x4}"
+        short_snap.contains("Approve fs_write"),
+        "40x4 terminal hid active R16 approval dialog behind composer:\n{short_snap}"
     );
     assert!(
-        snap_40x4.contains("Allow once"),
-        "40x4 terminal missing selected approval choice:\n{snap_40x4}"
+        short_snap.contains("Allow once"),
+        "40x4 terminal missing selected approval choice:\n{short_snap}"
     );
 }
 

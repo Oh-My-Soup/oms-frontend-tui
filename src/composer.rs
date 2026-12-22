@@ -368,10 +368,10 @@ impl ComposerEditor {
     }
 
     /// Insert a UTF-8 string slice at the cursor position.
-    pub fn insert_str(&mut self, s: &str) {
+    pub fn insert_str(&mut self, fragment: &str) {
         let idx = self.clamped_grapheme_boundary(self.cursor_byte);
-        self.text.insert_str(idx, s);
-        self.cursor_byte = idx + s.len();
+        self.text.insert_str(idx, fragment);
+        self.cursor_byte = idx + fragment.len();
         self.popup_selected = 0;
         self.popup_dismissed = false;
         self.detach_history();
@@ -383,6 +383,10 @@ impl ComposerEditor {
     }
 
     /// Delete the extended grapheme cluster immediately before the cursor (`Backspace` / `Ctrl+H`).
+    #[expect(
+        clippy::string_slice,
+        reason = "idx from clamped_grapheme_boundary is a char boundary within text"
+    )]
     pub fn backspace(&mut self) {
         let idx = self.clamped_grapheme_boundary(self.cursor_byte);
         if idx == 0 {
@@ -398,6 +402,10 @@ impl ComposerEditor {
     }
 
     /// Delete the extended grapheme cluster under the cursor (`Delete` / `Ctrl+D`).
+    #[expect(
+        clippy::string_slice,
+        reason = "idx from clamped_grapheme_boundary is a char boundary within text"
+    )]
     pub fn delete_char(&mut self) {
         let idx = self.clamped_grapheme_boundary(self.cursor_byte);
         if let Some((_, grapheme)) = self.text[idx..].grapheme_indices(true).next() {
@@ -411,6 +419,14 @@ impl ComposerEditor {
 
     /// Delete the preceding word (or newline) before the cursor using Unicode grapheme clusters
     /// (`Ctrl+W` / `Ctrl+Backspace` / `Alt+Backspace`).
+    #[expect(
+        clippy::string_slice,
+        reason = "idx from clamped_grapheme_boundary is a char boundary within text"
+    )]
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "pos starts at graphemes.len(), only decreases, and is checked > 0 before pos - 1"
+    )]
     pub fn delete_word_backward(&mut self) {
         let idx = self.clamped_grapheme_boundary(self.cursor_byte);
         if idx == 0 {
@@ -443,6 +459,10 @@ impl ComposerEditor {
 
     /// Kill from the cursor to the end of the current line (or join with the next line if already
     /// positioned on a newline), matching readline `Ctrl+K`.
+    #[expect(
+        clippy::string_slice,
+        reason = "idx from clamped_grapheme_boundary is a char boundary within text"
+    )]
     pub fn kill_to_end(&mut self) {
         let idx = self.clamped_grapheme_boundary(self.cursor_byte);
         if idx >= self.text.len() {
@@ -465,6 +485,10 @@ impl ComposerEditor {
     }
 
     /// Move the cursor left by one extended grapheme cluster.
+    #[expect(
+        clippy::string_slice,
+        reason = "idx from clamped_grapheme_boundary is a char boundary within text"
+    )]
     pub fn move_left(&mut self) {
         let idx = self.clamped_grapheme_boundary(self.cursor_byte);
         if idx == 0 {
@@ -476,6 +500,10 @@ impl ComposerEditor {
     }
 
     /// Move the cursor right by one extended grapheme cluster.
+    #[expect(
+        clippy::string_slice,
+        reason = "idx from clamped_grapheme_boundary is a char boundary within text"
+    )]
     pub fn move_right(&mut self) {
         let idx = self.clamped_grapheme_boundary(self.cursor_byte);
         if let Some((_, grapheme)) = self.text[idx..].grapheme_indices(true).next() {
@@ -484,13 +512,23 @@ impl ComposerEditor {
     }
 
     /// Move the cursor to the start of the current line.
+    #[expect(
+        clippy::string_slice,
+        reason = "idx from clamped_grapheme_boundary is a char boundary within text"
+    )]
     pub fn move_home(&mut self) {
         let idx = self.clamped_grapheme_boundary(self.cursor_byte);
-        let line_start = self.text[..idx].rfind('\n').map_or(0, |p| p + 1);
+        let line_start = self.text[..idx]
+            .rfind('\n')
+            .map_or(0, |newline| newline + 1);
         self.cursor_byte = line_start;
     }
 
     /// Move the cursor to the end of the current line.
+    #[expect(
+        clippy::string_slice,
+        reason = "idx from clamped_grapheme_boundary is a char boundary within text"
+    )]
     pub fn move_end(&mut self) {
         let idx = self.clamped_grapheme_boundary(self.cursor_byte);
         let line_end = self.text[idx..]
@@ -513,7 +551,12 @@ impl ComposerEditor {
             Some(i) => i - 1,
         };
         self.history_index = Some(next_idx);
-        self.text = self.history[next_idx].clone();
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "history is non-empty, never shrinks, and next_idx is at most len - 1"
+        )]
+        let recalled = &self.history[next_idx];
+        self.text.clone_from(recalled);
         self.cursor_byte = self.text.len();
         self.popup_selected = 0;
         self.popup_dismissed = false;
@@ -528,7 +571,12 @@ impl ComposerEditor {
         if curr + 1 < self.history.len() {
             let next = curr + 1;
             self.history_index = Some(next);
-            self.text = self.history[next].clone();
+            #[expect(
+                clippy::indexing_slicing,
+                reason = "next < history.len() is checked above"
+            )]
+            let recalled = &self.history[next];
+            self.text.clone_from(recalled);
             self.cursor_byte = self.text.len();
         } else {
             self.history_index = None;
@@ -661,8 +709,12 @@ impl ComposerEditor {
         if items.is_empty() {
             return false;
         }
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "items is non-empty and the index is capped at len - 1"
+        )]
         let entry = &items[self.popup_selected.min(items.len() - 1)];
-        self.text = entry.completion.clone();
+        self.text.clone_from(&entry.completion);
         self.cursor_byte = self.text.len();
         self.popup_selected = 0;
         self.detach_history();
@@ -678,9 +730,13 @@ impl ComposerEditor {
         if items.is_empty() {
             return None;
         }
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "items is non-empty and the index is capped at len - 1"
+        )]
         let entry = &items[self.popup_selected.min(items.len() - 1)];
         if entry.opens_sub_options {
-            self.text = entry.completion.clone();
+            self.text.clone_from(&entry.completion);
             self.cursor_byte = self.text.len();
             self.popup_selected = 0;
             self.detach_history();
@@ -717,16 +773,16 @@ impl ComposerEditor {
     }
 }
 
-fn is_newline_grapheme(g: &str) -> bool {
-    g == "\n" || g == "\r\n" || g == "\r"
+fn is_newline_grapheme(grapheme: &str) -> bool {
+    grapheme == "\n" || grapheme == "\r\n" || grapheme == "\r"
 }
 
-fn is_inline_whitespace(g: &str) -> bool {
-    !is_newline_grapheme(g) && g.chars().all(char::is_whitespace)
+fn is_inline_whitespace(grapheme: &str) -> bool {
+    !is_newline_grapheme(grapheme) && grapheme.chars().all(char::is_whitespace)
 }
 
-fn grapheme_width(g: &str) -> usize {
-    UnicodeWidthStr::width(g)
+fn grapheme_width(grapheme: &str) -> usize {
+    UnicodeWidthStr::width(grapheme)
 }
 
 /// Rendered composer lines plus optional `(col, row)` caret offset relative to the composer area.
@@ -773,6 +829,10 @@ pub fn render_composer_in_height(
     let box_g = sym.box_round;
     let raw_text = editor.text();
     let clean_text = sanitize_terminal_text(raw_text);
+    #[expect(
+        clippy::string_slice,
+        reason = "raw_cursor is walked back to a char boundary within raw_text before slicing"
+    )]
     let clean_cursor_byte = if clean_text.len() == raw_text.len() {
         editor.cursor_byte()
     } else {
@@ -894,7 +954,7 @@ pub fn render_composer_in_height(
         None => (top_lines, bottom_lines, wrapped_rows.len().max(1)),
         Some(limit) => {
             let full_chrome = top_lines.len() + bottom_lines.len();
-            if limit >= full_chrome + 1 {
+            if limit > full_chrome {
                 (top_lines, bottom_lines, limit - full_chrome)
             } else {
                 // Always keep at least 1 body row so the caret stays visible, then allocate
@@ -911,12 +971,16 @@ pub fn render_composer_in_height(
     };
 
     let total_wrapped = wrapped_rows.len();
-    let visible_start = if total_wrapped <= body_budget || caret_row + 1 <= body_budget {
+    let visible_start = if total_wrapped <= body_budget || caret_row < body_budget {
         0
     } else {
         (caret_row + 1 - body_budget).min(total_wrapped - body_budget)
     };
     let visible_end = (visible_start + body_budget).min(total_wrapped);
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "visible_start <= visible_end <= wrapped_rows.len() by the min() bounds above"
+    )]
     let visible_slice = &wrapped_rows[visible_start..visible_end];
     let visible_count = visible_slice.len();
 
@@ -1004,8 +1068,16 @@ pub fn render_composer_in_height(
 
     lines.extend(kept_bottom);
 
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "capped below width, which callers take from a u16 terminal area"
+    )]
     let cursor_x = (text_col_offset + caret_col).min(width.saturating_sub(1)) as u16;
     let visible_caret_row = caret_row.saturating_sub(visible_start);
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "exceeding u16 needs over 65k visual draft rows rendered without a height limit"
+    )]
     let cursor_y = (first_text_row_index + visible_caret_row) as u16;
 
     RenderedComposer {
@@ -1124,7 +1196,7 @@ pub fn render_slash_popup(
     let selected = editor.popup_selected().min(entries.len() - 1);
     let visible = max_visible_rows.max(1);
     let overflow = entries.len() > visible;
-    let row_width = width.saturating_sub(if overflow { 1 } else { 0 });
+    let row_width = width.saturating_sub(usize::from(overflow));
 
     let cursor_marker = format!("{} ", sym.nav_cursor);
     let cursor_w = UnicodeWidthStr::width(cursor_marker.as_str());
@@ -1133,18 +1205,18 @@ pub fn render_slash_popup(
     let is_ascii = theme.symbol_preset == SymbolPreset::Ascii;
     let widest_glyph = entries
         .iter()
-        .map(|e| {
+        .map(|entry| {
             UnicodeWidthStr::width(if is_ascii {
-                e.ascii_glyph
+                entry.ascii_glyph
             } else {
-                e.unicode_glyph
+                entry.unicode_glyph
             })
         })
         .max()
         .unwrap_or(1);
     let widest_label = entries
         .iter()
-        .map(|e| UnicodeWidthStr::width(e.label.as_str()) + 2)
+        .map(|entry| UnicodeWidthStr::width(entry.label.as_str()) + 2)
         .max()
         .unwrap_or(16)
         .clamp(16, 26);
@@ -1156,6 +1228,10 @@ pub fn render_slash_popup(
     } else {
         0
     };
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "start is at most entries.len() - visible when overflowing, else 0"
+    )]
     let slice = &entries[start..(start + visible).min(entries.len())];
 
     let thumb = if overflow {
@@ -1163,6 +1239,12 @@ pub fn render_slash_popup(
     } else {
         0
     };
+    #[expect(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "non-negative scrollbar ratio over a short popup list"
+    )]
     let thumb_at = if overflow {
         let denom = (entries.len() - visible).max(1);
         (((start as f64 / denom as f64) * (slice.len().saturating_sub(thumb)) as f64).round())
@@ -1231,15 +1313,15 @@ pub fn render_slash_popup(
     rows
 }
 
-fn truncate_str(s: &str, max_cols: usize) -> String {
+fn truncate_str(text: &str, max_cols: usize) -> String {
     let mut out = String::new();
     let mut used = 0usize;
-    for g in s.graphemes(true) {
-        let w = grapheme_width(g);
+    for grapheme in text.graphemes(true) {
+        let w = grapheme_width(grapheme);
         if used + w > max_cols {
             break;
         }
-        out.push_str(g);
+        out.push_str(grapheme);
         used += w;
     }
     out

@@ -124,9 +124,9 @@ pub fn intro_shine_at(progress: f64) -> Option<ShineConfig> {
     if progress >= 1.0 {
         return None;
     }
-    let p = progress.max(0.0);
-    let eased = 1.0 - (1.0 - p).powi(3);
-    let pos = (p * INTRO_SHINE_PASSES).rem_euclid(1.0);
+    let clamped = progress.max(0.0);
+    let eased = 1.0 - (1.0 - clamped).powi(3);
+    let pos = (clamped * INTRO_SHINE_PASSES).rem_euclid(1.0);
     let strength = (1.0 - eased).powf(1.5);
     if strength <= 0.0 {
         None
@@ -135,11 +135,13 @@ pub fn intro_shine_at(progress: f64) -> Option<ShineConfig> {
     }
 }
 
-fn shine_intensity(t: f64, shine: Option<ShineConfig>) -> f64 {
+fn shine_intensity(diagonal: f64, shine: Option<ShineConfig>) -> f64 {
     match shine {
         None => 0.0,
-        Some(s) if s.strength <= 0.0 => 0.0,
-        Some(s) => (1.0 - ((t - s.pos).abs() / SHINE_HALF_WIDTH)).max(0.0) * s.strength,
+        Some(band) if band.strength <= 0.0 => 0.0,
+        Some(band) => {
+            (1.0 - ((diagonal - band.pos).abs() / SHINE_HALF_WIDTH)).max(0.0) * band.strength
+        }
     }
 }
 
@@ -157,6 +159,10 @@ fn palette_color(theme: &OmsTheme, symbol: u8) -> Option<RgbColor> {
 
 /// Render the 20×24 soup-bowl pixel grid into 10 `ratatui::text::Line`s (each 24 cells wide)
 /// using half-block glyphs (`▀` / `▄` / `' '`) and optional diagonal highlight sweep.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "grid coordinates and their span are below 50, exact in f64"
+)]
 pub fn render_soup_bowl_lines(theme: &OmsTheme, shine: Option<ShineConfig>) -> Vec<Line<'static>> {
     let pixel_rows = SOUP_LOGO_GRID.len();
     let span = (SOUP_LOGO_WIDTH + pixel_rows - 1) as f64;
@@ -164,8 +170,8 @@ pub fn render_soup_bowl_lines(theme: &OmsTheme, shine: Option<ShineConfig>) -> V
     let color_at = |x: usize, y: usize| -> Option<RgbColor> {
         let sym = *SOUP_LOGO_GRID.get(y)?.as_bytes().get(x)?;
         let base = palette_color(theme, sym)?;
-        let t = (x as f64 + (pixel_rows - 1 - y) as f64) / span;
-        let intensity = shine_intensity(t, shine);
+        let diagonal = (x as f64 + (pixel_rows - 1 - y) as f64) / span;
+        let intensity = shine_intensity(diagonal, shine);
         if intensity > 0.0 {
             Some(base.toward_white(intensity))
         } else {
@@ -180,12 +186,18 @@ pub fn render_soup_bowl_lines(theme: &OmsTheme, shine: Option<ShineConfig>) -> V
             let top = color_at(x, cell_y * 2);
             let bottom = color_at(x, cell_y * 2 + 1);
             let span = match (top, bottom) {
-                (Some(t), Some(b)) => Span::styled(
+                (Some(upper), Some(lower)) => Span::styled(
                     "\u{2580}",
-                    Style::default().fg(t.to_ratatui()).bg(b.to_ratatui()),
+                    Style::default()
+                        .fg(upper.to_ratatui())
+                        .bg(lower.to_ratatui()),
                 ),
-                (Some(t), None) => Span::styled("\u{2580}", Style::default().fg(t.to_ratatui())),
-                (None, Some(b)) => Span::styled("\u{2584}", Style::default().fg(b.to_ratatui())),
+                (Some(upper), None) => {
+                    Span::styled("\u{2580}", Style::default().fg(upper.to_ratatui()))
+                }
+                (None, Some(lower)) => {
+                    Span::styled("\u{2584}", Style::default().fg(lower.to_ratatui()))
+                }
                 (None, None) => Span::raw(" "),
             };
             spans.push(span);
@@ -206,6 +218,10 @@ pub struct WelcomeCardSpec<'a> {
 }
 
 /// Render the full centered Welcome Card (10-row soup bowl + `oms` wordmark + dimmed version + blank row + centered italic tip).
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "millisecond counts only drive animation ratios, where f64 rounding is invisible"
+)]
 pub fn render_welcome_card(
     theme: &OmsTheme,
     width: usize,
@@ -251,9 +267,9 @@ pub fn render_welcome_card(
             spans.push(Span::raw(gap.clone()));
             if idx >= offset {
                 let rel = idx - offset;
-                if rel < WORDMARK.len() {
-                    if !WORDMARK[rel].is_empty() {
-                        spans.push(Span::styled(WORDMARK[rel].to_owned(), wordmark_style));
+                if let Some(&row) = WORDMARK.get(rel) {
+                    if !row.is_empty() {
+                        spans.push(Span::styled(row.to_owned(), wordmark_style));
                     }
                 } else if idx == VERSION_ROW {
                     spans.push(Span::styled(version_text.clone(), version_style));
@@ -276,8 +292,12 @@ pub fn render_welcome_card(
     }
 
     if width >= TIP_MIN_COLUMNS {
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "the index is taken modulo the length of the non-empty WELCOME_TIPS"
+        )]
         let raw_tip = match spec.custom_tip {
-            Some(t) => sanitize_terminal_text(t),
+            Some(tip) => sanitize_terminal_text(tip),
             None => WELCOME_TIPS[spec.tip_index % WELCOME_TIPS.len()].to_owned(),
         };
         let phase = if spec.intro_started_at_ms.is_some() {
@@ -297,13 +317,17 @@ pub fn render_welcome_card(
 }
 
 /// Format rainbow bold `NEW!` spans at hue phase `phase` (`newTag` in `welcome.ts`).
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "the tag index and length are at most 4, exact in f64"
+)]
 pub fn rainbow_new_badge_spans(phase: f64) -> Vec<Span<'static>> {
     const TAG: [char; 4] = ['N', 'E', 'W', '!'];
     TAG.iter()
         .enumerate()
-        .map(|(i, ch)| {
+        .map(|(index, ch)| {
             let hue =
-                ((i as f64 / TAG.len() as f64 + phase.rem_euclid(1.0)).rem_euclid(1.0)) * 360.0;
+                ((index as f64 / TAG.len() as f64 + phase.rem_euclid(1.0)).rem_euclid(1.0)) * 360.0;
             let rgb = RgbColor::from_hsl(hue, 0.95, 0.60);
             Span::styled(
                 ch.to_string(),
@@ -354,8 +378,7 @@ fn wrap_words(text: &str, max_cols: usize) -> Vec<String> {
             current.push_str(word);
             current_w += 1 + word_w;
         } else {
-            lines.push(current);
-            current = word.to_owned();
+            lines.push(std::mem::replace(&mut current, word.to_owned()));
             current_w = word_w;
         }
     }
@@ -407,9 +430,9 @@ fn render_centered_tip_lines(
         if !indent.is_empty() {
             spans.push(Span::raw(indent));
         }
-        if idx == 0 && line.starts_with(TIP_LABEL) {
+        if let Some(rest) = line.strip_prefix(TIP_LABEL).filter(|_| idx == 0) {
             spans.push(Span::styled(TIP_LABEL.to_owned(), label_style));
-            spans.push(Span::styled(line[TIP_LABEL.len()..].to_owned(), body_style));
+            spans.push(Span::styled(rest.to_owned(), body_style));
         } else {
             spans.push(Span::styled(line, body_style));
         }

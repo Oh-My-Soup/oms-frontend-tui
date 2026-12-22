@@ -1,3 +1,5 @@
+#![allow(clippy::let_underscore_must_use, reason = "test code")]
+
 use std::{sync::Arc, time::Duration};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers};
@@ -326,7 +328,7 @@ fn h2_tall_draft_keeps_top_and_bottom_chrome_visible_and_scrolls_caret_into_view
     let claude_text: String = claude
         .lines
         .iter()
-        .map(|l| l.to_string())
+        .map(ToString::to_string)
         .collect::<Vec<_>>()
         .join("\n");
     // Top rule chip (`131K`), caret line (`draft-line-24`), and bottom status (`test-model`) MUST all be visible!
@@ -487,12 +489,14 @@ async fn h5_h6_h31_nonblocking_full_queue_retains_draft_and_unified_worker_fifo_
         TrustedTuiApprovalChannel::new_isolated(8, Duration::from_secs(2));
     let (_update_tx2, update_rx2) = mpsc::channel(8);
     let (legacy_prompt_tx2, _legacy_prompt_rx2) = mpsc::channel(8);
-    let (worker_tx2, mut worker_rx2) = mpsc::channel::<WorkerRequest>(8);
+    let (fifo_sender, mut fifo_receiver) = mpsc::channel::<WorkerRequest>(8);
 
-    let mut chrome = UiChromeConfig::default();
-    chrome.thinking_effort = ThinkingEffort::High;
+    let chrome = UiChromeConfig {
+        thinking_effort: ThinkingEffort::High,
+        ..UiChromeConfig::default()
+    };
     let mut session2 = InteractiveTuiSession::new(chrome, driver2, update_rx2, legacy_prompt_tx2)
-        .with_worker_request_tx(worker_tx2);
+        .with_worker_request_tx(fifo_sender);
 
     // 1. Prompt
     session2.state.composer.set_text("msg 1");
@@ -528,19 +532,19 @@ async fn h5_h6_h31_nonblocking_full_queue_retains_draft_and_unified_worker_fifo_
 
     // Verify exact FIFO order across prompts and commands!
     assert_eq!(
-        worker_rx2.try_recv().ok(),
+        fifo_receiver.try_recv().ok(),
         Some(WorkerRequest::Prompt("msg 1".to_owned()))
     );
     assert_eq!(
-        worker_rx2.try_recv().ok(),
+        fifo_receiver.try_recv().ok(),
         Some(WorkerRequest::Command("/model xhigh".to_owned()))
     );
     assert_eq!(
-        worker_rx2.try_recv().ok(),
+        fifo_receiver.try_recv().ok(),
         Some(WorkerRequest::Command("/status".to_owned()))
     );
     assert_eq!(
-        worker_rx2.try_recv().ok(),
+        fifo_receiver.try_recv().ok(),
         Some(WorkerRequest::Prompt("msg 2".to_owned()))
     );
 
@@ -636,8 +640,10 @@ async fn h4_h7_run_with_input_channel_handles_paste_resize_and_turn_failed_strea
     let (prompt_tx, mut prompt_rx) = mpsc::channel(8);
     let (input_tx, mut input_rx) = mpsc::channel(32);
 
-    let mut chrome = UiChromeConfig::default();
-    chrome.show_welcome = false;
+    let chrome = UiChromeConfig {
+        show_welcome: false,
+        ..UiChromeConfig::default()
+    };
     let mut session = InteractiveTuiSession::new(chrome, driver, update_rx, prompt_tx)
         .with_frame_interval(Duration::from_millis(12));
 
@@ -748,14 +754,14 @@ async fn h8_approval_timeout_and_cancellation_dismiss_modal_and_release_keyboard
     let (channel2, mut driver2, _untrusted2) =
         TrustedTuiApprovalChannel::new_isolated(8, Duration::from_secs(30));
     let channel2 = Arc::new(channel2);
-    let ch2_clone = Arc::clone(&channel2);
+    let requester = Arc::clone(&channel2);
     let req2 = sample_approval_request("appr-cancel-2");
-    let cancel_task = tokio::spawn(async move { ch2_clone.request_approval(req2).await });
+    let cancel_task = tokio::spawn(async move { requester.request_approval(req2).await });
 
     let ev1 = driver2.next_lifecycle_event().await.unwrap();
     assert!(matches!(
         ev1,
-        ApprovalLifecycleEvent::Requested(ref r) if r.approval_id == "appr-cancel-2"
+        ApprovalLifecycleEvent::Requested(ref request) if request.approval_id == "appr-cancel-2"
     ));
 
     cancel_task.abort();
@@ -923,7 +929,10 @@ fn m6_help_notice_and_long_fenced_code_lines_soft_wrap_without_right_edge_clippi
         code_snap.contains("UNIQUE_TAIL_MARKER_999"),
         "long fenced code line was clipped instead of soft-wrapped:\n{code_snap}"
     );
-    let gutter_rows = code_snap.lines().filter(|l| l.starts_with("  │ ")).count();
+    let gutter_rows = code_snap
+        .lines()
+        .filter(|line| line.starts_with("  │ "))
+        .count();
     assert!(
         gutter_rows >= 2,
         "expected wrapped fenced code line to span >= 2 guttered rows, got {gutter_rows}:\n{code_snap}"

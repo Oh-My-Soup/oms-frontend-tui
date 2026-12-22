@@ -64,6 +64,10 @@ pub struct TerminalGuard {
 impl TerminalGuard {
     /// Enter raw mode, switch `stdout` to the alternate screen buffer, enable bracketed paste,
     /// and push `DISAMBIGUATE_ESCAPE_CODES` when the terminal advertises keyboard enhancement.
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "best-effort cleanup; the original setup error is the one returned"
+    )]
     pub fn enter() -> io::Result<Self> {
         enable_raw_mode()?;
         let mut stdout = io::stdout();
@@ -107,6 +111,10 @@ impl TerminalGuard {
 }
 
 impl Drop for TerminalGuard {
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "Drop cannot report errors; every restore step is attempted best-effort"
+    )]
     fn drop(&mut self) {
         if self.active {
             self.active = false;
@@ -671,6 +679,11 @@ impl InteractiveTuiSession {
     /// Process a single physical [`KeyEvent`], forwarding prompt submissions, runtime commands,
     /// and `R16` trusted approval decisions without ever blocking the UI loop (`H5`/`H6`).
     /// Returns `Ok(true)` when the session should exit.
+    #[expect(
+        clippy::unused_async,
+        clippy::unused_async_trait_impl,
+        reason = "public async signature that callers await"
+    )]
     pub async fn handle_key_event(
         &mut self,
         key: KeyEvent,
@@ -805,6 +818,10 @@ impl InteractiveTuiSession {
         terminal.clear()?;
 
         let loop_res = self.event_loop(&mut terminal).await;
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "best-effort; guard.restore() shows the cursor again and reports its result"
+        )]
         let _ = terminal.show_cursor();
         let restore_res = guard.restore();
 
@@ -942,9 +959,9 @@ impl InteractiveTuiSession {
                                 break;
                             }
                         }
-                        Ok(Event::Resize(w, h)) => {
+                        Ok(Event::Resize(width, height)) => {
                             if input_tx
-                                .blocking_send(Ok(TerminalInputEvent::Resize(w, h)))
+                                .blocking_send(Ok(TerminalInputEvent::Resize(width, height)))
                                 .is_err()
                             {
                                 break;
@@ -952,12 +969,20 @@ impl InteractiveTuiSession {
                         }
                         Ok(_) => {}
                         Err(err) => {
+                            #[expect(
+                                clippy::let_underscore_must_use,
+                                reason = "the receiver is gone only when the session is shutting down"
+                            )]
                             let _ = input_tx.blocking_send(Err(err));
                             break;
                         }
                     },
                     Ok(false) => {}
                     Err(err) => {
+                        #[expect(
+                            clippy::let_underscore_must_use,
+                            reason = "the receiver is gone only when the session is shutting down"
+                        )]
                         let _ = input_tx.blocking_send(Err(err));
                         break;
                     }
@@ -969,6 +994,10 @@ impl InteractiveTuiSession {
 
         stop_flag.store(true, Ordering::Relaxed);
         drop(input_rx);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "shutdown join of the input pump; the event loop result is what the caller gets"
+        )]
         let _ = pump_handle.await;
         loop_res
     }
@@ -1010,9 +1039,12 @@ fn env_supports_kitty_keyboard_enhancement() -> bool {
     false
 }
 
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "milliseconds since the Unix epoch fit in u64 for hundreds of millions of years"
+)]
 fn wall_clock_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(3_000)
+        .map_or(3_000, |elapsed| elapsed.as_millis() as u64)
 }

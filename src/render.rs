@@ -50,6 +50,10 @@ pub fn render_frame(frame: &mut Frame<'_>, state: &TuiAppState) {
 /// - `Dock` region above composer (`Working…` 3-tier shimmer row or rounded `ApprovalDialog`)
 /// - `Composer` anchored at bottom (all 8 shapes + powerline top-border status bar & context gauge)
 /// - Optional `/` Slash-Command Completion Popup directly underneath the composer.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "every row height and offset is bounded by area.height, which is a u16"
+)]
 pub fn render_oh_my_soup_frame(frame: &mut Frame<'_>, state: &TuiAppState) {
     let area = frame.area();
     if area.width == 0 || area.height == 0 {
@@ -75,8 +79,7 @@ pub fn render_oh_my_soup_frame(frame: &mut Frame<'_>, state: &TuiAppState) {
     let elapsed_secs = state
         .chrome
         .turn_started_at_ms
-        .map(|start| state.chrome.now_ms.saturating_sub(start) / 1_000)
-        .unwrap_or(0);
+        .map_or(0, |start| state.chrome.now_ms.saturating_sub(start) / 1_000);
 
     let clean_model = sanitize_terminal_text(&state.chrome.model_label);
     let clean_cwd = sanitize_terminal_text(&state.chrome.cwd_display);
@@ -198,6 +201,10 @@ pub fn render_oh_my_soup_frame(frame: &mut Frame<'_>, state: &TuiAppState) {
         let transcript_lines = build_oh_my_soup_transcript_lines(&theme, state, width);
         let max_scroll = transcript_lines.len().saturating_sub(transcript_h);
         state.record_layout_max_scroll(max_scroll);
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "the sliced branch has len > transcript_h and start + transcript_h <= len"
+        )]
         let visible_slice = if transcript_lines.len() <= transcript_h {
             &transcript_lines[..]
         } else {
@@ -215,6 +222,10 @@ pub fn render_oh_my_soup_frame(frame: &mut Frame<'_>, state: &TuiAppState) {
 
     if dock_h > 0 {
         let dock_rect = Rect::new(area.x, cur_y, area.width, dock_h as u16);
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "dock_h is capped at dock_lines.len() and start never exceeds it"
+        )]
         let slice = if awaiting_approval {
             &dock_lines[..dock_h]
         } else {
@@ -227,11 +238,12 @@ pub fn render_oh_my_soup_frame(frame: &mut Frame<'_>, state: &TuiAppState) {
 
     if composer_h > 0 {
         let comp_rect = Rect::new(area.x, cur_y, area.width, composer_h as u16);
-        render_raw_lines(
-            frame.buffer_mut(),
-            comp_rect,
-            &composer_out.lines[..composer_h],
-        );
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "composer_h is capped at composer_out.lines.len()"
+        )]
+        let comp_lines = &composer_out.lines[..composer_h];
+        render_raw_lines(frame.buffer_mut(), comp_rect, comp_lines);
         if !awaiting_approval {
             if let Some((cx, cy)) = composer_out.cursor_pos {
                 if (cy as usize) < composer_h && cx < comp_rect.width {
@@ -244,7 +256,12 @@ pub fn render_oh_my_soup_frame(frame: &mut Frame<'_>, state: &TuiAppState) {
 
     if popup_h > 0 {
         let popup_rect = Rect::new(area.x, cur_y, area.width, popup_h as u16);
-        render_raw_lines(frame.buffer_mut(), popup_rect, &popup_lines[..popup_h]);
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "popup_h is capped at popup_lines.len()"
+        )]
+        let popup_slice = &popup_lines[..popup_h];
+        render_raw_lines(frame.buffer_mut(), popup_rect, popup_slice);
     }
 }
 
@@ -261,6 +278,10 @@ fn fill_rect_background(buf: &mut Buffer, rect: Rect, style: Style) {
 
 fn render_raw_lines(buf: &mut Buffer, rect: Rect, lines: &[Line<'static>]) {
     for (idx, line) in lines.iter().take(rect.height as usize).enumerate() {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "take() limits idx to below rect.height, a u16"
+        )]
         let y = rect.y + idx as u16;
         buf.set_line(rect.x, y, line, rect.width);
     }
@@ -341,7 +362,7 @@ fn build_oh_my_soup_transcript_lines(
                 let trace = state
                     .thinking_traces
                     .get(turn_id)
-                    .filter(|t| !t.thinking_text.is_empty());
+                    .filter(|trace| !trace.thinking_text.is_empty());
                 let show_collapsed_pulse = trace.is_some() && !(expanded || show_thinking);
 
                 if *completed {
@@ -373,7 +394,7 @@ fn build_oh_my_soup_transcript_lines(
                             lines.extend(rendered);
                         }
                     } else {
-                        let thinking_str = trace.map(|t| t.thinking_text.as_str());
+                        let thinking_str = trace.map(|thought| thought.thinking_text.as_str());
                         let fp = fingerprint_assistant(*turn_id, text, thinking_str);
                         if let Some(cached) =
                             cache_lookup(cache_guard.as_deref_mut(), entry_index, fp)
@@ -427,7 +448,16 @@ fn build_oh_my_soup_transcript_lines(
                         | EffectLifecycleState::Authorized
                         | EffectLifecycleState::Dispatched
                 );
-                if !is_active {
+                if is_active {
+                    lines.extend(render_tool_card(
+                        theme,
+                        tool,
+                        expanded,
+                        state.chrome.now_ms,
+                        width,
+                    ));
+                    lines.push(Line::from(""));
+                } else {
                     let fp = fingerprint_tool(tool);
                     if let Some(cached) = cache_lookup(cache_guard.as_deref_mut(), entry_index, fp)
                     {
@@ -439,15 +469,6 @@ fn build_oh_my_soup_transcript_lines(
                         cache_store(cache_guard.as_deref_mut(), entry_index, fp, &rendered);
                         lines.extend(rendered);
                     }
-                } else {
-                    lines.extend(render_tool_card(
-                        theme,
-                        tool,
-                        expanded,
-                        state.chrome.now_ms,
-                        width,
-                    ));
-                    lines.push(Line::from(""));
                 }
             }
             TranscriptEntry::Notice {
@@ -499,48 +520,48 @@ fn cache_store(
 }
 
 fn fingerprint_theme(theme: &OmsTheme) -> u64 {
-    let mut h = DefaultHasher::new();
-    theme.name.hash(&mut h);
-    theme.symbol_preset.hash(&mut h);
-    theme.terminal_bg.hash(&mut h);
-    theme.terminal_fg.hash(&mut h);
-    theme.accent.hash(&mut h);
-    theme.border.hash(&mut h);
-    theme.border_accent.hash(&mut h);
-    theme.success.hash(&mut h);
-    theme.error.hash(&mut h);
-    theme.warning.hash(&mut h);
-    theme.muted.hash(&mut h);
-    theme.dim.hash(&mut h);
-    theme.text.hash(&mut h);
-    theme.thinking_text.hash(&mut h);
-    theme.user_message_bg.hash(&mut h);
-    theme.user_message_text.hash(&mut h);
-    theme.tool_pending_bg.hash(&mut h);
-    theme.tool_success_bg.hash(&mut h);
-    theme.tool_error_bg.hash(&mut h);
-    theme.tool_output.hash(&mut h);
-    theme.tool_diff_added.hash(&mut h);
-    theme.tool_diff_removed.hash(&mut h);
-    theme.md_heading.hash(&mut h);
-    theme.md_code.hash(&mut h);
-    theme.md_code_block.hash(&mut h);
-    theme.md_code_block_border.hash(&mut h);
-    theme.md_quote.hash(&mut h);
-    theme.md_quote_border.hash(&mut h);
-    theme.md_hr.hash(&mut h);
-    theme.md_list_bullet.hash(&mut h);
-    theme.syntax_comment.hash(&mut h);
-    theme.syntax_keyword.hash(&mut h);
-    theme.syntax_string.hash(&mut h);
-    h.finish()
+    let mut hasher = DefaultHasher::new();
+    theme.name.hash(&mut hasher);
+    theme.symbol_preset.hash(&mut hasher);
+    theme.terminal_bg.hash(&mut hasher);
+    theme.terminal_fg.hash(&mut hasher);
+    theme.accent.hash(&mut hasher);
+    theme.border.hash(&mut hasher);
+    theme.border_accent.hash(&mut hasher);
+    theme.success.hash(&mut hasher);
+    theme.error.hash(&mut hasher);
+    theme.warning.hash(&mut hasher);
+    theme.muted.hash(&mut hasher);
+    theme.dim.hash(&mut hasher);
+    theme.text.hash(&mut hasher);
+    theme.thinking_text.hash(&mut hasher);
+    theme.user_message_bg.hash(&mut hasher);
+    theme.user_message_text.hash(&mut hasher);
+    theme.tool_pending_bg.hash(&mut hasher);
+    theme.tool_success_bg.hash(&mut hasher);
+    theme.tool_error_bg.hash(&mut hasher);
+    theme.tool_output.hash(&mut hasher);
+    theme.tool_diff_added.hash(&mut hasher);
+    theme.tool_diff_removed.hash(&mut hasher);
+    theme.md_heading.hash(&mut hasher);
+    theme.md_code.hash(&mut hasher);
+    theme.md_code_block.hash(&mut hasher);
+    theme.md_code_block_border.hash(&mut hasher);
+    theme.md_quote.hash(&mut hasher);
+    theme.md_quote_border.hash(&mut hasher);
+    theme.md_hr.hash(&mut hasher);
+    theme.md_list_bullet.hash(&mut hasher);
+    theme.syntax_comment.hash(&mut hasher);
+    theme.syntax_keyword.hash(&mut hasher);
+    theme.syntax_string.hash(&mut hasher);
+    hasher.finish()
 }
 
 fn fingerprint_user(text: &str) -> u64 {
-    let mut h = DefaultHasher::new();
-    0u8.hash(&mut h);
-    text.hash(&mut h);
-    h.finish()
+    let mut hasher = DefaultHasher::new();
+    0u8.hash(&mut hasher);
+    text.hash(&mut hasher);
+    hasher.finish()
 }
 
 fn fingerprint_assistant(
@@ -548,38 +569,38 @@ fn fingerprint_assistant(
     text: &str,
     thinking: Option<&str>,
 ) -> u64 {
-    let mut h = DefaultHasher::new();
-    1u8.hash(&mut h);
-    turn_id.as_u64().hash(&mut h);
-    text.hash(&mut h);
-    thinking.hash(&mut h);
-    h.finish()
+    let mut hasher = DefaultHasher::new();
+    1u8.hash(&mut hasher);
+    turn_id.as_u64().hash(&mut hasher);
+    text.hash(&mut hasher);
+    thinking.hash(&mut hasher);
+    hasher.finish()
 }
 
 fn fingerprint_tool(tool: &ToolExecutionView) -> u64 {
-    let mut h = DefaultHasher::new();
-    2u8.hash(&mut h);
-    tool.logical_call_id.as_u64().hash(&mut h);
-    tool.tool_name.hash(&mut h);
-    format!("{:?}", tool.state).hash(&mut h);
-    tool.progress_messages.hash(&mut h);
-    tool.bytes_processed.hash(&mut h);
-    tool.total_bytes.hash(&mut h);
-    tool.output_text.hash(&mut h);
-    tool.details_lines.hash(&mut h);
-    tool.artifacts.hash(&mut h);
-    tool.is_error.hash(&mut h);
-    tool.terminal_summary.hash(&mut h);
-    h.finish()
+    let mut hasher = DefaultHasher::new();
+    2u8.hash(&mut hasher);
+    tool.logical_call_id.as_u64().hash(&mut hasher);
+    tool.tool_name.hash(&mut hasher);
+    format!("{:?}", tool.state).hash(&mut hasher);
+    tool.progress_messages.hash(&mut hasher);
+    tool.bytes_processed.hash(&mut hasher);
+    tool.total_bytes.hash(&mut hasher);
+    tool.output_text.hash(&mut hasher);
+    tool.details_lines.hash(&mut hasher);
+    tool.artifacts.hash(&mut hasher);
+    tool.is_error.hash(&mut hasher);
+    tool.terminal_summary.hash(&mut hasher);
+    hasher.finish()
 }
 
 fn fingerprint_notice(level: NoticeLevel, code: &str, message: &str) -> u64 {
-    let mut h = DefaultHasher::new();
-    3u8.hash(&mut h);
-    (level == NoticeLevel::Error).hash(&mut h);
-    code.hash(&mut h);
-    message.hash(&mut h);
-    h.finish()
+    let mut hasher = DefaultHasher::new();
+    3u8.hash(&mut hasher);
+    (level == NoticeLevel::Error).hash(&mut hasher);
+    code.hash(&mut hasher);
+    message.hash(&mut hasher);
+    hasher.finish()
 }
 
 /// Render a user message as a `#221d1a`-filled (`userMessageBg`) bubble with 1 blank filled row
@@ -654,7 +675,7 @@ fn render_collapsed_thinking_pulse(
             Style::default().fg(theme.dim.to_ratatui()).bg(term_bg),
         ));
     }
-    if let Some(rate) = tok_per_sec.filter(|&r| r >= 0.05) {
+    if let Some(rate) = tok_per_sec.filter(|&speed| speed >= 0.05) {
         let clamped_rate = rate.min(200.0);
         let share = (clamped_rate / 200.0).sqrt();
         let tint = theme.dim.mix(theme.accent, share);
@@ -701,9 +722,20 @@ fn render_assistant_markdown(theme: &OmsTheme, text: &str, width: usize) -> Vec<
     for raw_line in text.split('\n') {
         let trimmed = raw_line.trim_start();
         if let Some(after_ticks) = trimmed.strip_prefix("```") {
-            if !in_fence {
+            if in_fence {
+                in_fence = false;
+                out.push(Line::from(Span::styled(
+                    format!(
+                        "{inset}{}{}",
+                        sym.box_round.bottom_left,
+                        sym.box_round.horizontal.repeat(12)
+                    ),
+                    border_muted_style,
+                )));
+                fence_lang.clear();
+            } else {
                 in_fence = true;
-                fence_lang = after_ticks.trim().to_owned();
+                after_ticks.trim().clone_into(&mut fence_lang);
                 let badge = if fence_lang.is_empty() {
                     format!(
                         "{}{} code",
@@ -720,17 +752,6 @@ fn render_assistant_markdown(theme: &OmsTheme, text: &str, width: usize) -> Vec<
                     format!("{inset}{badge}"),
                     border_muted_style,
                 )));
-            } else {
-                in_fence = false;
-                out.push(Line::from(Span::styled(
-                    format!(
-                        "{inset}{}{}",
-                        sym.box_round.bottom_left,
-                        sym.box_round.horizontal.repeat(12)
-                    ),
-                    border_muted_style,
-                )));
-                fence_lang.clear();
             }
             continue;
         }
@@ -754,12 +775,12 @@ fn render_assistant_markdown(theme: &OmsTheme, text: &str, width: usize) -> Vec<
             continue;
         }
 
-        if let Some(h) = trimmed
+        if let Some(heading) = trimmed
             .strip_prefix("### ")
             .or_else(|| trimmed.strip_prefix("## "))
             .or_else(|| trimmed.strip_prefix("# "))
         {
-            for part in wrap_plain_text(h, inner) {
+            for part in wrap_plain_text(heading, inner) {
                 out.push(Line::from(Span::styled(
                     format!("{inset}{part}"),
                     heading_style,
@@ -827,53 +848,31 @@ fn parse_inline_markdown_spans(theme: &OmsTheme, line: &str) -> Vec<Span<'static
     let mut rest = line;
 
     while !rest.is_empty() {
-        let next_tick = rest.find('`');
-        let next_bold = rest.find("**");
-
-        match (next_tick, next_bold) {
-            (Some(t), None) => {
-                if t > 0 {
-                    spans.push(Span::styled(rest[..t].to_owned(), base_style));
-                }
-                let after = &rest[t + 1..];
-                if let Some(end) = after.find('`') {
-                    spans.push(Span::styled(after[..end].to_owned(), code_style));
-                    rest = &after[end + 1..];
-                } else {
-                    spans.push(Span::styled(rest[t..].to_owned(), base_style));
-                    break;
-                }
+        let tick = rest.split_once('`');
+        let bold = rest.split_once("**");
+        let (before, after, marker, marker_style) = match (tick, bold) {
+            (Some((before, after)), bold)
+                if bold.is_none_or(|(lead, _)| before.len() <= lead.len()) =>
+            {
+                (before, after, "`", code_style)
             }
-            (Some(t), Some(bi)) if t <= bi => {
-                if t > 0 {
-                    spans.push(Span::styled(rest[..t].to_owned(), base_style));
-                }
-                let after = &rest[t + 1..];
-                if let Some(end) = after.find('`') {
-                    spans.push(Span::styled(after[..end].to_owned(), code_style));
-                    rest = &after[end + 1..];
-                } else {
-                    spans.push(Span::styled(rest[t..].to_owned(), base_style));
-                    break;
-                }
-            }
-            (_, Some(bi)) => {
-                if bi > 0 {
-                    spans.push(Span::styled(rest[..bi].to_owned(), base_style));
-                }
-                let after = &rest[bi + 2..];
-                if let Some(end) = after.find("**") {
-                    spans.push(Span::styled(after[..end].to_owned(), bold_style));
-                    rest = &after[end + 2..];
-                } else {
-                    spans.push(Span::styled(rest[bi..].to_owned(), base_style));
-                    break;
-                }
-            }
-            (None, None) => {
+            (_, Some((before, after))) => (before, after, "**", bold_style),
+            (_, None) => {
                 spans.push(Span::styled(rest.to_owned(), base_style));
                 break;
             }
+        };
+
+        if !before.is_empty() {
+            spans.push(Span::styled(before.to_owned(), base_style));
+        }
+        if let Some((inner, tail)) = after.split_once(marker) {
+            spans.push(Span::styled(inner.to_owned(), marker_style));
+            rest = tail;
+        } else {
+            let unmatched = rest.strip_prefix(before).unwrap_or(rest);
+            spans.push(Span::styled(unmatched.to_owned(), base_style));
+            break;
         }
     }
 
@@ -955,30 +954,31 @@ fn highlight_code_lines(
 
         let chars: Vec<char> = line.chars().collect();
         let mut i = 0usize;
-        while i < chars.len() {
-            let ch = chars[i];
+        while let Some(&ch) = chars.get(i) {
             if ch == '"' || ch == '\'' {
                 let quote = ch;
                 let mut lit = String::from(quote);
                 i += 1;
-                while i < chars.len() {
-                    let c = chars[i];
-                    lit.push(c);
+                while let Some(&next) = chars.get(i) {
+                    lit.push(next);
                     i += 1;
-                    if c == '\\' && i < chars.len() {
-                        lit.push(chars[i]);
+                    if let Some(&escaped) = chars.get(i).filter(|_| next == '\\') {
+                        lit.push(escaped);
                         i += 1;
                         continue;
                     }
-                    if c == quote {
+                    if next == quote {
                         break;
                     }
                 }
                 code_spans.push((lit, str_style));
             } else if ch.is_ascii_alphabetic() || ch == '_' {
                 let mut ident = String::new();
-                while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
-                    ident.push(chars[i]);
+                while let Some(&next) = chars
+                    .get(i)
+                    .filter(|candidate| candidate.is_ascii_alphanumeric() || **candidate == '_')
+                {
+                    ident.push(next);
                     i += 1;
                 }
                 if KEYWORDS.contains(&ident.as_str()) {
@@ -986,19 +986,22 @@ fn highlight_code_lines(
                 } else {
                     code_spans.push((ident, code_style));
                 }
-            } else if ch == '/' && i + 1 < chars.len() && chars[i + 1] == '/' {
-                let rest: String = chars[i..].iter().collect();
+            } else if ch == '/' && chars.get(i + 1) == Some(&'/') {
+                let rest: String = chars.iter().skip(i).collect();
                 code_spans.push((rest, comment_style));
                 break;
             } else {
                 let mut punct = String::new();
-                while i < chars.len()
-                    && chars[i] != '"'
-                    && chars[i] != '\''
-                    && !(chars[i].is_ascii_alphabetic() || chars[i] == '_')
-                    && !(chars[i] == '/' && i + 1 < chars.len() && chars[i + 1] == '/')
-                {
-                    punct.push(chars[i]);
+                while let Some(&next) = chars.get(i) {
+                    let starts_token = next == '"'
+                        || next == '\''
+                        || next.is_ascii_alphabetic()
+                        || next == '_'
+                        || (next == '/' && chars.get(i + 1) == Some(&'/'));
+                    if starts_token {
+                        break;
+                    }
+                    punct.push(next);
                     i += 1;
                 }
                 code_spans.push((punct, code_style));
@@ -1016,8 +1019,8 @@ fn highlight_code_lines(
 
     for (seg, style) in code_spans {
         let mut buf = String::new();
-        for g in seg.graphemes(true) {
-            let gw = UnicodeWidthStr::width(g);
+        for grapheme in seg.graphemes(true) {
+            let gw = UnicodeWidthStr::width(grapheme);
             if cur_w + gw > code_budget && cur_w > 0 {
                 if !buf.is_empty() {
                     cur_spans.push(Span::styled(std::mem::take(&mut buf), style));
@@ -1026,7 +1029,7 @@ fn highlight_code_lines(
                 cur_spans = vec![gutter_span.clone()];
                 cur_w = 0;
             }
-            buf.push_str(g);
+            buf.push_str(grapheme);
             cur_w += gw;
         }
         if !buf.is_empty() {
@@ -1092,10 +1095,10 @@ fn render_tool_card(
     let right_w = UnicodeWidthStr::width(box_g.top_right);
     let max_head = width.saturating_sub(lead_w + right_w + 1);
 
-    let summary_raw = tool
-        .terminal_summary
-        .as_deref()
-        .unwrap_or_else(|| if is_active { "running" } else { "completed" });
+    let summary_raw =
+        tool.terminal_summary
+            .as_deref()
+            .unwrap_or(if is_active { "running" } else { "completed" });
     let name_part = format!(" {}", tool.tool_name);
     let summary_part = format!(" {summary_raw}");
 
@@ -1152,6 +1155,10 @@ fn render_tool_card(
 
     let inner = width.saturating_sub(4).max(1);
     let total_body = raw_body.len();
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "the sliced branch has raw_body.len() > COLLAPSED_TOOL_BODY_LIMIT"
+    )]
     let (shown_lines, hidden_count) = if !expanded && total_body > COLLAPSED_TOOL_BODY_LIMIT {
         (
             &raw_body[..COLLAPSED_TOOL_BODY_LIMIT],
@@ -1319,14 +1326,14 @@ fn wrap_soft_words(text: &str, first_max: usize, cont_max: usize) -> Vec<String>
                 cur.push_str(word);
                 cur_w = word_w;
             } else {
-                for g in word.graphemes(true) {
-                    let gw = UnicodeWidthStr::width(g);
+                for grapheme in word.graphemes(true) {
+                    let gw = UnicodeWidthStr::width(grapheme);
                     if cur_w + gw > limit && !cur.is_empty() {
                         lines.push(std::mem::take(&mut cur));
                         cur_w = 0;
                         limit = cont_limit;
                     }
-                    cur.push_str(g);
+                    cur.push_str(grapheme);
                     cur_w += gw;
                 }
             }
@@ -1342,13 +1349,13 @@ fn wrap_soft_words(text: &str, first_max: usize, cont_max: usize) -> Vec<String>
                 cur.push_str(word);
                 cur_w = word_w;
             } else {
-                for g in word.graphemes(true) {
-                    let gw = UnicodeWidthStr::width(g);
+                for grapheme in word.graphemes(true) {
+                    let gw = UnicodeWidthStr::width(grapheme);
                     if cur_w + gw > limit && !cur.is_empty() {
                         lines.push(std::mem::take(&mut cur));
                         cur_w = 0;
                     }
-                    cur.push_str(g);
+                    cur.push_str(grapheme);
                     cur_w += gw;
                 }
             }
@@ -1387,12 +1394,12 @@ fn render_dock_working_row(
             1 => mid_style,
             _ => low_style,
         };
-        let s = ch.to_string();
-        used += UnicodeWidthStr::width(s.as_str());
-        spans.push(Span::styled(s, tier_style));
+        let glyph = ch.to_string();
+        used += UnicodeWidthStr::width(glyph.as_str());
+        spans.push(Span::styled(glyph, tier_style));
     }
 
-    if let Some(rate) = state.chrome.tok_per_sec.filter(|&r| r > 0.0) {
+    if let Some(rate) = state.chrome.tok_per_sec.filter(|&speed| speed > 0.0) {
         let rate_str = format!(" {rate:.1} tok/s");
         let trailer_w =
             UnicodeWidthStr::width(sym.throughput) + UnicodeWidthStr::width(rate_str.as_str());
@@ -1552,7 +1559,7 @@ fn render_dock_approval_dialog(
     } else {
         req.requested_capabilities
             .iter()
-            .map(|c| sanitize_terminal_text(&format!("{c:?}")))
+            .map(|capability| sanitize_terminal_text(&format!("{capability:?}")))
             .collect::<Vec<_>>()
             .join(", ")
     };
@@ -1630,13 +1637,13 @@ fn wrap_plain_text(line: &str, max_cols: usize) -> Vec<String> {
     let mut cur = String::new();
     let mut cur_w = 0usize;
 
-    for g in line.graphemes(true) {
-        let w = UnicodeWidthStr::width(g);
+    for grapheme in line.graphemes(true) {
+        let w = UnicodeWidthStr::width(grapheme);
         if cur_w + w > limit && !cur.is_empty() {
             rows.push(std::mem::take(&mut cur));
             cur_w = 0;
         }
-        cur.push_str(g);
+        cur.push_str(grapheme);
         cur_w += w;
     }
     rows.push(cur);
@@ -1646,12 +1653,12 @@ fn wrap_plain_text(line: &str, max_cols: usize) -> Vec<String> {
 fn clip_to_cols(text: &str, max_cols: usize) -> String {
     let mut out = String::new();
     let mut used = 0usize;
-    for g in text.graphemes(true) {
-        let w = UnicodeWidthStr::width(g);
+    for grapheme in text.graphemes(true) {
+        let w = UnicodeWidthStr::width(grapheme);
         if used + w > max_cols {
             break;
         }
-        out.push_str(g);
+        out.push_str(grapheme);
         used += w;
     }
     out
@@ -1663,13 +1670,13 @@ fn clip_to_cols(text: &str, max_cols: usize) -> String {
 
 fn render_phase2_contract_frame(frame: &mut Frame<'_>, state: &TuiAppState) {
     let area = frame.area();
-    let chunks = Layout::default()
+    let [transcript_area, dock_area] = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Min(5), Constraint::Length(3)])
-        .split(area);
+        .areas(area);
 
-    render_phase2_transcript(frame, chunks[0], state);
-    render_phase2_dock(frame, chunks[1], state);
+    render_phase2_transcript(frame, transcript_area, state);
+    render_phase2_dock(frame, dock_area, state);
 
     if state.approval_modal.is_some() {
         let modal_rect = centered_rect(80, 60, area);
@@ -1736,7 +1743,8 @@ fn render_phase2_transcript(frame: &mut Frame<'_>, area: Rect, state: &TuiAppSta
                     tool.state
                 );
                 if let Some(summary) = &tool.terminal_summary {
-                    header.push_str(&format!(" - {summary}"));
+                    header.push_str(" - ");
+                    header.push_str(summary);
                 }
                 lines.push(Line::from(Span::styled(header, status_style)));
 
@@ -1761,8 +1769,8 @@ fn render_phase2_transcript(frame: &mut Frame<'_>, area: Rect, state: &TuiAppSta
                         "  details:",
                         Style::default().fg(Color::Blue),
                     )));
-                    for d in &tool.details_lines {
-                        lines.push(Line::from(format!("    {d}")));
+                    for detail in &tool.details_lines {
+                        lines.push(Line::from(format!("    {detail}")));
                     }
                 }
 
@@ -1801,18 +1809,15 @@ fn render_phase2_dock(frame: &mut Frame<'_>, area: Rect, state: &TuiAppState) {
     let session = state
         .dock
         .session_id
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| "session:none".to_owned());
+        .map_or_else(|| "session:none".to_owned(), |id| id.to_string());
     let branch = state
         .dock
         .branch_id
-        .map(|b| b.to_string())
-        .unwrap_or_else(|| "branch:none".to_owned());
+        .map_or_else(|| "branch:none".to_owned(), |id| id.to_string());
     let lease = state
         .dock
         .lease_epoch
-        .map(|l| l.to_string())
-        .unwrap_or_else(|| "lease_epoch:0".to_owned());
+        .map_or_else(|| "lease_epoch:0".to_owned(), |epoch| epoch.to_string());
 
     let dock_line = Line::from(vec![
         Span::styled(
@@ -1849,7 +1854,7 @@ fn render_phase2_approval_modal(frame: &mut Frame<'_>, area: Rect, state: &TuiAp
     } else {
         req.requested_capabilities
             .iter()
-            .map(|c| format!("{c:?}"))
+            .map(|capability| format!("{capability:?}"))
             .collect::<Vec<_>>()
             .join(", ")
     };
@@ -1916,26 +1921,31 @@ fn render_phase2_approval_modal(frame: &mut Frame<'_>, area: Rect, state: &TuiAp
 }
 
 fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
-    let vertical = Layout::default()
+    let [_, middle_row, _] = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Percentage((100 - percent_y) / 2),
             Constraint::Percentage(percent_y),
             Constraint::Percentage((100 - percent_y) / 2),
         ])
-        .split(area);
-    Layout::default()
+        .areas(area);
+    let [_, center, _] = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([
             Constraint::Percentage((100 - percent_x) / 2),
             Constraint::Percentage(percent_x),
             Constraint::Percentage((100 - percent_x) / 2),
         ])
-        .split(vertical[1])[1]
+        .areas(middle_row);
+    center
 }
 
 /// Deterministically render [`TuiAppState`] onto an in-memory `ratatui::backend::TestBackend`
 /// and return the rendered cell buffer for snapshot inspection.
+#[expect(
+    clippy::expect_used,
+    reason = "drawing to the in-memory TestBackend cannot fail"
+)]
 pub fn render_to_test_buffer(state: &TuiAppState, width: u16, height: u16) -> Buffer {
     let backend = TestBackend::new(width, height);
     let mut terminal = Terminal::new(backend).expect("in-memory TestBackend never fails");
@@ -1947,6 +1957,10 @@ pub fn render_to_test_buffer(state: &TuiAppState, width: u16, height: u16) -> Bu
 
 /// Deterministically render [`TuiAppState`] using the 1:1 `oh-my-soup` `AppFrame` onto an
 /// in-memory `ratatui::backend::TestBackend`.
+#[expect(
+    clippy::expect_used,
+    reason = "drawing to the in-memory TestBackend cannot fail"
+)]
 pub fn render_oh_my_soup_to_test_buffer(state: &TuiAppState, width: u16, height: u16) -> Buffer {
     let backend = TestBackend::new(width, height);
     let mut terminal = Terminal::new(backend).expect("in-memory TestBackend never fails");
@@ -1968,6 +1982,10 @@ pub fn buffer_to_string(buf: &Buffer) -> String {
             if let Some(cell) = buf.cell((x, y)) {
                 let sym = cell.symbol();
                 row.push_str(sym);
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "a buffer cell holds one grapheme, only a few columns wide"
+                )]
                 let step = (UnicodeWidthStr::width(sym).max(1)) as u16;
                 x = x.saturating_add(step);
             } else {

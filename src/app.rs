@@ -161,6 +161,10 @@ pub enum TuiLayoutMode {
 
 /// Visual chrome configuration matching `oh-my-soup` v18.20.11 1:1.
 #[derive(Debug, Clone, PartialEq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent display flags exposed as public fields"
+)]
 pub struct UiChromeConfig {
     pub version: String,
     pub model_label: String,
@@ -219,10 +223,10 @@ impl UiChromeConfig {
     /// Resolve the active [`OmsTheme`] including any custom JSON theme and symbol preset override.
     pub fn resolved_theme(&self) -> OmsTheme {
         if let Some(custom) = &self.custom_theme {
-            if self.symbol_preset != SymbolPreset::Unicode {
-                custom.clone().with_symbol_preset(self.symbol_preset)
-            } else {
+            if self.symbol_preset == SymbolPreset::Unicode {
                 custom.clone()
+            } else {
+                custom.clone().with_symbol_preset(self.symbol_preset)
             }
         } else {
             OmsTheme::by_name_or_dark(&self.theme_name).with_symbol_preset(self.symbol_preset)
@@ -384,7 +388,7 @@ impl TuiAppState {
         entry.tokens = entry.tokens.saturating_add(tokens_delta);
 
         let has_turn = self.transcript.iter().any(
-            |item| matches!(item, TranscriptEntry::Assistant { turn_id: t, .. } if *t == turn_id),
+            |item| matches!(item, TranscriptEntry::Assistant { turn_id: item_turn, .. } if *item_turn == turn_id),
         );
         if !has_turn {
             self.transcript.push(TranscriptEntry::Assistant {
@@ -400,7 +404,7 @@ impl TuiAppState {
     pub fn assistant_thinking_text(&self, turn_id: TurnId) -> Option<&str> {
         self.thinking_traces
             .get(&turn_id)
-            .map(|t| t.thinking_text.as_str())
+            .map(|trace| trace.thinking_text.as_str())
     }
 
     /// Toggle expanded view (`Ctrl+O` / `/expand`) for thinking traces and collapsed tool outputs.
@@ -465,7 +469,7 @@ impl TuiAppState {
             request,
             selected: default_sel,
         });
-        self.dock.status_label = "Awaiting Trusted Approval".to_owned();
+        "Awaiting Trusted Approval".clone_into(&mut self.dock.status_label);
     }
 
     /// Move the cursor up in the displayed approval dialog (display-only; `R16`).
@@ -486,9 +490,9 @@ impl TuiAppState {
     pub fn clear_approval_modal(&mut self) {
         self.approval_modal = None;
         if self.dock.active_turn_id.is_some() {
-            self.dock.status_label = "Running".to_owned();
+            "Running".clone_into(&mut self.dock.status_label);
         } else {
-            self.dock.status_label = "Ready".to_owned();
+            "Ready".clone_into(&mut self.dock.status_label);
         }
     }
 
@@ -518,7 +522,7 @@ impl TuiAppState {
 
         let mut parts = trimmed.splitn(2, char::is_whitespace);
         let cmd = parts.next().unwrap_or("").to_ascii_lowercase();
-        let arg = parts.next().map(str::trim).unwrap_or("");
+        let arg = parts.next().map_or("", str::trim);
 
         match cmd.as_str() {
             "/quit" | "/exit" => SlashCommandEffect::Quit,
@@ -539,52 +543,57 @@ impl TuiAppState {
                 SlashCommandEffect::Handled
             }
             "/theme" => {
-                if !arg.is_empty() {
-                    if let Some(theme) = OmsTheme::builtin(arg) {
-                        self.chrome.theme_name = theme.name;
-                        self.chrome.custom_theme = None;
-                    } else {
-                        self.transcript.push(TranscriptEntry::Notice {
-                            level: NoticeLevel::Warning,
-                            code: "THEME".to_owned(),
-                            message: format!(
-                                "Unknown theme `{}`. Built-ins: dark, light, alabaster, amethyst",
-                                sanitize_terminal_text(arg)
-                            ),
-                        });
-                    }
-                } else {
+                if arg.is_empty() {
                     let order = ["dark", "light", "alabaster", "amethyst"];
                     let cur = order
                         .iter()
-                        .position(|t| t.eq_ignore_ascii_case(&self.chrome.theme_name))
+                        .position(|name| name.eq_ignore_ascii_case(&self.chrome.theme_name))
                         .unwrap_or(0);
-                    self.chrome.theme_name = order[(cur + 1) % order.len()].to_owned();
+                    #[expect(
+                        clippy::indexing_slicing,
+                        reason = "the index is reduced modulo the non-empty array length"
+                    )]
+                    let next_theme = order[(cur + 1) % order.len()];
+                    next_theme.clone_into(&mut self.chrome.theme_name);
                     self.chrome.custom_theme = None;
+                } else if let Some(theme) = OmsTheme::builtin(arg) {
+                    self.chrome.theme_name = theme.name;
+                    self.chrome.custom_theme = None;
+                } else {
+                    self.transcript.push(TranscriptEntry::Notice {
+                        level: NoticeLevel::Warning,
+                        code: "THEME".to_owned(),
+                        message: format!(
+                            "Unknown theme `{}`. Built-ins: dark, light, alabaster, amethyst",
+                            sanitize_terminal_text(arg)
+                        ),
+                    });
                 }
                 SlashCommandEffect::Handled
             }
             "/shape" => {
-                if !arg.is_empty() {
-                    if let Some(shape) = ComposerShapeId::parse(arg) {
-                        self.chrome.composer_shape = shape;
-                    } else {
-                        self.transcript.push(TranscriptEntry::Notice {
-                            level: NoticeLevel::Warning,
-                            code: "SHAPE".to_owned(),
-                            message: format!(
-                                "Unknown composer shape `{}`. Built-ins: box, band, claude, pi, borderless, rule, field, rail",
-                                sanitize_terminal_text(arg)
-                            ),
-                        });
-                    }
-                } else {
+                if arg.is_empty() {
                     let idx = ComposerShapeId::ALL
                         .iter()
-                        .position(|&s| s == self.chrome.composer_shape)
+                        .position(|&shape| shape == self.chrome.composer_shape)
                         .unwrap_or(0);
-                    self.chrome.composer_shape =
-                        ComposerShapeId::ALL[(idx + 1) % ComposerShapeId::ALL.len()];
+                    #[expect(
+                        clippy::indexing_slicing,
+                        reason = "the index is reduced modulo the non-empty array length"
+                    )]
+                    let next_shape = ComposerShapeId::ALL[(idx + 1) % ComposerShapeId::ALL.len()];
+                    self.chrome.composer_shape = next_shape;
+                } else if let Some(shape) = ComposerShapeId::parse(arg) {
+                    self.chrome.composer_shape = shape;
+                } else {
+                    self.transcript.push(TranscriptEntry::Notice {
+                        level: NoticeLevel::Warning,
+                        code: "SHAPE".to_owned(),
+                        message: format!(
+                            "Unknown composer shape `{}`. Built-ins: box, band, claude, pi, borderless, rule, field, rail",
+                            sanitize_terminal_text(arg)
+                        ),
+                    });
                 }
                 SlashCommandEffect::Handled
             }
@@ -599,7 +608,10 @@ impl TuiAppState {
                 SlashCommandEffect::Handled
             }
             "/help" => {
-                let cmds: Vec<&str> = BUILTIN_SLASH_COMMANDS.iter().map(|c| c.command).collect();
+                let cmds: Vec<&str> = BUILTIN_SLASH_COMMANDS
+                    .iter()
+                    .map(|builtin| builtin.command)
+                    .collect();
                 self.transcript.push(TranscriptEntry::Notice {
                     level: NoticeLevel::Warning,
                     code: "HELP".to_owned(),
@@ -668,7 +680,7 @@ impl TuiAppState {
                 self.dock.session_id = Some(*session_id);
                 self.dock.branch_id = Some(*branch_id);
                 self.dock.lease_epoch = Some(*lease_epoch);
-                self.dock.status_label = "Ready".to_owned();
+                "Ready".clone_into(&mut self.dock.status_label);
             }
             EngineEvent::TurnStarted {
                 session_id,
@@ -793,27 +805,26 @@ impl TuiAppState {
                 self.dock.session_id = Some(*session_id);
                 self.dock.active_turn_id = Some(*turn_id);
                 let clean_name = sanitize_terminal_text(&result.tool_name);
-                let idx = match self.tool_index.get(&result.logical_call_id).copied() {
-                    Some(i) => i,
-                    None => {
-                        let i = self.transcript.len();
-                        self.transcript
-                            .push(TranscriptEntry::Tool(ToolExecutionView {
-                                logical_call_id: result.logical_call_id,
-                                tool_name: clean_name.clone(),
-                                state: EffectLifecycleState::Completed,
-                                progress_messages: Vec::new(),
-                                bytes_processed: None,
-                                total_bytes: None,
-                                output_text: Vec::new(),
-                                details_lines: Vec::new(),
-                                artifacts: Vec::new(),
-                                is_error: false,
-                                terminal_summary: None,
-                            }));
-                        self.tool_index.insert(result.logical_call_id, i);
-                        i
-                    }
+                let idx = if let Some(i) = self.tool_index.get(&result.logical_call_id).copied() {
+                    i
+                } else {
+                    let i = self.transcript.len();
+                    self.transcript
+                        .push(TranscriptEntry::Tool(ToolExecutionView {
+                            logical_call_id: result.logical_call_id,
+                            tool_name: clean_name.clone(),
+                            state: EffectLifecycleState::Completed,
+                            progress_messages: Vec::new(),
+                            bytes_processed: None,
+                            total_bytes: None,
+                            output_text: Vec::new(),
+                            details_lines: Vec::new(),
+                            artifacts: Vec::new(),
+                            is_error: false,
+                            terminal_summary: None,
+                        }));
+                    self.tool_index.insert(result.logical_call_id, i);
+                    i
                 };
                 if let Some(TranscriptEntry::Tool(view)) = self.transcript.get_mut(idx) {
                     view.tool_name = clean_name;
@@ -833,13 +844,13 @@ impl TuiAppState {
                 self.dock.status_label = format!("Completed ({finish_reason:?})");
                 for entry in self.transcript.iter_mut().rev() {
                     if let TranscriptEntry::Assistant {
-                        turn_id: t,
+                        turn_id: entry_turn,
                         completed,
                         finish_reason: fr,
                         ..
                     } = entry
                     {
-                        if *t == *turn_id {
+                        if *entry_turn == *turn_id {
                             *completed = true;
                             *fr = Some(*finish_reason);
                             break;
@@ -863,12 +874,12 @@ impl TuiAppState {
                 self.dock.status_label = format!("Failed: {clean_code}");
                 for entry in self.transcript.iter_mut().rev() {
                     if let TranscriptEntry::Assistant {
-                        turn_id: t,
+                        turn_id: entry_turn,
                         completed,
                         ..
                     } = entry
                     {
-                        if *t == *turn_id {
+                        if *entry_turn == *turn_id {
                             *completed = true;
                             break;
                         }
@@ -882,7 +893,7 @@ impl TuiAppState {
             }
             EngineEvent::HostUiRequested(req) => {
                 self.dock.pending_host_ui = Some(req.clone());
-                self.dock.status_label = "Host UI Request".to_owned();
+                "Host UI Request".clone_into(&mut self.dock.status_label);
             }
             EngineEvent::Warning { code, message } => {
                 self.transcript.push(TranscriptEntry::Notice {
@@ -1002,12 +1013,12 @@ fn apply_tool_outcome(view: &mut ToolExecutionView, outcome: &ToolOutcome) {
             view.artifacts = output
                 .artifacts
                 .iter()
-                .map(|a| {
+                .map(|artifact| {
                     format!(
                         "{} ({}, {} bytes)",
-                        sanitize_terminal_text(&a.name),
-                        sanitize_terminal_text(&a.media_type),
-                        a.byte_size
+                        sanitize_terminal_text(&artifact.name),
+                        sanitize_terminal_text(&artifact.media_type),
+                        artifact.byte_size
                     )
                 })
                 .collect();
@@ -1085,10 +1096,10 @@ fn extract_sanitized_content_blocks(output: &ToolOutput) -> Vec<String> {
                 media_type,
                 label,
             } => {
-                let lbl = label
-                    .as_deref()
-                    .map(sanitize_terminal_text)
-                    .unwrap_or_else(|| sanitize_terminal_text(blob_ref.as_str()));
+                let lbl = label.as_deref().map_or_else(
+                    || sanitize_terminal_text(blob_ref.as_str()),
+                    sanitize_terminal_text,
+                );
                 lines.push(format!(
                     "[artifact: {} ({})]",
                     lbl,
@@ -1138,9 +1149,9 @@ pub fn format_structured_details(details: &Value) -> Vec<String> {
 fn format_value_lines(value: &Value, prefix: &str, out: &mut Vec<String>) {
     match value {
         Value::Null => {}
-        Value::Bool(b) => out.push(format!("{prefix}{b}")),
-        Value::Number(n) => out.push(format!("{prefix}{n}")),
-        Value::String(s) => out.push(format!("{prefix}{s}")),
+        Value::Bool(flag) => out.push(format!("{prefix}{flag}")),
+        Value::Number(number) => out.push(format!("{prefix}{number}")),
+        Value::String(text) => out.push(format!("{prefix}{text}")),
         Value::Array(items) => {
             for (idx, item) in items.iter().enumerate() {
                 match item {
@@ -1155,25 +1166,25 @@ fn format_value_lines(value: &Value, prefix: &str, out: &mut Vec<String>) {
         Value::Object(map) => {
             // Collect into BTreeMap for deterministic key ordering in snapshots.
             let ordered: BTreeMap<&String, &Value> = map.iter().collect();
-            for (k, v) in ordered {
-                match v {
+            for (key, child) in ordered {
+                match child {
                     Value::Object(_) | Value::Array(_) => {
-                        out.push(format!("{prefix}{k}:"));
-                        format_value_lines(v, &format!("{prefix}  "), out);
+                        out.push(format!("{prefix}{key}:"));
+                        format_value_lines(child, &format!("{prefix}  "), out);
                     }
-                    _ => out.push(format!("{prefix}{k}: {}", scalar_display(v))),
+                    _ => out.push(format!("{prefix}{key}: {}", scalar_display(child))),
                 }
             }
         }
     }
 }
 
-fn scalar_display(v: &Value) -> String {
-    match v {
+fn scalar_display(value: &Value) -> String {
+    match value {
         Value::Null => "null".to_owned(),
-        Value::Bool(b) => b.to_string(),
-        Value::Number(n) => n.to_string(),
-        Value::String(s) => s.clone(),
+        Value::Bool(flag) => flag.to_string(),
+        Value::Number(number) => number.to_string(),
+        Value::String(text) => text.clone(),
         other => other.to_string(),
     }
 }

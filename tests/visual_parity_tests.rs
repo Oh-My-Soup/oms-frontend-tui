@@ -172,9 +172,9 @@ fn visual_1_welcome_soup_bowl_wordmark_palette_and_intro_sweep() {
     // At t=450ms at least one bowl cell is brightened above base bowl R=0xe9 (233)
     let has_shined_bowl_pixel = (0..10u16).any(|y| {
         (0..120u16).any(|x| {
-            sweep_buf.cell((x, y)).is_some_and(|c| {
-                c.symbol() == "▀"
-                    && matches!(c.fg, Color::Rgb(r, g, b) if r > 0xe9 && g > 0xa8 && b > 0x3b)
+            sweep_buf.cell((x, y)).is_some_and(|cell| {
+                cell.symbol() == "▀"
+                    && matches!(cell.fg, Color::Rgb(red, green, blue) if red > 0xe9 && green > 0xa8 && blue > 0x3b)
             })
         })
     });
@@ -265,7 +265,7 @@ fn visual_3_all_eight_composer_shapes_and_dynamic_mode_border_colors() {
                     "{snap}"
                 );
             }
-            ComposerShapeId::Claude => {
+            ComposerShapeId::Claude | ComposerShapeId::Rule => {
                 assert!(
                     snap.contains("❯ hello soup") && snap.contains("131K"),
                     "{snap}"
@@ -280,12 +280,6 @@ fn visual_3_all_eight_composer_shapes_and_dynamic_mode_border_colors() {
             ComposerShapeId::Borderless => {
                 assert!(
                     snap.contains("❯ hello soup") && !snap.contains("╭──"),
-                    "{snap}"
-                );
-            }
-            ComposerShapeId::Rule => {
-                assert!(
-                    snap.contains("❯ hello soup") && snap.contains("131K"),
                     "{snap}"
                 );
             }
@@ -579,9 +573,11 @@ async fn visual_6_working_shimmer_and_dock_approval_dialog_r16_keyboard_resoluti
     let (update_tx, update_rx) = mpsc::channel(32);
     let (prompt_tx, mut prompt_rx) = mpsc::channel(8);
 
-    let mut chrome = UiChromeConfig::default();
-    chrome.show_welcome = false;
-    chrome.tok_per_sec = Some(94.6);
+    let chrome = UiChromeConfig {
+        show_welcome: false,
+        tok_per_sec: Some(94.6),
+        ..UiChromeConfig::default()
+    };
 
     let mut session = InteractiveTuiSession::new(chrome, trusted_driver, update_rx, prompt_tx);
 
@@ -617,7 +613,7 @@ async fn visual_6_working_shimmer_and_dock_approval_dialog_r16_keyboard_resoluti
         .find(|&y| {
             (0..120u16)
                 .filter_map(|x| working_buf.cell((x, y)))
-                .map(|c| c.symbol())
+                .map(ratatui::buffer::Cell::symbol)
                 .collect::<String>()
                 .contains("Working")
         })
@@ -625,16 +621,16 @@ async fn visual_6_working_shimmer_and_dock_approval_dialog_r16_keyboard_resoluti
     let has_dim_tier = (0..120u16).any(|x| {
         working_buf
             .cell((x, working_y))
-            .is_some_and(|c| c.fg == Color::Rgb(0x8f, 0x97, 0xa5))
+            .is_some_and(|cell| cell.fg == Color::Rgb(0x8f, 0x97, 0xa5))
     });
     let has_mid_tier = (0..120u16).any(|x| {
-        working_buf.cell((x, working_y)).is_some_and(|c| {
-            c.fg == Color::Rgb(0xfe, 0xbc, 0x38) && !c.modifier.contains(Modifier::BOLD)
+        working_buf.cell((x, working_y)).is_some_and(|cell| {
+            cell.fg == Color::Rgb(0xfe, 0xbc, 0x38) && !cell.modifier.contains(Modifier::BOLD)
         })
     });
     let has_high_tier = (0..120u16).any(|x| {
-        working_buf.cell((x, working_y)).is_some_and(|c| {
-            c.fg == Color::Rgb(0xfe, 0xbc, 0x38) && c.modifier.contains(Modifier::BOLD)
+        working_buf.cell((x, working_y)).is_some_and(|cell| {
+            cell.fg == Color::Rgb(0xfe, 0xbc, 0x38) && cell.modifier.contains(Modifier::BOLD)
         })
     });
     assert!(

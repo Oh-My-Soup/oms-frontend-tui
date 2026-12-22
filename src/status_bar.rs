@@ -55,6 +55,12 @@ pub struct RenderedStatus {
 /// Format a token count with `K` / `M` / `B` suffixes matching upstream `formatNumber` (`packages/utils/src/format.ts`).
 ///
 /// Examples: `0` -> `"0"`, `1500` -> `"1.5K"`, `131072` -> `"131K"`, `200000` -> `"200K"`, `1000000` -> `"1M"`.
+#[expect(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "display rounding of a non-negative token count; precision loss above 2^52 is invisible here"
+)]
 pub fn format_context_window(tokens: u64) -> String {
     if tokens < 1_000 {
         return tokens.to_string();
@@ -97,16 +103,19 @@ pub fn format_workspace_cwd(
 
     let env_home = std::env::var("HOME").ok();
     let home = home_dir
-        .filter(|h| !h.is_empty())
+        .filter(|dir| !dir.is_empty())
         .or(env_home.as_deref())
-        .map(|h| sanitize_terminal_text(h).replace(['\n', '\t'], " "))
-        .map(|h| h.trim_end_matches('/').to_owned());
+        .map(|dir| sanitize_terminal_text(dir).replace(['\n', '\t'], " "))
+        .map(|dir| dir.trim_end_matches('/').to_owned());
 
-    let short = if let Some(h) = home.as_deref() {
-        if !h.is_empty() && trimmed == h {
+    let short = if let Some(prefix) = home.as_deref() {
+        if !prefix.is_empty() && trimmed == prefix {
             "~".to_owned()
-        } else if !h.is_empty() && trimmed.starts_with(&format!("{h}/")) {
-            format!("~{}", &trimmed[h.len()..])
+        } else if let Some(below) = trimmed
+            .strip_prefix(prefix)
+            .filter(|below| !prefix.is_empty() && below.starts_with('/'))
+        {
+            format!("~{below}")
         } else {
             trimmed.to_owned()
         }
@@ -215,6 +224,12 @@ fn render_top_rule_chip(
 ) -> RenderedStatus {
     let bg = theme.status_line_bg.to_ratatui();
     let win = format_context_window(input.context_window_tokens.max(1));
+    #[expect(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "rounded display percentage of two non-negative token counts"
+    )]
     let chip_text = if input.context_used_tokens > 0 && input.context_window_tokens > 0 {
         let pct = ((input.context_used_tokens as f64 / input.context_window_tokens as f64) * 100.0)
             .round() as u64;
@@ -313,9 +328,9 @@ fn build_left_group_spans(
 
     let git_piece = input
         .git_branch
-        .map(|b| sanitize_terminal_text(b).replace(['\n', '\t'], " "))
-        .map(|b| b.trim().to_owned())
-        .filter(|b| !b.is_empty())
+        .map(|name| sanitize_terminal_text(name).replace(['\n', '\t'], " "))
+        .map(|name| name.trim().to_owned())
+        .filter(|name| !name.is_empty())
         .map(|branch| {
             let txt = format!(" {} {branch}", sym.git);
             let w = UnicodeWidthStr::width(txt.as_str());
@@ -371,6 +386,12 @@ fn build_left_group_spans(
 }
 
 /// Render the embedded context gauge (`──────╎─────┃───────131K─`) of exact `width` cells (`top.ts`).
+#[expect(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "non-negative gauge math; cell positions are fractions of the terminal width"
+)]
 pub fn render_context_gauge_spans(
     theme: &OmsTheme,
     used_tokens: u64,
@@ -469,7 +490,7 @@ pub fn render_context_gauge_spans(
             [speculation_at, compaction_at]
                 .into_iter()
                 .flatten()
-                .any(|m| m >= start && m < end)
+                .any(|mark| mark >= start && mark < end)
         };
         for dist in 0..=last {
             if let Some(before) = preferred.checked_sub(dist) {
@@ -498,6 +519,10 @@ pub fn render_context_gauge_spans(
     let mut current_style: Option<Style> = None;
 
     for i in 0..width {
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "each index is filtered to lie within its label's length"
+        )]
         let (ch_str, style) =
             if let Some(ps) = percent_start.filter(|&ps| i >= ps && i < ps + p_chars.len()) {
                 (
@@ -537,7 +562,7 @@ pub fn render_context_gauge_spans(
 fn single_column_glyph(sym: &str, fallback: char) -> char {
     let mut chars = sym.chars();
     match (chars.next(), chars.next()) {
-        (Some(c), None) if UnicodeWidthStr::width(sym) == 1 => c,
+        (Some(glyph), None) if UnicodeWidthStr::width(sym) == 1 => glyph,
         _ => fallback,
     }
 }
@@ -546,8 +571,8 @@ fn truncate_to_width(text: &str, max_cols: usize) -> String {
     let mut out = String::new();
     let mut used = 0usize;
     for ch in text.chars() {
-        let s = ch.to_string();
-        let w = UnicodeWidthStr::width(s.as_str());
+        let glyph = ch.to_string();
+        let w = UnicodeWidthStr::width(glyph.as_str());
         if used + w > max_cols {
             break;
         }

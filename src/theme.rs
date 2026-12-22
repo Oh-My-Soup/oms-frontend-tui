@@ -14,8 +14,8 @@ pub struct RgbColor(pub u8, pub u8, pub u8);
 
 impl RgbColor {
     /// Construct an RGB color from components.
-    pub const fn new(r: u8, g: u8, b: u8) -> Self {
-        Self(r, g, b)
+    pub const fn new(red: u8, green: u8, blue: u8) -> Self {
+        Self(red, green, blue)
     }
 
     /// Convert into `ratatui::style::Color::Rgb`.
@@ -31,16 +31,16 @@ impl RgbColor {
         }
         match hex.len() {
             6 => {
-                let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
-                let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
-                let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
-                Some(Self(r, g, b))
+                let red = u8::from_str_radix(hex.get(0..2)?, 16).ok()?;
+                let green = u8::from_str_radix(hex.get(2..4)?, 16).ok()?;
+                let blue = u8::from_str_radix(hex.get(4..6)?, 16).ok()?;
+                Some(Self(red, green, blue))
             }
             3 => {
-                let r = u8::from_str_radix(&hex[0..1], 16).ok()?;
-                let g = u8::from_str_radix(&hex[1..2], 16).ok()?;
-                let b = u8::from_str_radix(&hex[2..3], 16).ok()?;
-                Some(Self(r * 17, g * 17, b * 17))
+                let red = u8::from_str_radix(hex.get(0..1)?, 16).ok()?;
+                let green = u8::from_str_radix(hex.get(1..2)?, 16).ok()?;
+                let blue = u8::from_str_radix(hex.get(2..3)?, 16).ok()?;
+                Some(Self(red * 17, green * 17, blue * 17))
             }
             _ => None,
         }
@@ -53,103 +53,125 @@ impl RgbColor {
 
     /// Linearly interpolate toward pure white (`#ffffff`) by `intensity` in `[0.0, 1.0]`,
     /// matching `towardWhite` in `pixel-logo.ts`.
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "interpolating u8 channels by a share in 0..=1 stays within 0..=255"
+    )]
     pub fn toward_white(self, intensity: f64) -> Self {
-        let t = intensity.clamp(0.0, 1.0);
-        let r = (f64::from(self.0) + (255.0 - f64::from(self.0)) * t).round() as u8;
-        let g = (f64::from(self.1) + (255.0 - f64::from(self.1)) * t).round() as u8;
-        let b = (f64::from(self.2) + (255.0 - f64::from(self.2)) * t).round() as u8;
-        Self(r, g, b)
+        let share = intensity.clamp(0.0, 1.0);
+        let red = (f64::from(self.0) + (255.0 - f64::from(self.0)) * share).round() as u8;
+        let green = (f64::from(self.1) + (255.0 - f64::from(self.1)) * share).round() as u8;
+        let blue = (f64::from(self.2) + (255.0 - f64::from(self.2)) * share).round() as u8;
+        Self(red, green, blue)
     }
 
     /// Linearly mix `self` toward `other` by `share` in `[0.0, 1.0]`, matching `mixHex` in `assistant.ts`.
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "interpolating u8 channels by a share in 0..=1 stays within 0..=255"
+    )]
     pub fn mix(self, other: Self, share: f64) -> Self {
-        let t = share.clamp(0.0, 1.0);
-        let r = (f64::from(self.0) + (f64::from(other.0) - f64::from(self.0)) * t).round() as u8;
-        let g = (f64::from(self.1) + (f64::from(other.1) - f64::from(self.1)) * t).round() as u8;
-        let b = (f64::from(self.2) + (f64::from(other.2) - f64::from(self.2)) * t).round() as u8;
-        Self(r, g, b)
+        let ratio = share.clamp(0.0, 1.0);
+        let red =
+            (f64::from(self.0) + (f64::from(other.0) - f64::from(self.0)) * ratio).round() as u8;
+        let green =
+            (f64::from(self.1) + (f64::from(other.1) - f64::from(self.1)) * ratio).round() as u8;
+        let blue =
+            (f64::from(self.2) + (f64::from(other.2) - f64::from(self.2)) * ratio).round() as u8;
+        Self(red, green, blue)
     }
 
     /// Dim saturation/value in HSV space (`s *= s_scale`, `v *= v_scale`), matching `adjustHsv` in `top.ts`.
     pub fn dim_hsv(self, s_scale: f64, v_scale: f64) -> Self {
-        let r = f64::from(self.0) / 255.0;
-        let g = f64::from(self.1) / 255.0;
-        let b = f64::from(self.2) / 255.0;
-        let max = r.max(g).max(b);
-        let min = r.min(g).min(b);
+        let red = f64::from(self.0) / 255.0;
+        let green = f64::from(self.1) / 255.0;
+        let blue = f64::from(self.2) / 255.0;
+        let max = red.max(green).max(blue);
+        let min = red.min(green).min(blue);
         let delta = max - min;
 
-        let h = if delta <= f64::EPSILON {
+        let hue = if delta <= f64::EPSILON {
             0.0
-        } else if (max - r).abs() <= f64::EPSILON {
-            60.0 * (((g - b) / delta).rem_euclid(6.0))
-        } else if (max - g).abs() <= f64::EPSILON {
-            60.0 * (((b - r) / delta) + 2.0)
+        } else if (max - red).abs() <= f64::EPSILON {
+            60.0 * (((green - blue) / delta).rem_euclid(6.0))
+        } else if (max - green).abs() <= f64::EPSILON {
+            60.0 * (((blue - red) / delta) + 2.0)
         } else {
-            60.0 * (((r - g) / delta) + 4.0)
+            60.0 * (((red - green) / delta) + 4.0)
         };
-        let s = if max <= f64::EPSILON {
+        let saturation = if max <= f64::EPSILON {
             0.0
         } else {
             delta / max
         };
-        let v = max;
 
-        let s2 = (s * s_scale).clamp(0.0, 1.0);
-        let v2 = (v * v_scale).clamp(0.0, 1.0);
-        Self::from_hsv(h, s2, v2)
+        let dim_saturation = (saturation * s_scale).clamp(0.0, 1.0);
+        let dim_value = (max * v_scale).clamp(0.0, 1.0);
+        Self::from_hsv(hue, dim_saturation, dim_value)
     }
 
     /// Construct RGB from HSV (`h` in `[0, 360)`, `s` in `[0, 1]`, `v` in `[0, 1]`).
-    pub fn from_hsv(h: f64, s: f64, v: f64) -> Self {
-        let hue = h.rem_euclid(360.0);
-        let c = v * s;
-        let x = c * (1.0 - ((hue / 60.0).rem_euclid(2.0) - 1.0).abs());
-        let m = v - c;
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "each channel is clamped to 0..=255 before the cast"
+    )]
+    pub fn from_hsv(angle: f64, saturation: f64, value: f64) -> Self {
+        let hue = angle.rem_euclid(360.0);
+        let chroma = value * saturation;
+        let x = chroma * (1.0 - ((hue / 60.0).rem_euclid(2.0) - 1.0).abs());
+        let floor = value - chroma;
         let (r1, g1, b1) = if hue < 60.0 {
-            (c, x, 0.0)
+            (chroma, x, 0.0)
         } else if hue < 120.0 {
-            (x, c, 0.0)
+            (x, chroma, 0.0)
         } else if hue < 180.0 {
-            (0.0, c, x)
+            (0.0, chroma, x)
         } else if hue < 240.0 {
-            (0.0, x, c)
+            (0.0, x, chroma)
         } else if hue < 300.0 {
-            (x, 0.0, c)
+            (x, 0.0, chroma)
         } else {
-            (c, 0.0, x)
+            (chroma, 0.0, x)
         };
         Self(
-            ((r1 + m) * 255.0).round().clamp(0.0, 255.0) as u8,
-            ((g1 + m) * 255.0).round().clamp(0.0, 255.0) as u8,
-            ((b1 + m) * 255.0).round().clamp(0.0, 255.0) as u8,
+            ((r1 + floor) * 255.0).round().clamp(0.0, 255.0) as u8,
+            ((g1 + floor) * 255.0).round().clamp(0.0, 255.0) as u8,
+            ((b1 + floor) * 255.0).round().clamp(0.0, 255.0) as u8,
         )
     }
 
     /// Construct RGB from HSL (`h` in `[0, 360)`, `s` in `[0, 1]`, `l` in `[0, 1]`),
     /// used for the rainbow `NEW!` badge in `welcome.ts`.
-    pub fn from_hsl(h: f64, s: f64, l: f64) -> Self {
-        let hue = h.rem_euclid(360.0);
-        let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
-        let x = c * (1.0 - ((hue / 60.0).rem_euclid(2.0) - 1.0).abs());
-        let m = l - c / 2.0;
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "each channel is clamped to 0..=255 before the cast"
+    )]
+    pub fn from_hsl(angle: f64, saturation: f64, lightness: f64) -> Self {
+        let hue = angle.rem_euclid(360.0);
+        let chroma = (1.0 - (2.0 * lightness - 1.0).abs()) * saturation;
+        let x = chroma * (1.0 - ((hue / 60.0).rem_euclid(2.0) - 1.0).abs());
+        let floor = lightness - chroma / 2.0;
         let (r1, g1, b1) = if hue < 60.0 {
-            (c, x, 0.0)
+            (chroma, x, 0.0)
         } else if hue < 120.0 {
-            (x, c, 0.0)
+            (x, chroma, 0.0)
         } else if hue < 180.0 {
-            (0.0, c, x)
+            (0.0, chroma, x)
         } else if hue < 240.0 {
-            (0.0, x, c)
+            (0.0, x, chroma)
         } else if hue < 300.0 {
-            (x, 0.0, c)
+            (x, 0.0, chroma)
         } else {
-            (c, 0.0, x)
+            (chroma, 0.0, x)
         };
         Self(
-            ((r1 + m) * 255.0).round().clamp(0.0, 255.0) as u8,
-            ((g1 + m) * 255.0).round().clamp(0.0, 255.0) as u8,
-            ((b1 + m) * 255.0).round().clamp(0.0, 255.0) as u8,
+            ((r1 + floor) * 255.0).round().clamp(0.0, 255.0) as u8,
+            ((g1 + floor) * 255.0).round().clamp(0.0, 255.0) as u8,
+            ((b1 + floor) * 255.0).round().clamp(0.0, 255.0) as u8,
         )
     }
 }
@@ -178,14 +200,14 @@ pub const fn xterm_256_to_rgb(idx: u8) -> RgbColor {
             let ri = n / 36;
             let gi = (n / 6) % 6;
             let bi = n % 6;
-            let r = if ri == 0 { 0 } else { 55 + 40 * ri };
-            let g = if gi == 0 { 0 } else { 55 + 40 * gi };
-            let b = if bi == 0 { 0 } else { 55 + 40 * bi };
-            RgbColor::new(r, g, b)
+            let red = if ri == 0 { 0 } else { 55 + 40 * ri };
+            let green = if gi == 0 { 0 } else { 55 + 40 * gi };
+            let blue = if bi == 0 { 0 } else { 55 + 40 * bi };
+            RgbColor::new(red, green, blue)
         }
         232..=255 => {
-            let v = 8 + 10 * (idx - 232);
-            RgbColor::new(v, v, v)
+            let gray = 8 + 10 * (idx - 232);
+            RgbColor::new(gray, gray, gray)
         }
     }
 }
@@ -388,6 +410,10 @@ impl SymbolTable {
     }
 
     /// Status spinner glyph at `now_ms`.
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "idx is reduced modulo the non-empty slice length"
+    )]
     pub fn spinner_at(&self, now_ms: u64) -> &'static str {
         if self.status_spinners.is_empty() {
             self.status_running
@@ -398,6 +424,10 @@ impl SymbolTable {
     }
 
     /// Thinking pulse glyph (`✻`/`✼`/`❉`/`❊`/`✺`/`✹`/`✸`/`✶`) at `now_ms`.
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "idx is reduced modulo the non-empty slice length"
+    )]
     pub fn pulse_at(&self, now_ms: u64) -> &'static str {
         if self.pulse_frames.is_empty() {
             "*"
@@ -1006,7 +1036,8 @@ impl OmsTheme {
 
     /// Parse an upstream `oh-my-soup` theme JSON file (`dark.json`, `light.json`, or custom user theme).
     pub fn from_json_str(raw: &str) -> Result<Self, ThemeError> {
-        let root: Value = serde_json::from_str(raw).map_err(|e| ThemeError::Json(e.to_string()))?;
+        let root: Value =
+            serde_json::from_str(raw).map_err(|error| ThemeError::Json(error.to_string()))?;
         let obj = root
             .as_object()
             .ok_or_else(|| ThemeError::Json("root value must be a JSON object".to_owned()))?;
@@ -1019,25 +1050,33 @@ impl OmsTheme {
 
         let mut vars: BTreeMap<String, RgbColor> = BTreeMap::new();
         if let Some(vars_obj) = obj.get("vars").and_then(Value::as_object) {
-            for (k, v) in vars_obj {
-                let rgb =
-                    resolve_raw_color(k, v, &BTreeMap::new(), RgbColor::new(0xd4, 0xd4, 0xd4))?;
-                vars.insert(k.clone(), rgb);
+            for (key, value) in vars_obj {
+                let rgb = resolve_raw_color(
+                    key,
+                    value,
+                    &BTreeMap::new(),
+                    RgbColor::new(0xd4, 0xd4, 0xd4),
+                )?;
+                vars.insert(key.clone(), rgb);
             }
         }
 
         let base = Self::dark();
         let term_obj = obj.get("terminal").and_then(Value::as_object);
-        let terminal_bg = match term_obj.and_then(|t| t.get("background")) {
-            Some(v) => resolve_raw_color("terminal.background", v, &vars, base.terminal_bg)?,
+        let terminal_bg = match term_obj.and_then(|terminal| terminal.get("background")) {
+            Some(value) => {
+                resolve_raw_color("terminal.background", value, &vars, base.terminal_bg)?
+            }
             None => base.terminal_bg,
         };
-        let terminal_fg = match term_obj.and_then(|t| t.get("foreground")) {
-            Some(v) => resolve_raw_color("terminal.foreground", v, &vars, base.terminal_fg)?,
+        let foreground_rgb = match term_obj.and_then(|terminal| terminal.get("foreground")) {
+            Some(value) => {
+                resolve_raw_color("terminal.foreground", value, &vars, base.terminal_fg)?
+            }
             None => base.terminal_fg,
         };
-        let terminal_widget = match term_obj.and_then(|t| t.get("widget")) {
-            Some(v) => resolve_raw_color("terminal.widget", v, &vars, terminal_bg)?,
+        let terminal_widget = match term_obj.and_then(|terminal| terminal.get("widget")) {
+            Some(value) => resolve_raw_color("terminal.widget", value, &vars, terminal_bg)?,
             None => terminal_bg,
         };
 
@@ -1047,14 +1086,14 @@ impl OmsTheme {
             .ok_or_else(|| ThemeError::MissingField("colors".to_owned()))?;
 
         let req = |key: &str| -> Result<RgbColor, ThemeError> {
-            let v = colors
+            let value = colors
                 .get(key)
                 .ok_or_else(|| ThemeError::MissingField(format!("colors.{key}")))?;
-            resolve_raw_color(key, v, &vars, terminal_fg)
+            resolve_raw_color(key, value, &vars, foreground_rgb)
         };
         let opt = |key: &str, fallback: RgbColor| -> Result<RgbColor, ThemeError> {
             match colors.get(key) {
-                Some(v) => resolve_raw_color(key, v, &vars, fallback),
+                Some(value) => resolve_raw_color(key, value, &vars, fallback),
                 None => Ok(fallback),
             }
         };
@@ -1064,7 +1103,7 @@ impl OmsTheme {
         let symbol_preset = obj
             .get("symbols")
             .and_then(Value::as_object)
-            .and_then(|s| s.get("preset"))
+            .and_then(|symbols| symbols.get("preset"))
             .and_then(Value::as_str)
             .and_then(SymbolPreset::parse)
             .unwrap_or(SymbolPreset::Unicode);
@@ -1073,7 +1112,7 @@ impl OmsTheme {
             name,
             symbol_preset,
             terminal_bg,
-            terminal_fg,
+            terminal_fg: foreground_rgb,
             terminal_widget,
             accent,
             border: req("border")?,
@@ -1084,11 +1123,11 @@ impl OmsTheme {
             warning: req("warning")?,
             muted: req("muted")?,
             dim: req("dim")?,
-            text: opt("text", terminal_fg)?,
+            text: opt("text", foreground_rgb)?,
             thinking_text: req("thinkingText")?,
             selected_bg: req("selectedBg")?,
             user_message_bg: req("userMessageBg")?,
-            user_message_text: opt("userMessageText", terminal_fg)?,
+            user_message_text: opt("userMessageText", foreground_rgb)?,
             custom_message_bg: req("customMessageBg")?,
             custom_message_label: req("customMessageLabel")?,
             tool_pending_bg: req("toolPendingBg")?,
@@ -1154,8 +1193,8 @@ fn resolve_raw_color(
     empty_fallback: RgbColor,
 ) -> Result<RgbColor, ThemeError> {
     match val {
-        Value::String(s) => {
-            let trimmed = s.trim();
+        Value::String(text) => {
+            let trimmed = text.trim();
             if trimmed.is_empty() {
                 return Ok(empty_fallback);
             }
@@ -1164,16 +1203,16 @@ fn resolve_raw_color(
             }
             RgbColor::from_hex(trimmed).ok_or_else(|| ThemeError::InvalidColor {
                 key: key.to_owned(),
-                value: s.clone(),
+                value: text.clone(),
             })
         }
-        Value::Number(n) => {
-            let idx = n
+        Value::Number(number) => {
+            let idx = number
                 .as_u64()
-                .and_then(|u| u8::try_from(u).ok())
+                .and_then(|wide| u8::try_from(wide).ok())
                 .ok_or_else(|| ThemeError::InvalidColor {
                     key: key.to_owned(),
-                    value: n.to_string(),
+                    value: number.to_string(),
                 })?;
             Ok(xterm_256_to_rgb(idx))
         }

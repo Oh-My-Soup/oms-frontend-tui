@@ -133,7 +133,7 @@ impl TrustedApprovalDriver {
         loop {
             match self.lifecycle_rx.recv().await {
                 Some(ApprovalLifecycleEvent::Requested(req)) => return Some(req),
-                Some(ApprovalLifecycleEvent::Dismissed { .. }) => continue,
+                Some(ApprovalLifecycleEvent::Dismissed { .. }) => {}
                 None => return None,
             }
         }
@@ -145,7 +145,7 @@ impl TrustedApprovalDriver {
         loop {
             match self.lifecycle_rx.try_recv() {
                 Ok(ApprovalLifecycleEvent::Requested(req)) => return Some(req),
-                Ok(ApprovalLifecycleEvent::Dismissed { .. }) => continue,
+                Ok(ApprovalLifecycleEvent::Dismissed { .. }) => {}
                 Err(_) => return None,
             }
         }
@@ -266,6 +266,10 @@ impl<'a> ApprovalLifecycleGuard<'a> {
 
     fn dismiss(mut self, reason: ApprovalDismissReason) {
         self.disarmed = true;
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "send fails only once the presenter is gone, leaving no prompt to dismiss"
+        )]
         let _ = self.tx.send(ApprovalLifecycleEvent::Dismissed {
             approval_id: std::mem::take(&mut self.approval_id),
             reason,
@@ -276,6 +280,10 @@ impl<'a> ApprovalLifecycleGuard<'a> {
 impl Drop for ApprovalLifecycleGuard<'_> {
     fn drop(&mut self) {
         if !self.disarmed {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "send fails only once the presenter is gone, leaving no prompt to dismiss"
+            )]
             let _ = self.tx.send(ApprovalLifecycleEvent::Dismissed {
                 approval_id: std::mem::take(&mut self.approval_id),
                 reason: ApprovalDismissReason::Cancelled,
@@ -378,9 +386,12 @@ impl TrustedApprovalChannel for TrustedTuiApprovalChannel {
     }
 }
 
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "milliseconds since the Unix epoch fit in u64 for about 584 million years"
+)]
 fn now_unix_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
+        .map_or(0, |elapsed| elapsed.as_millis() as u64)
 }

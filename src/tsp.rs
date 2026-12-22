@@ -179,8 +179,8 @@ pub fn sanitize_terminal_text(input: &str) -> String {
                     // CSI: ESC [ ... <final 0x40..=0x7e>
                     Some('[') => {
                         chars.next();
-                        for c in chars.by_ref() {
-                            if ('@'..='~').contains(&c) {
+                        for scalar in chars.by_ref() {
+                            if ('@'..='~').contains(&scalar) {
                                 break;
                             }
                         }
@@ -204,8 +204,8 @@ pub fn sanitize_terminal_text(input: &str) -> String {
             }
             // C1 8-bit CSI (`0x9b`)
             '\u{009B}' => {
-                for c in chars.by_ref() {
-                    if ('@'..='~').contains(&c) {
+                for scalar in chars.by_ref() {
+                    if ('@'..='~').contains(&scalar) {
                         break;
                     }
                 }
@@ -218,9 +218,9 @@ pub fn sanitize_terminal_text(input: &str) -> String {
             // Safe whitespace
             '\n' | '\t' => out.push(ch),
             // Drop Unicode bidirectional override/isolate/mark controls
-            c if is_bidi_control(c) => {}
+            control if is_bidi_control(control) => {}
             // Drop remaining C0 controls (`0x00..=0x1f`), DEL (`0x7f`), and C1 controls (`0x80..=0x9f`)
-            c if c.is_control() => {}
+            control if control.is_control() => {}
             // Safe Unicode scalar
             other => out.push(other),
         }
@@ -230,9 +230,9 @@ pub fn sanitize_terminal_text(input: &str) -> String {
 }
 
 #[inline]
-fn is_bidi_control(c: char) -> bool {
+fn is_bidi_control(scalar: char) -> bool {
     matches!(
-        c,
+        scalar,
         '\u{202A}'..='\u{202E}'
             | '\u{2066}'..='\u{2069}'
             | '\u{200E}'
@@ -245,15 +245,15 @@ fn consume_string_sequence<I: Iterator<Item = char>>(
     chars: &mut std::iter::Peekable<I>,
     allow_bel: bool,
 ) {
-    while let Some(c) = chars.next() {
-        if allow_bel && c == '\x07' {
+    while let Some(scalar) = chars.next() {
+        if allow_bel && scalar == '\x07' {
             break;
         }
-        if c == '\u{009C}' {
+        if scalar == '\u{009C}' {
             // C1 String Terminator
             break;
         }
-        if c == '\x1b' && chars.peek() == Some(&'\\') {
+        if scalar == '\x1b' && chars.peek() == Some(&'\\') {
             chars.next();
             break;
         }
@@ -265,23 +265,23 @@ fn consume_string_sequence<I: Iterator<Item = char>>(
 pub fn sanitize_json_value(value: &Value) -> Value {
     match value {
         Value::Null | Value::Bool(_) | Value::Number(_) => value.clone(),
-        Value::String(s) => Value::String(sanitize_terminal_text(s)),
+        Value::String(text) => Value::String(sanitize_terminal_text(text)),
         Value::Array(arr) => Value::Array(arr.iter().map(sanitize_json_value).collect()),
         Value::Object(map) => {
             let mut clean = Map::with_capacity(map.len());
-            for (k, v) in map {
-                clean.insert(sanitize_terminal_text(k), sanitize_json_value(v));
+            for (key, entry) in map {
+                clean.insert(sanitize_terminal_text(key), sanitize_json_value(entry));
             }
             Value::Object(clean)
         }
     }
 }
 
-fn contains_unsafe_raw_control(s: &str) -> bool {
-    s.chars().any(|c| {
-        matches!(c, '\x1b' | '\x07' | '\x00' | '\x7f')
-            || ('\u{0080}'..='\u{009F}').contains(&c)
-            || (c.is_control() && c != '\n' && c != '\t' && c != '\r')
+fn contains_unsafe_raw_control(text: &str) -> bool {
+    text.chars().any(|scalar| {
+        matches!(scalar, '\x1b' | '\x07' | '\x00' | '\x7f')
+            || ('\u{0080}'..='\u{009F}').contains(&scalar)
+            || (scalar.is_control() && scalar != '\n' && scalar != '\t' && scalar != '\r')
     })
 }
 
@@ -318,7 +318,8 @@ pub fn encode_tsp_frame_with_limit(
         seq: frame.seq,
         payload: sanitized_payload,
     };
-    let json_body = serde_json::to_string(&envelope).map_err(|e| TspError::Json(e.to_string()))?;
+    let json_body =
+        serde_json::to_string(&envelope).map_err(|error| TspError::Json(error.to_string()))?;
 
     if json_body.len() > max_body_bytes {
         return Err(TspError::PayloadTooLarge {
@@ -379,17 +380,17 @@ pub fn decode_tsp_frame_with_limit(raw: &str, max_body_bytes: usize) -> Result<T
     }
 
     let raw_val: Value =
-        serde_json::from_str(json_raw).map_err(|e| TspError::Json(e.to_string()))?;
+        serde_json::from_str(json_raw).map_err(|error| TspError::Json(error.to_string()))?;
     let clean_val = sanitize_json_value(&raw_val);
 
     if let Some(obj) = clean_val.as_object() {
         if obj.contains_key("payload")
             && obj
                 .keys()
-                .all(|k| matches!(k.as_str(), "region" | "seq" | "payload"))
+                .all(|key| matches!(key.as_str(), "region" | "seq" | "payload"))
         {
-            let env: WireFrameEnvelope =
-                serde_json::from_value(clean_val).map_err(|e| TspError::Json(e.to_string()))?;
+            let env: WireFrameEnvelope = serde_json::from_value(clean_val)
+                .map_err(|error| TspError::Json(error.to_string()))?;
             return Ok(TspFrame {
                 verb,
                 region: env.region,
@@ -401,7 +402,7 @@ pub fn decode_tsp_frame_with_limit(raw: &str, max_body_bytes: usize) -> Result<T
 
     let region = clean_val
         .get("region")
-        .and_then(|v| serde_json::from_value::<SurfaceRegion>(v.clone()).ok());
+        .and_then(|field| serde_json::from_value::<SurfaceRegion>(field.clone()).ok());
     let seq = clean_val.get("seq").and_then(Value::as_u64);
     Ok(TspFrame {
         verb,
@@ -452,6 +453,10 @@ impl TspFrameDecoder {
     }
 
     /// Push incoming UTF-8 stream text and extract all complete TSP frames.
+    #[expect(
+        clippy::string_slice,
+        reason = "every bound is the length of an ASCII delimiter the buffer starts with, or comes from find on the same string, so it is a char boundary"
+    )]
     pub fn push(&mut self, chunk: &str) -> Result<Vec<TspFrame>, TspError> {
         let projected_len = self.buffer.len().saturating_add(chunk.len());
         if projected_len > self.max_buffer_bytes {
@@ -617,6 +622,10 @@ impl CreditGate {
     /// - Returns `Some(stamped_frame)` immediately if a credit is available and no older frames wait.
     /// - Otherwise buffers the frame in the bounded pending queue (evicting the oldest pending
     ///   frame on saturation so memory cannot grow unboundedly) and returns `None`.
+    #[expect(
+        clippy::unreachable,
+        reason = "a credit is available, so try_emit fails only after u64::MAX sequence numbers"
+    )]
     pub fn submit(&mut self, frame: TspFrame) -> Option<TspFrame> {
         if self.pending.is_empty() && self.available > 0 {
             if let Ok(stamped) = self.try_emit(frame) {
@@ -635,8 +644,10 @@ impl CreditGate {
     /// Process a terminal `ack` event for `ack_seq`, replenishing credits and draining sendable frames.
     pub fn on_ack(&mut self, ack_seq: u64) -> Vec<TspFrame> {
         if ack_seq > self.last_acked_seq {
-            let newly_acked = (ack_seq - self.last_acked_seq) as usize;
-            let released = newly_acked.min(self.in_flight);
+            let released = usize::try_from(ack_seq - self.last_acked_seq)
+                .map_or(self.in_flight, |newly_acked| {
+                    newly_acked.min(self.in_flight)
+                });
             self.last_acked_seq = ack_seq;
             self.in_flight = self.in_flight.saturating_sub(released);
             self.available = (self.available + released).min(self.max_credits);
