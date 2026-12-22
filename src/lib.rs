@@ -6,7 +6,7 @@
 //! - [`theme`]: Authentic `oh-my-soup` Theme (`dark`, `light`, `alabaster`, `amethyst`, custom JSON)
 //!   & Symbol Preset Engine (`unicode`, `nerd`, `ascii`).
 //! - [`welcome`]: 24×20 half-block pixel soup bowl + `oms` wordmark + 3s diagonal highlight sweep + `tips.txt`.
-//! - [`status_bar`] & [`composer`]: Powerline top-border status bar, embedded context gauge,
+//! - [`status_bar`], [`composer`] & [`slash`]: Powerline top-border status bar, embedded context gauge,
 //!   all 8 built-in composer shapes (`box`, `band`, `claude`, `pi`, `borderless`, `rule`, `field`, `rail`),
 //!   dynamic `!`/`$`/`/btw` mode border coloring, and `/` slash-command completion popup.
 //! - [`app`] & [`render`]: Reactive [`TuiAppState`] + `ratatui` `AppFrame` renderer (`#221d1a` user bubbles,
@@ -22,8 +22,10 @@ pub mod app;
 pub mod approval;
 pub mod composer;
 pub mod render;
+pub mod slash;
 pub mod status_bar;
 pub mod terminal_loop;
+mod text_layout;
 pub mod theme;
 pub mod tsp;
 pub mod welcome;
@@ -39,14 +41,14 @@ pub use approval::{
     UntrustedFrontendUiHandle, UntrustedUiEvent,
 };
 pub use composer::{
-    BUILTIN_SLASH_COMMANDS, ComposerEditor, ComposerInputMode, ComposerShapeId, PopupEntry,
-    RenderedComposer, SlashCommandSpec, composer_border_color, render_composer,
-    render_composer_in_height, render_slash_popup,
+    ComposerEditor, ComposerInputMode, ComposerShapeId, RenderedComposer, composer_border_color,
+    render_composer, render_composer_in_height, render_slash_popup,
 };
 pub use render::{
     COLLAPSED_TOOL_BODY_LIMIT, buffer_to_string, render_frame, render_oh_my_soup_frame,
     render_oh_my_soup_to_test_buffer, render_to_test_buffer,
 };
+pub use slash::{BUILTIN_SLASH_COMMANDS, PopupEntry, SlashCommandSpec};
 pub use status_bar::{
     RenderedStatus, StatusAttachment, StatusBarInput, format_context_window, format_workspace_cwd,
     render_context_gauge_spans, render_status_bar,

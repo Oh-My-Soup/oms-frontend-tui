@@ -8,7 +8,7 @@ use ratatui::{
 use unicode_width::UnicodeWidthStr;
 
 use crate::{
-    render::clip_to_cols,
+    text_layout::clip_to_cols,
     theme::{OmsTheme, RgbColor, SymbolTable, ThinkingEffort},
     tsp::sanitize_terminal_text,
 };

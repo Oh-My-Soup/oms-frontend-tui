@@ -699,6 +699,18 @@ pub struct OmsTheme {
     pub logo: SoupLogoPalette,
 }
 
+/// Names and descriptions of the built-in themes, in the order in which `/theme` cycles through
+/// them.
+pub(crate) const BUILTIN_THEMES: [(&str, &str); 4] = [
+    ("dark", "Default oh-my-soup dark palette (#18181e)"),
+    ("light", "Clean high-contrast daylight palette (#f8f8f8)"),
+    (
+        "alabaster",
+        "Warm chiseled alabaster paper palette (#fdfcfb)",
+    ),
+    ("amethyst", "Deep violet crystal cave palette (#140f18)"),
+];
+
 impl Default for OmsTheme {
     fn default() -> Self {
         Self::dark()
