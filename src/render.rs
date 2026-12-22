@@ -20,18 +20,27 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 use crate::{
-    app::{ApprovalModalSelection, NoticeLevel, ToolExecutionView, TranscriptEntry, TuiAppState},
+    app::{
+        ApprovalModalSelection, ApprovalModalState, NoticeLevel, ToolExecutionView,
+        TranscriptEntry, TuiAppState,
+    },
     composer::{
         composer_border_color, render_composer, render_composer_in_height, render_slash_popup,
     },
     status_bar::{StatusBarInput, format_context_window},
     theme::OmsTheme,
-    tsp::sanitize_terminal_text,
+    tsp::{sanitize_approval_text, sanitize_terminal_text},
     welcome::{WelcomeCardSpec, render_welcome_card},
 };
 
 /// Maximum tool body lines shown when collapsed (`Ctrl+O` expands all lines).
 pub const COLLAPSED_TOOL_BODY_LIMIT: usize = 6;
+
+/// Rows the approval dialog may take even when that hides the composer.
+const APPROVAL_MIN_ROWS: usize = 8;
+
+/// Most rows a long draft can keep from the approval dialog. The composer takes no input then.
+const APPROVAL_COMPOSER_ROWS: usize = 4;
 
 /// Render [`TuiAppState`] onto a `ratatui::Frame`.
 ///
@@ -113,7 +122,6 @@ pub fn render_oh_my_soup_frame(frame: &mut Frame<'_>, state: &TuiAppState) {
         // physical keyboard shortcuts (`y`/`s`/`n`/`Enter`/`Esc`), reserve dock
         // height BEFORE allocating composer rows so tiny terminals (e.g. 4x4)
         // never hide the active approval prompt behind the composer or slash popup.
-        let min_reserved = total_height.min(3);
         let composer_want = render_composer(
             &theme,
             state.chrome.composer_shape,
@@ -124,9 +132,8 @@ pub fn render_oh_my_soup_frame(frame: &mut Frame<'_>, state: &TuiAppState) {
         .lines
         .len();
         let dock_budget = total_height
-            .saturating_sub(composer_want)
-            .max(min_reserved)
-            .min(total_height);
+            .saturating_sub(composer_want.min(APPROVAL_COMPOSER_ROWS))
+            .max(total_height.min(APPROVAL_MIN_ROWS));
         let dock_lines = render_dock_approval_dialog(&theme, state, width, dock_budget);
         let dock_h = dock_lines.len().min(total_height);
         let composer_budget = total_height.saturating_sub(dock_h);
@@ -1422,7 +1429,8 @@ fn render_dock_working_row(
 /// Render the dock `ApprovalDialog` rounded card (`styles/panels/approval-dialog.ts` + `common.ts`).
 ///
 /// Always renders a visible, actionable approval prompt even on ultra-small terminals (e.g. `4×4`)
-/// so active `R16` approval keybindings are never hidden from the operator.
+/// so active `R16` approval keybindings are never hidden from the operator. Request text that does
+/// not fit is replaced by a count of the hidden lines, and `Page Up` / `Page Down` scroll it.
 fn render_dock_approval_dialog(
     theme: &OmsTheme,
     state: &TuiAppState,
@@ -1455,22 +1463,43 @@ fn render_dock_approval_dialog(
         .fg(theme.error.to_ratatui())
         .bg(term_bg)
         .add_modifier(Modifier::BOLD);
+    let hidden_style = Style::default().fg(theme.warning.to_ratatui()).bg(term_bg);
 
     let req = &modal.request;
     let clean_tool = sanitize_terminal_text(&req.binding.tool_id);
     let clean_id = sanitize_terminal_text(&req.approval_id);
-    let clean_summary = sanitize_terminal_text(&req.summary);
 
     // Ultra-narrow fallback (`width < 12`, e.g. `4×4` terminal)
     if width < 12 {
-        let mut compact = Vec::new();
-        let header = clip_to_cols(&format!("APPR {clean_tool}"), width);
-        compact.push(Line::from(Span::styled(header, title_style)));
+        let text = approval_text_rows(&req.summary, width);
+        let body = max_height.saturating_sub(3);
+        let overflow = text.len() > body;
+        let visible = body.saturating_sub(usize::from(overflow));
+        let hidden = text.len().saturating_sub(visible);
 
-        if max_height >= 4 {
+        let mut compact = Vec::new();
+        let header = if body == 0 {
+            format!("APPR +{hidden}")
+        } else {
+            format!("APPR {clean_tool}")
+        };
+        compact.push(Line::from(Span::styled(
+            clip_to_cols(&header, width),
+            title_style,
+        )));
+        compact.extend(
+            visible_approval_rows(state, modal, &text, visible)
+                .map(|row| Line::from(Span::styled(clip_to_cols(row, width), text_style))),
+        );
+        if overflow && body > 0 {
+            // A clipped number would be wrong, so fall back to a shorter label instead.
+            let label = [format!("+{hidden} pgdn"), format!("+{hidden}")]
+                .into_iter()
+                .find(|label| UnicodeWidthStr::width(label.as_str()) <= width)
+                .unwrap_or_else(|| "+…".to_owned());
             compact.push(Line::from(Span::styled(
-                clip_to_cols(&clean_tool, width),
-                text_style,
+                clip_to_cols(&label, width),
+                hidden_style,
             )));
         }
         if max_height >= 3 {
@@ -1490,17 +1519,32 @@ fn render_dock_approval_dialog(
                 dim_style,
             )));
         }
-        compact.truncate(max_height);
         return compact;
     }
 
     let inner = width.saturating_sub(4).max(1);
+    let text = approval_text_rows(&req.summary, inner);
+
+    // The full dialog has nine rows around the text. When that leaves only a few rows for text
+    // that does not fit, the compact dialog shows more of it.
+    let full_text_rows = max_height.saturating_sub(9);
+    let show_full = max_height >= 10 && (text.len() <= full_text_rows || full_text_rows >= 5);
 
     // Top border: `╭─── 🛡 Approve <tool_id> (<approval_id>) ──────╮`
     let lead = format!("{}{}", box_g.top_left, box_g.horizontal.repeat(3));
     let lead_w = UnicodeWidthStr::width(lead.as_str());
     let right_w = UnicodeWidthStr::width(box_g.top_right);
-    let title_raw = format!(" {} Approve {} ({}) ", sym.shield, clean_tool, clean_id);
+    let title_raw = if max_height <= 2 {
+        // No room for the text itself.
+        format!(
+            " {} {} · Approve {} ",
+            sym.shield,
+            hidden_lines_label(text.len()),
+            clean_tool
+        )
+    } else {
+        format!(" {} Approve {} ({}) ", sym.shield, clean_tool, clean_id)
+    };
     let title_clipped = clip_to_cols(&title_raw, width.saturating_sub(lead_w + right_w));
     let title_w = UnicodeWidthStr::width(title_clipped.as_str());
     let fill_top = width.saturating_sub(lead_w + title_w + right_w);
@@ -1525,11 +1569,37 @@ fn render_dock_approval_dialog(
         ])
     };
 
-    // Height-constrained compact fallback when terminal has fewer than 10 rows
-    if max_height < 10 {
-        let mut rows = vec![top_row];
-        if max_height >= 4 {
-            rows.push(boxed_row(&clean_summary, accent_style));
+    let scroll_row = |hidden: usize| -> Line<'static> {
+        boxed_row(
+            &format!("{} · pgup/pgdn scroll", hidden_lines_label(hidden)),
+            hidden_style,
+        )
+    };
+
+    // Height-constrained compact fallback
+    if !show_full {
+        let body = match max_height {
+            0..=2 => 0,
+            3 => 1,
+            more => more - 3,
+        };
+        let overflow = text.len() > body;
+        // With a single text row, the hidden line count goes into the key hint row instead.
+        let own_scroll_row = overflow && body > 1;
+        let visible = body - usize::from(own_scroll_row);
+        let hidden = text.len().saturating_sub(visible);
+
+        let mut rows = Vec::with_capacity(max_height);
+        // Three rows fit the text, the choice and the keys, but not the title.
+        if max_height != 3 {
+            rows.push(top_row);
+        }
+        rows.extend(
+            visible_approval_rows(state, modal, &text, visible)
+                .map(|row| boxed_row(row, accent_style)),
+        );
+        if own_scroll_row {
+            rows.push(scroll_row(hidden));
         }
         if max_height >= 2 {
             let (sel_label, sel_style) = match modal.selected {
@@ -1543,16 +1613,29 @@ fn render_dock_approval_dialog(
             ));
         }
         if max_height >= 3 {
-            rows.push(boxed_row("y approve · s scope · esc deny", dim_style));
+            rows.push(if overflow && !own_scroll_row {
+                boxed_row(
+                    &format!("{hidden} hidden · pgup/pgdn · y/s/esc"),
+                    hidden_style,
+                )
+            } else {
+                boxed_row("y approve · s scope · esc deny", dim_style)
+            });
         }
-        rows.truncate(max_height);
         return rows;
     }
 
     let mut rows = vec![top_row];
 
     // Accented summary & binding details
-    rows.push(boxed_row(&clean_summary, accent_style));
+    let overflow = text.len() > full_text_rows;
+    let visible = full_text_rows - usize::from(overflow);
+    rows.extend(
+        visible_approval_rows(state, modal, &text, visible).map(|row| boxed_row(row, accent_style)),
+    );
+    if overflow {
+        rows.push(scroll_row(text.len() - visible));
+    }
 
     let caps_summary = if req.requested_capabilities.is_empty() {
         "none".to_owned()
@@ -1628,6 +1711,56 @@ fn render_dock_approval_dialog(
     rows
 }
 
+/// Split approval request text into display rows, wrapping each line at `max_cols`.
+///
+/// Wrapped rows are indented, because a row that starts in the first column would look like
+/// another argument.
+fn approval_text_rows(text: &str, max_cols: usize) -> Vec<String> {
+    const INDENT: &str = "    ";
+    let clean = sanitize_approval_text(text).replace('\t', INDENT);
+    let mut rows = Vec::new();
+    for line in clean.lines() {
+        let full_width = wrap_plain_text(line, max_cols);
+        if full_width.len() == 1 || max_cols < 3 * INDENT.len() {
+            rows.extend(full_width);
+            continue;
+        }
+        let indented = wrap_plain_text(line, max_cols - INDENT.len());
+        rows.extend(indented.into_iter().enumerate().map(|(index, row)| {
+            if index == 0 {
+                row
+            } else {
+                format!("{INDENT}{row}")
+            }
+        }));
+    }
+    rows
+}
+
+/// Select the approval text rows to draw in `visible` rows, and record the layout for scrolling.
+fn visible_approval_rows<'a>(
+    state: &TuiAppState,
+    modal: &ApprovalModalState,
+    text: &'a [String],
+    visible: usize,
+) -> impl Iterator<Item = &'a str> {
+    let max_scroll = if visible == 0 {
+        0
+    } else {
+        text.len().saturating_sub(visible)
+    };
+    state.record_approval_layout(max_scroll, visible);
+    text.iter()
+        .skip(modal.scroll.min(max_scroll))
+        .take(visible)
+        .map(String::as_str)
+}
+
+fn hidden_lines_label(hidden: usize) -> String {
+    let noun = if hidden == 1 { "line" } else { "lines" };
+    format!("{hidden} {noun} hidden")
+}
+
 fn wrap_plain_text(line: &str, max_cols: usize) -> Vec<String> {
     let limit = max_cols.max(1);
     if line.is_empty() {
@@ -1650,7 +1783,7 @@ fn wrap_plain_text(line: &str, max_cols: usize) -> Vec<String> {
     rows
 }
 
-fn clip_to_cols(text: &str, max_cols: usize) -> String {
+pub(crate) fn clip_to_cols(text: &str, max_cols: usize) -> String {
     let mut out = String::new();
     let mut used = 0usize;
     for grapheme in text.graphemes(true) {
@@ -1873,50 +2006,96 @@ fn render_phase2_approval_modal(frame: &mut Frame<'_>, area: Rect, state: &TuiAp
         }
     };
 
-    let lines = vec![
-        Line::from(Span::styled(
-            format!(
-                "Approval ID: {} | Severity: {:?}",
-                sanitize_terminal_text(&req.approval_id),
-                req.severity
-            ),
-            Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD),
-        )),
-        Line::from(format!(
-            "Tool: {} | {}",
-            sanitize_terminal_text(&req.binding.tool_id),
-            sanitize_terminal_text(&req.summary)
-        )),
-        Line::from(format!(
-            "Epochs: lease={} policy={} cap={}",
+    let inner_width = usize::from(area.width.saturating_sub(2));
+    let inner_height = usize::from(area.height.saturating_sub(2));
+
+    // Every row is wrapped here, so the choices can be kept visible below text of any length.
+    let mut choice_rows: Vec<Line<'static>> = Vec::new();
+    let mut choice_spans: Vec<Span<'static>> = Vec::new();
+    let mut used = 0usize;
+    for marker in [
+        selected_marker(ApprovalModalSelection::ApproveOnce, "y: Approve Once"),
+        selected_marker(ApprovalModalSelection::ApproveForScope, "s: Approve Scope"),
+        selected_marker(ApprovalModalSelection::Deny, "n: Deny"),
+    ] {
+        let marker_width = marker.width();
+        if used > 0 && used + 2 + marker_width > inner_width {
+            choice_rows.push(Line::from(std::mem::take(&mut choice_spans)));
+            used = 0;
+        }
+        if used > 0 {
+            choice_spans.push(Span::raw("  "));
+            used += 2;
+        }
+        choice_spans.push(marker);
+        used += marker_width;
+    }
+    choice_rows.push(Line::from(choice_spans));
+
+    let id_rows = approval_text_rows(
+        &format!(
+            "Approval ID: {} | Severity: {:?}",
+            req.approval_id, req.severity
+        ),
+        inner_width,
+    );
+    let text = approval_text_rows(
+        &format!("Tool: {} | {}", req.binding.tool_id, req.summary),
+        inner_width,
+    );
+    let detail_rows = approval_text_rows(
+        &format!(
+            "Epochs: lease={} policy={} cap={}\nCapabilities: {caps_summary}",
             req.binding.lease_epoch.as_u64(),
             req.binding.policy_epoch.as_u64(),
             req.binding.capability_epoch.as_u64()
-        )),
-        Line::from(format!(
-            "Capabilities: {}",
-            sanitize_terminal_text(&caps_summary)
-        )),
-        Line::from(""),
-        Line::from(vec![
-            selected_marker(ApprovalModalSelection::ApproveOnce, "y: Approve Once"),
-            Span::raw("  "),
-            selected_marker(ApprovalModalSelection::ApproveForScope, "s: Approve Scope"),
-            Span::raw("  "),
-            selected_marker(ApprovalModalSelection::Deny, "n: Deny"),
-        ]),
-    ];
+        ),
+        inner_width,
+    );
 
-    let modal_widget = Paragraph::new(lines)
-        .block(
-            Block::default()
-                .title(" Trusted Approval Required [Layer] ")
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(Color::Yellow)),
-        )
-        .wrap(Wrap { trim: false });
+    // The request text comes first: leave out the other details when they would crowd it out.
+    let body = inner_height.saturating_sub(choice_rows.len());
+    let details = id_rows.len() + detail_rows.len() + 1;
+    let show_details = text.len() + details <= body || details + 4 <= body;
+    let text_body = if show_details { body - details } else { body };
+    let overflow = text.len() > text_body;
+    let visible = text_body.saturating_sub(usize::from(overflow));
+
+    let mut lines: Vec<Line<'static>> = Vec::with_capacity(inner_height);
+    if show_details {
+        lines.extend(id_rows.into_iter().map(|row| {
+            Line::from(Span::styled(
+                row,
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            ))
+        }));
+    }
+    lines.extend(
+        visible_approval_rows(state, modal, &text, visible).map(|row| Line::from(row.to_owned())),
+    );
+    if overflow && text_body > 0 {
+        lines.push(Line::from(Span::styled(
+            format!(
+                "{} · pgup/pgdn scroll",
+                hidden_lines_label(text.len() - visible)
+            ),
+            Style::default().fg(Color::Yellow),
+        )));
+    }
+    if show_details {
+        lines.extend(detail_rows.into_iter().map(Line::from));
+        lines.push(Line::from(""));
+    }
+    lines.extend(choice_rows);
+
+    let modal_widget = Paragraph::new(lines).block(
+        Block::default()
+            .title(" Trusted Approval Required [Layer] ")
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(Color::Yellow)),
+    );
     frame.render_widget(modal_widget, area);
 }
 

@@ -10,16 +10,17 @@ use oms_contracts::{
     SessionId, SpeculationClass, TurnId,
 };
 use oms_frontend_tui::{
-    ApprovalDismissReason, ApprovalLifecycleEvent, ComposerEditor, ComposerShapeId,
+    ApprovalChoice, ApprovalDismissReason, ApprovalLifecycleEvent, ComposerEditor, ComposerShapeId,
     InteractiveRuntimeUpdate, InteractiveTuiSession, KeyDispatchOutcome, NoticeLevel, OmsTheme,
-    StatusBarInput, TerminalInputEvent, ThinkingEffort, TranscriptEntry, TrustedTuiApprovalChannel,
-    TuiAppState, UiChromeConfig, WorkerRequest, buffer_to_string, dispatch_terminal_key,
-    render_composer, render_composer_in_height, render_oh_my_soup_frame,
+    SlashCommandEffect, StatusBarInput, TerminalInputEvent, ThinkingEffort, TranscriptEntry,
+    TrustedTuiApprovalChannel, TuiAppState, UiChromeConfig, WorkerRequest, buffer_to_string,
+    dispatch_terminal_key, render_composer, render_composer_in_height, render_oh_my_soup_frame,
     render_oh_my_soup_to_test_buffer, render_to_test_buffer, sanitize_pasted_text,
 };
 use oms_sdk::TrustedApprovalChannel;
 use ratatui::{Terminal, backend::TestBackend};
 use tokio::sync::mpsc;
+use unicode_width::UnicodeWidthStr;
 
 fn key_with(code: KeyCode, modifiers: KeyModifiers, kind: KeyEventKind) -> KeyEvent {
     KeyEvent {
@@ -937,4 +938,279 @@ fn m6_help_notice_and_long_fenced_code_lines_soft_wrap_without_right_edge_clippi
         gutter_rows >= 2,
         "expected wrapped fenced code line to span >= 2 guttered rows, got {gutter_rows}:\n{code_snap}"
     );
+}
+
+// ============================================================================
+// B1: `/btw` without a runtime worker
+// ============================================================================
+
+#[test]
+fn b1_btw_without_runtime_shows_notice_and_is_not_sent_as_prompt() {
+    let mut state = TuiAppState::new();
+    assert_eq!(
+        state.execute_slash_command("/btw why?"),
+        SlashCommandEffect::Handled
+    );
+    assert!(
+        matches!(
+            state.transcript.last(),
+            Some(TranscriptEntry::Notice {
+                level: NoticeLevel::Warning,
+                ..
+            })
+        ),
+        "{:?}",
+        state.transcript
+    );
+
+    state.composer.set_text("/btw why?");
+    state.composer.dismiss_popup();
+    assert_eq!(
+        dispatch_terminal_key(&mut state, press(KeyCode::Enter)),
+        KeyDispatchOutcome::None
+    );
+    assert!(
+        !state
+            .transcript
+            .iter()
+            .any(|entry| matches!(entry, TranscriptEntry::User { .. })),
+        "{:?}",
+        state.transcript
+    );
+}
+
+// ============================================================================
+// B2: status bar truncation keeps joined emoji whole
+// ============================================================================
+
+#[test]
+fn b2_truncated_model_label_never_splits_joined_emoji() {
+    let family = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}\u{200D}\u{1F466}";
+    let members = ['\u{1F468}', '\u{1F469}', '\u{1F467}', '\u{1F466}'];
+
+    let mut state = TuiAppState::oh_my_soup();
+    state.chrome.show_welcome = false;
+    state.chrome.model_label = format!("{family} {}", "long-model-name-".repeat(6));
+
+    let mut widths_with_family = 0;
+    for width in 8..=60 {
+        let snap = buffer_to_string(&render_oh_my_soup_to_test_buffer(&state, width, 12));
+        if snap.contains(family) {
+            widths_with_family += 1;
+        }
+        assert!(
+            !snap.replace(family, "").contains(members),
+            "width {width} shows part of the emoji:\n{snap}"
+        );
+    }
+    assert!(widths_with_family > 0);
+}
+
+// ============================================================================
+// R7: approval prompt shows the full request text
+// ============================================================================
+
+fn approval_state(summary: &str) -> TuiAppState {
+    let mut state = TuiAppState::oh_my_soup();
+    state.chrome.show_welcome = false;
+    let mut request = sample_approval_request("appr-text");
+    summary.clone_into(&mut request.summary);
+    state.show_approval_modal(request);
+    state
+}
+
+/// The bordered rows of the approval dialog between its title and its divider.
+fn dialog_rows(snap: &str) -> Vec<String> {
+    snap.lines()
+        .skip_while(|line| !line.contains("Approve fs_write"))
+        .skip(1)
+        .take_while(|line| line.starts_with("│ "))
+        .map(str::to_owned)
+        .collect()
+}
+
+fn row_text(row: &str) -> &str {
+    row.trim_start_matches("│ ")
+        .trim_end_matches('│')
+        .trim_end()
+}
+
+fn without_spaces(text: &str) -> String {
+    text.chars().filter(|ch| !ch.is_whitespace()).collect()
+}
+
+fn thirty_line_summary() -> String {
+    let mut lines = vec!["Approve tool `fs_write` (call 19)".to_owned()];
+    lines.extend((0..30).map(|idx| format!("line-{idx:02}")));
+    lines.join("\n")
+}
+
+#[test]
+fn r7_long_command_is_wrapped_and_shown_in_full() {
+    let args: Vec<String> = (0..60).map(|idx| format!("arg{idx:02}")).collect();
+    let summary = format!(
+        "Approve tool `shell` (call 19)\ncommand: run {}",
+        args.join(" ")
+    );
+    let state = approval_state(&summary);
+    let snap = buffer_to_string(&render_oh_my_soup_to_test_buffer(&state, 80, 40));
+
+    let rows = dialog_rows(&snap);
+    assert!(rows.iter().all(|row| row.ends_with('│')), "{snap}");
+    let shown: String = rows.iter().map(|row| row_text(row)).collect();
+    assert!(
+        without_spaces(&shown).contains(&without_spaces(&summary)),
+        "{snap}"
+    );
+    assert!(!snap.contains("hidden"), "{snap}");
+    for choice in ["❯ Allow once", "Allow for session", "Deny"] {
+        assert!(snap.contains(choice), "missing `{choice}`:\n{snap}");
+    }
+}
+
+#[test]
+fn r7_multi_line_command_keeps_its_lines() {
+    let lines = [
+        "Approve tool `shell` (call 19)",
+        "command: set -e",
+        "cd /srv/app",
+        "rm -rf build",
+        "timeout_ms: 1000",
+    ];
+    let state = approval_state(&lines.join("\n"));
+    let snap = buffer_to_string(&render_oh_my_soup_to_test_buffer(&state, 80, 30));
+    let rows = dialog_rows(&snap);
+    let shown: Vec<&str> = rows
+        .iter()
+        .take(lines.len())
+        .map(|row| row_text(row))
+        .collect();
+    assert_eq!(shown, lines, "{snap}");
+}
+
+#[test]
+fn r7_wrapped_value_cannot_look_like_another_argument() {
+    for padding in 1..=120 {
+        let state = approval_state(&format!("command: ls{}path: tmp", " ".repeat(padding)));
+        let snap = buffer_to_string(&render_oh_my_soup_to_test_buffer(&state, 60, 30));
+        assert!(!snap.contains("│ path: tmp"), "padding {padding}:\n{snap}");
+    }
+}
+
+#[test]
+fn r7_control_characters_cannot_hide_the_rest_of_a_command() {
+    // An unterminated OSC sequence runs to the end of the text.
+    let state = approval_state("command: echo hi \x1b]0;x; rm -rf /srv\ncwd:\t/\u{202E}app");
+    let snap = buffer_to_string(&render_oh_my_soup_to_test_buffer(&state, 80, 30));
+    assert!(
+        snap.contains("command: echo hi ]0;x; rm -rf /srv"),
+        "{snap}"
+    );
+    assert!(snap.contains("cwd:    /app"), "{snap}");
+    assert!(!snap.contains(['\x1b', '\u{202E}']), "{snap}");
+
+    let frames = state.project_tsp_frames("surf");
+    assert_eq!(
+        frames[2].body["summary"].as_str(),
+        Some("command: echo hi ]0;x; rm -rf /srv\ncwd:\t/app")
+    );
+}
+
+#[test]
+fn r7_wide_characters_wrap_by_display_width() {
+    let state = approval_state(&format!("path: {}", "文".repeat(100)));
+    let snap = buffer_to_string(&render_oh_my_soup_to_test_buffer(&state, 40, 24));
+    assert_eq!(snap.matches('文').count(), 100, "{snap}");
+    for row in dialog_rows(&snap) {
+        assert_eq!(UnicodeWidthStr::width(row.as_str()), 40, "{row}\n{snap}");
+        assert!(row.ends_with('│'), "{snap}");
+    }
+}
+
+#[test]
+fn r7_small_terminal_scrolls_through_all_text_and_keeps_choices() {
+    let summary = thirty_line_summary();
+    let mut state = approval_state(&summary);
+    let mut unseen: Vec<&str> = summary.lines().collect();
+
+    let first = buffer_to_string(&render_oh_my_soup_to_test_buffer(&state, 40, 10));
+    assert!(
+        first.contains("27 lines hidden · pgup/pgdn scroll"),
+        "{first}"
+    );
+    let mut snap = first.clone();
+    for _ in 0..12 {
+        assert!(snap.contains("Allow once"), "{snap}");
+        assert!(snap.contains("y approve · s scope · esc deny"), "{snap}");
+        assert!(snap.contains("27 lines hidden"), "{snap}");
+        unseen.retain(|line| !snap.contains(line));
+        assert_eq!(
+            dispatch_terminal_key(&mut state, press(KeyCode::PageDown)),
+            KeyDispatchOutcome::None
+        );
+        snap = buffer_to_string(&render_oh_my_soup_to_test_buffer(&state, 40, 10));
+    }
+    assert_eq!(unseen, [] as [&str; 0]);
+    assert!(snap.contains("line-29"), "{snap}");
+
+    for _ in 0..12 {
+        dispatch_terminal_key(&mut state, press(KeyCode::PageUp));
+    }
+    let top = buffer_to_string(&render_oh_my_soup_to_test_buffer(&state, 40, 10));
+    assert_eq!(top, first);
+
+    assert!(matches!(
+        dispatch_terminal_key(&mut state, press(KeyCode::Char('y'))),
+        KeyDispatchOutcome::TrustedApproval {
+            choice: ApprovalChoice::ApproveOnce,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn r7_hidden_text_is_reported_at_every_terminal_height() {
+    let state = approval_state(&thirty_line_summary());
+    for height in 1..=24 {
+        let snap = buffer_to_string(&render_oh_my_soup_to_test_buffer(&state, 40, height));
+        assert!(snap.contains("hidden"), "height {height}:\n{snap}");
+        if height >= 2 {
+            assert!(snap.contains("Allow once"), "height {height}:\n{snap}");
+        }
+    }
+    for width in 4..=11 {
+        let snap = buffer_to_string(&render_oh_my_soup_to_test_buffer(&state, width, 6));
+        assert!(snap.contains('+'), "width {width}:\n{snap}");
+        assert!(snap.contains("y/n?"), "width {width}:\n{snap}");
+    }
+}
+
+#[test]
+fn r7_long_draft_does_not_squeeze_the_approval_text() {
+    let mut state = approval_state(&thirty_line_summary());
+    state.composer.set_text("draft\n".repeat(40));
+    let snap = buffer_to_string(&render_oh_my_soup_to_test_buffer(&state, 80, 50));
+    assert!(snap.contains("line-29"), "{snap}");
+    assert!(!snap.contains("hidden"), "{snap}");
+}
+
+#[test]
+fn r7_contract_layout_shows_and_scrolls_the_approval_text() {
+    let summary = thirty_line_summary();
+    let mut state = TuiAppState::new();
+    let mut request = sample_approval_request("appr-text");
+    request.summary.clone_from(&summary);
+    state.show_approval_modal(request);
+
+    let mut unseen: Vec<&str> = summary.lines().collect();
+    for _ in 0..30 {
+        let snap = buffer_to_string(&render_to_test_buffer(&state, 100, 26));
+        assert!(snap.contains("Trusted Approval Required"), "{snap}");
+        assert!(snap.contains("lines hidden"), "{snap}");
+        assert!(snap.contains("y: Approve Once"), "{snap}");
+        assert!(snap.contains("n: Deny"), "{snap}");
+        unseen.retain(|line| !snap.contains(line));
+        state.approval_page_down();
+    }
+    assert_eq!(unseen, [] as [&str; 0]);
 }

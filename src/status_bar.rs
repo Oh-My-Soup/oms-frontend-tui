@@ -8,6 +8,7 @@ use ratatui::{
 use unicode_width::UnicodeWidthStr;
 
 use crate::{
+    render::clip_to_cols,
     theme::{OmsTheme, RgbColor, SymbolTable, ThinkingEffort},
     tsp::sanitize_terminal_text,
 };
@@ -372,7 +373,7 @@ fn build_left_group_spans(
     } else if total + sep_w + 6 <= budget {
         // Truncate model label to fit narrow width
         let avail = budget - total - sep_w;
-        let truncated = truncate_to_width(&model_full, avail);
+        let truncated = clip_to_cols(&model_full, avail);
         let tw = UnicodeWidthStr::width(truncated.as_str());
         if tw > 0 {
             out.push(Span::styled(sep_str, sep_style));
@@ -565,19 +566,4 @@ fn single_column_glyph(sym: &str, fallback: char) -> char {
         (Some(glyph), None) if UnicodeWidthStr::width(sym) == 1 => glyph,
         _ => fallback,
     }
-}
-
-fn truncate_to_width(text: &str, max_cols: usize) -> String {
-    let mut out = String::new();
-    let mut used = 0usize;
-    for ch in text.chars() {
-        let glyph = ch.to_string();
-        let w = UnicodeWidthStr::width(glyph.as_str());
-        if used + w > max_cols {
-            break;
-        }
-        out.push(ch);
-        used += w;
-    }
-    out
 }

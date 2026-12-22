@@ -217,6 +217,14 @@ fn dispatch_terminal_key_inner(
                 state.approval_select_next();
                 return KeyDispatchOutcome::None;
             }
+            KeyCode::PageUp => {
+                state.approval_page_up();
+                return KeyDispatchOutcome::None;
+            }
+            KeyCode::PageDown => {
+                state.approval_page_down();
+                return KeyDispatchOutcome::None;
+            }
             KeyCode::Char('y' | 'Y') if !ctrl => {
                 state.clear_approval_modal();
                 return KeyDispatchOutcome::TrustedApproval {

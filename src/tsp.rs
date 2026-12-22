@@ -260,6 +260,19 @@ fn consume_string_sequence<I: Iterator<Item = char>>(
     }
 }
 
+/// Sanitize the text of an approval request without hiding any printable part of it.
+///
+/// [`sanitize_terminal_text`] drops the payload of a control sequence, and an unterminated
+/// sequence runs to the end of the text, so a command could hide its own tail. Removing the
+/// control characters first leaves that payload as harmless plain text.
+pub(crate) fn sanitize_approval_text(input: &str) -> String {
+    let printable: String = input
+        .chars()
+        .filter(|&scalar| !scalar.is_control() || matches!(scalar, '\n' | '\t'))
+        .collect();
+    sanitize_terminal_text(&printable)
+}
+
 /// Recursively sanitize every string value and object key in a JSON value with
 /// [`sanitize_terminal_text`].
 pub fn sanitize_json_value(value: &Value) -> Value {

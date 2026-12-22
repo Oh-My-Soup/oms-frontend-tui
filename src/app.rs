@@ -20,7 +20,10 @@ use serde_json::{Value, json};
 use crate::{
     composer::{BUILTIN_SLASH_COMMANDS, ComposerEditor, ComposerShapeId},
     theme::{OmsTheme, SymbolPreset, ThinkingEffort},
-    tsp::{SurfaceRegion, TspFrame, TspVerb, sanitize_json_value, sanitize_terminal_text},
+    tsp::{
+        SurfaceRegion, TspFrame, TspVerb, sanitize_approval_text, sanitize_json_value,
+        sanitize_terminal_text,
+    },
 };
 
 /// Severity of an inline notice rendered in the transcript.
@@ -134,6 +137,8 @@ impl ApprovalModalSelection {
 pub struct ApprovalModalState {
     pub request: ApprovalRequest,
     pub selected: ApprovalModalSelection,
+    /// Rows of the request text scrolled off above the visible part.
+    pub scroll: usize,
 }
 
 /// Thinking trace associated with an assistant turn (`thinking_text` + streamed token count).
@@ -273,6 +278,24 @@ impl ScrollBounds {
     }
 }
 
+/// Interior-mutable record of how the renderer last laid out the approval request text.
+///
+/// Both values are zero until a prompt has been drawn, so it cannot scroll before then.
+#[derive(Debug, Default)]
+struct ApprovalViewport {
+    max_scroll: AtomicUsize,
+    page_rows: AtomicUsize,
+}
+
+impl Clone for ApprovalViewport {
+    fn clone(&self) -> Self {
+        Self {
+            max_scroll: AtomicUsize::new(self.max_scroll.load(Ordering::Relaxed)),
+            page_rows: AtomicUsize::new(self.page_rows.load(Ordering::Relaxed)),
+        }
+    }
+}
+
 /// Lightweight per-entry render cache for completed [`TranscriptEntry`] items (`M5`).
 #[derive(Debug, Default)]
 pub(crate) struct TranscriptRenderCacheInner {
@@ -309,6 +332,7 @@ pub struct TuiAppState {
     pub layout_mode: TuiLayoutMode,
     tool_index: BTreeMap<LogicalCallId, usize>,
     scroll_bounds: ScrollBounds,
+    approval_viewport: ApprovalViewport,
     pub(crate) render_cache: TranscriptRenderCache,
 }
 
@@ -468,7 +492,9 @@ impl TuiAppState {
         self.approval_modal = Some(ApprovalModalState {
             request,
             selected: default_sel,
+            scroll: 0,
         });
+        self.approval_viewport = ApprovalViewport::default();
         "Awaiting Trusted Approval".clone_into(&mut self.dock.status_label);
     }
 
@@ -483,6 +509,34 @@ impl TuiAppState {
     pub fn approval_select_next(&mut self) {
         if let Some(modal) = &mut self.approval_modal {
             modal.selected = modal.selected.next();
+        }
+    }
+
+    /// Record how far the approval request text can scroll and how many of its rows are visible.
+    pub(crate) fn record_approval_layout(&self, max_scroll: usize, page_rows: usize) {
+        self.approval_viewport
+            .max_scroll
+            .store(max_scroll, Ordering::Relaxed);
+        self.approval_viewport
+            .page_rows
+            .store(page_rows, Ordering::Relaxed);
+    }
+
+    /// Scroll the approval request text up by one page (display-only; `R16`).
+    pub fn approval_page_up(&mut self) {
+        let max_scroll = self.approval_viewport.max_scroll.load(Ordering::Relaxed);
+        let page_rows = self.approval_viewport.page_rows.load(Ordering::Relaxed);
+        if let Some(modal) = &mut self.approval_modal {
+            modal.scroll = modal.scroll.min(max_scroll).saturating_sub(page_rows);
+        }
+    }
+
+    /// Scroll the approval request text down by one page (display-only; `R16`).
+    pub fn approval_page_down(&mut self) {
+        let max_scroll = self.approval_viewport.max_scroll.load(Ordering::Relaxed);
+        let page_rows = self.approval_viewport.page_rows.load(Ordering::Relaxed);
+        if let Some(modal) = &mut self.approval_modal {
+            modal.scroll = modal.scroll.saturating_add(page_rows).min(max_scroll);
         }
     }
 
@@ -636,6 +690,15 @@ impl TuiAppState {
                     code: cmd.trim_start_matches('/').to_ascii_uppercase(),
                     message: info,
                 });
+                SlashCommandEffect::Handled
+            }
+            // Reached only without a live runtime worker, which handles `/btw` itself.
+            "/btw" => {
+                self.push_notice(
+                    NoticeLevel::Warning,
+                    "BTW",
+                    "Side questions need a connected runtime. The question was not sent.",
+                );
                 SlashCommandEffect::Handled
             }
             _ => SlashCommandEffect::NotASlashCommand,
@@ -992,7 +1055,7 @@ impl TuiAppState {
                     "modal": "trusted_approval",
                     "approval_id": modal.request.approval_id,
                     "severity": modal.request.severity,
-                    "summary": modal.request.summary,
+                    "summary": sanitize_approval_text(&modal.request.summary),
                     "tool_id": modal.request.binding.tool_id,
                     "lease_epoch": modal.request.binding.lease_epoch.as_u64(),
                 }),
