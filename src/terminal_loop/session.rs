@@ -574,12 +574,13 @@ impl InteractiveTuiSession {
 
         stop_flag.store(true, Ordering::Relaxed);
         drop(input_rx);
-        #[expect(
-            clippy::let_underscore_must_use,
-            reason = "shutdown join of the input pump; the event loop result is what the caller gets"
-        )]
-        let _ = pump_handle.await;
-        loop_res
+        // If the thread broke down, the loop only saw that no more input comes, as after a quit.
+        let pumped = pump_handle
+            .await
+            .map_err(|error| io::Error::other(format!("reading the terminal failed: {error}")));
+        loop_res?;
+        pumped?;
+        Ok(())
     }
 }
 
