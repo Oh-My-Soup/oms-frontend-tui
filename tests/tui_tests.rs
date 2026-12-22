@@ -1,3 +1,5 @@
+//! The public interface of the crate: rendering, the surface protocol and trusted approvals.
+
 use std::{sync::Arc, time::Duration};
 
 use oms_contracts::{

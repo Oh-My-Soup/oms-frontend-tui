@@ -1,3 +1,5 @@
+//! The interactive session: keys, drafts, pastes, queued requests and approval prompts.
+
 #![allow(clippy::let_underscore_must_use, reason = "test code")]
 
 use std::{sync::Arc, time::Duration};

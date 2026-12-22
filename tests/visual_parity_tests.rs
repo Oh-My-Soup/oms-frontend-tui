@@ -1,3 +1,5 @@
+//! The look of the interface compared with `oh-my-soup`.
+
 use std::{sync::Arc, time::Duration};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
