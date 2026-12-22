@@ -22,6 +22,8 @@ oms-next tui
 
 See the [TUI guide](https://github.com/Oh-My-Soup/oms-next/blob/main/docs/tui.md) for commands and shortcuts.
 
+It runs on Linux, macOS and Windows. The guide says which keys differ between terminals.
+
 ## Development
 
 Requires Rust 1.100.1. Clone `oms-contracts` next to this repo.

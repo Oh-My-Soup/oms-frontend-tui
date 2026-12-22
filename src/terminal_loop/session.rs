@@ -9,9 +9,9 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use oms_contracts::{EngineEvent, RunId, TurnId};
-use ratatui::{Terminal, backend::CrosstermBackend};
+use ratatui::{Frame, Terminal, backend::CrosstermBackend};
 use thiserror::Error;
 use tokio::{
     sync::{mpsc, mpsc::error::TrySendError, watch},
@@ -19,7 +19,8 @@ use tokio::{
 };
 
 use super::{
-    guard::TerminalGuard,
+    guard::{TerminalGuard, env_lacks_true_color},
+    input_pump::pump_terminal_input,
     keys::{KeyDispatchOutcome, dispatch_terminal_key_inner},
 };
 use crate::{
@@ -27,7 +28,7 @@ use crate::{
     approval::{
         ApprovalChannelError, ApprovalDismissReason, ApprovalLifecycleEvent, TrustedApprovalDriver,
     },
-    render::render_oh_my_soup_frame,
+    render::{reduce_to_256_colors, render_oh_my_soup_frame},
     theme::ThinkingEffort,
     tsp::sanitize_terminal_text,
 };
@@ -49,6 +50,9 @@ pub enum InteractiveSessionError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TerminalInputEvent {
     Key(KeyEvent),
+    /// One key that arrived the way pasted text does. It counts as typed, but answers no approval
+    /// prompt.
+    PastedKey(KeyEvent),
     Paste(String),
     Resize(u16, u16),
 }
@@ -112,6 +116,8 @@ pub struct InteractiveTuiSession {
     worker_request_tx: Option<mpsc::Sender<WorkerRequest>>,
     turn_cancel_tx: Option<watch::Sender<Option<RunId>>>,
     frame_interval: Duration,
+    /// Whether the terminal knows only 256 colors.
+    reduced_colors: bool,
 }
 
 impl InteractiveTuiSession {
@@ -140,6 +146,7 @@ impl InteractiveTuiSession {
             worker_request_tx: None,
             turn_cancel_tx: None,
             frame_interval: Duration::from_millis(16), // ~60 FPS
+            reduced_colors: false,
         }
     }
 
@@ -271,7 +278,7 @@ impl InteractiveTuiSession {
         }
     }
 
-    /// Process a single [`TerminalInputEvent`] (`Key`, `Paste`, or `Resize`).
+    /// Process a single [`TerminalInputEvent`].
     /// Returns `Ok(true)` when the session should exit.
     pub async fn handle_input_event(
         &mut self,
@@ -279,6 +286,12 @@ impl InteractiveTuiSession {
     ) -> Result<bool, InteractiveSessionError> {
         match event {
             TerminalInputEvent::Key(key) => self.handle_key_event(key).await,
+            TerminalInputEvent::PastedKey(key) => {
+                if self.state.approval_modal.is_some() {
+                    return Ok(false);
+                }
+                self.handle_key_event(key).await
+            }
             TerminalInputEvent::Paste(text) => {
                 self.handle_paste(&text);
                 Ok(false)
@@ -432,6 +445,7 @@ impl InteractiveTuiSession {
     /// Run the interactive terminal session on the host TTY until `/quit` or `Ctrl+C`,
     /// restoring raw mode and alternate screen automatically via [`TerminalGuard`].
     pub async fn run_terminal(&mut self) -> Result<(), InteractiveSessionError> {
+        self.reduced_colors = env_lacks_true_color();
         let mut guard = TerminalGuard::enter()?;
         let backend = CrosstermBackend::new(io::stdout());
         let mut terminal: Terminal<CrosstermBackend<Stdout>> = Terminal::new(backend)?;
@@ -465,7 +479,7 @@ impl InteractiveTuiSession {
         loop {
             let now = wall_clock_ms();
             self.drain_pending_updates(now);
-            terminal.draw(|frame| render_oh_my_soup_frame(frame, &self.state))?;
+            terminal.draw(|frame| self.render_frame(frame))?;
             self.state.clamp_scroll_to_last_layout();
 
             tokio::select! {
@@ -510,7 +524,7 @@ impl InteractiveTuiSession {
         loop {
             let now = wall_clock_ms();
             self.drain_pending_updates(now);
-            terminal.draw(|frame| render_oh_my_soup_frame(frame, &self.state))?;
+            terminal.draw(|frame| self.render_frame(frame))?;
             self.state.clamp_scroll_to_last_layout();
 
             tokio::select! {
@@ -542,6 +556,13 @@ impl InteractiveTuiSession {
         }
     }
 
+    fn render_frame(&self, frame: &mut Frame<'_>) {
+        render_oh_my_soup_frame(frame, &self.state);
+        if self.reduced_colors {
+            reduce_to_256_colors(frame.buffer_mut());
+        }
+    }
+
     async fn event_loop(
         &mut self,
         terminal: &mut Terminal<CrosstermBackend<Stdout>>,
@@ -560,54 +581,7 @@ impl InteractiveTuiSession {
         let pump_stop = Arc::clone(&stop_flag);
         let poll_timeout = self.frame_interval.min(Duration::from_millis(25));
         let pump_handle = tokio::task::spawn_blocking(move || {
-            while !pump_stop.load(Ordering::Relaxed) {
-                match event::poll(poll_timeout) {
-                    Ok(true) => match event::read() {
-                        Ok(Event::Key(key)) => {
-                            if input_tx
-                                .blocking_send(Ok(TerminalInputEvent::Key(key)))
-                                .is_err()
-                            {
-                                break;
-                            }
-                        }
-                        Ok(Event::Paste(text)) => {
-                            if input_tx
-                                .blocking_send(Ok(TerminalInputEvent::Paste(text)))
-                                .is_err()
-                            {
-                                break;
-                            }
-                        }
-                        Ok(Event::Resize(width, height)) => {
-                            if input_tx
-                                .blocking_send(Ok(TerminalInputEvent::Resize(width, height)))
-                                .is_err()
-                            {
-                                break;
-                            }
-                        }
-                        Ok(_) => {}
-                        Err(err) => {
-                            #[expect(
-                                clippy::let_underscore_must_use,
-                                reason = "the receiver is gone only when the session is shutting down"
-                            )]
-                            let _ = input_tx.blocking_send(Err(err));
-                            break;
-                        }
-                    },
-                    Ok(false) => {}
-                    Err(err) => {
-                        #[expect(
-                            clippy::let_underscore_must_use,
-                            reason = "the receiver is gone only when the session is shutting down"
-                        )]
-                        let _ = input_tx.blocking_send(Err(err));
-                        break;
-                    }
-                }
-            }
+            pump_terminal_input(&pump_stop, poll_timeout, &input_tx);
         });
 
         let loop_res = self.run_with_input_channel(terminal, &mut input_rx).await;

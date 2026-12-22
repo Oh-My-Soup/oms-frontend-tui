@@ -30,8 +30,13 @@ impl TerminalGuard {
     pub fn enter() -> io::Result<Self> {
         enable_raw_mode()?;
         let mut stdout = io::stdout();
-        if let Err(err) = execute!(stdout, EnterAlternateScreen, EnableBracketedPaste) {
-            let _ = execute!(stdout, DisableBracketedPaste, LeaveAlternateScreen, Show);
+        let entered = execute!(stdout, EnterAlternateScreen).and_then(|()| {
+            let paste_marks = execute!(stdout, EnableBracketedPaste);
+            // An old Windows console has no such mode. Pastes are recognized without it there.
+            if cfg!(windows) { Ok(()) } else { paste_marks }
+        });
+        if let Err(err) = entered {
+            let _ = leave_screen(&mut stdout);
             let _ = disable_raw_mode();
             return Err(err);
         }
@@ -63,7 +68,7 @@ impl TerminalGuard {
         } else {
             Ok(())
         };
-        let screen_res = execute!(stdout, DisableBracketedPaste, LeaveAlternateScreen, Show);
+        let screen_res = leave_screen(&mut stdout);
         let raw_res = disable_raw_mode();
         kb_res.and(screen_res).and(raw_res)
     }
@@ -82,10 +87,34 @@ impl Drop for TerminalGuard {
                 self.keyboard_enhanced = false;
                 let _ = execute!(stdout, PopKeyboardEnhancementFlags);
             }
-            let _ = execute!(stdout, DisableBracketedPaste, LeaveAlternateScreen, Show);
+            let _ = leave_screen(&mut stdout);
             let _ = disable_raw_mode();
         }
     }
+}
+
+/// Undo the screen modes of [`TerminalGuard::enter`]. The first error does not keep the others from
+/// being undone.
+fn leave_screen(stdout: &mut io::Stdout) -> io::Result<()> {
+    let paste_res = execute!(stdout, DisableBracketedPaste);
+    let screen_res = execute!(stdout, LeaveAlternateScreen, Show);
+    if cfg!(windows) {
+        // An old Windows console never had the paste mode.
+        return screen_res;
+    }
+    paste_res.and(screen_res)
+}
+
+/// Whether the terminal shows 24-bit colors wrongly, as Terminal on older versions of macOS does.
+pub(super) fn env_lacks_true_color() -> bool {
+    lacks_true_color(
+        std::env::var("TERM_PROGRAM").ok().as_deref(),
+        std::env::var("COLORTERM").ok().as_deref(),
+    )
+}
+
+fn lacks_true_color(term_program: Option<&str>, color_term: Option<&str>) -> bool {
+    term_program == Some("Apple_Terminal") && !matches!(color_term, Some("truecolor" | "24bit"))
 }
 
 /// Non-blocking check for terminal emulators known to support Kitty keyboard enhancement
@@ -122,4 +151,17 @@ fn env_supports_kitty_keyboard_enhancement() -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_terminal_without_24_bit_colors_gets_fewer() {
+        assert!(lacks_true_color(Some("Apple_Terminal"), None));
+        assert!(!lacks_true_color(Some("Apple_Terminal"), Some("truecolor")));
+        assert!(!lacks_true_color(Some("iTerm.app"), None));
+        assert!(!lacks_true_color(None, None));
+    }
 }

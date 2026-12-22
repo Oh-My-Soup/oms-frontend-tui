@@ -3,7 +3,9 @@
 //! prompt submission, and `R16`-isolated physical keyboard approval resolution.
 
 mod guard;
+mod input_pump;
 mod keys;
+mod paste_detection;
 mod session;
 
 pub use self::{

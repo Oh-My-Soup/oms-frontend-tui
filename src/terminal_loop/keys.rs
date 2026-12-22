@@ -28,6 +28,9 @@ pub enum KeyDispatchOutcome {
     Quit,
 }
 
+/// Whether the terminal reports `AltGr` as `Ctrl` and `Alt` together.
+const ALTGR_IS_CTRL_ALT: bool = cfg!(windows);
+
 /// Translate a physical [`KeyEvent`] into [`TuiAppState`] mutations and [`KeyDispatchOutcome`]s.
 pub fn dispatch_terminal_key(state: &mut TuiAppState, key: KeyEvent) -> KeyDispatchOutcome {
     dispatch_terminal_key_inner(state, key, false)
@@ -81,21 +84,24 @@ pub(super) fn dispatch_terminal_key_inner(
                 state.approval_page_down();
                 return KeyDispatchOutcome::None;
             }
-            KeyCode::Char('y' | 'Y') if !ctrl => {
+            // With `Alt` or `Ctrl` it is no answer: terminals report control characters like that.
+            KeyCode::Char('y' | 'Y') if !ctrl && !alt => {
                 state.clear_approval_modal();
                 return KeyDispatchOutcome::TrustedApproval {
                     approval_id,
                     choice: ApprovalChoice::ApproveOnce,
                 };
             }
-            KeyCode::Char('s' | 'S') if !ctrl => {
+            KeyCode::Char('s' | 'S') if !ctrl && !alt => {
                 state.clear_approval_modal();
                 return KeyDispatchOutcome::TrustedApproval {
                     approval_id,
                     choice: ApprovalChoice::ApproveForScope { scope },
                 };
             }
-            KeyCode::Char('n' | 'N') | KeyCode::Esc => {
+            KeyCode::Char('n' | 'N') | KeyCode::Esc
+                if key.code == KeyCode::Esc || (!ctrl && !alt) =>
+            {
                 state.clear_approval_modal();
                 return KeyDispatchOutcome::TrustedApproval {
                     approval_id,
@@ -278,7 +284,9 @@ pub(super) fn dispatch_terminal_key_inner(
             state.composer.history_next();
             KeyDispatchOutcome::None
         }
-        KeyCode::Char(ch) if !ctrl && !alt => {
+        KeyCode::Char(ch)
+            if (!ctrl && !alt) || (ALTGR_IS_CTRL_ALT && is_altgr_character(ch, key.modifiers)) =>
+        {
             if !ch.is_control() {
                 state.composer.insert_char(ch);
             }
@@ -286,6 +294,14 @@ pub(super) fn dispatch_terminal_key_inner(
         }
         _ => KeyDispatchOutcome::None,
     }
+}
+
+/// Whether `ch` was typed with `AltGr`, if that is reported as `Ctrl` and `Alt` together.
+///
+/// `Ctrl+Alt` with a plain letter or digit is a shortcut: keyboard layouts put other characters on
+/// `AltGr`.
+fn is_altgr_character(ch: char, modifiers: KeyModifiers) -> bool {
+    modifiers.contains(KeyModifiers::CONTROL | KeyModifiers::ALT) && !ch.is_ascii_alphanumeric()
 }
 
 fn apply_submitted_text(
@@ -337,4 +353,26 @@ fn apply_submitted_text(
     state.push_user_message(&raw);
     state.scroll_offset = 0;
     KeyDispatchOutcome::PromptSubmit(raw)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn altgr_characters_are_text_where_altgr_is_ctrl_and_alt() {
+        let altgr = KeyModifiers::CONTROL | KeyModifiers::ALT;
+        for ch in ['@', '{', '[', '\\', '|', '€'] {
+            assert!(is_altgr_character(ch, altgr), "{ch}");
+            assert!(is_altgr_character(ch, altgr | KeyModifiers::SHIFT), "{ch}");
+            assert!(!is_altgr_character(ch, KeyModifiers::CONTROL), "{ch}");
+            assert!(!is_altgr_character(ch, KeyModifiers::ALT), "{ch}");
+
+            let mut state = TuiAppState::new();
+            dispatch_terminal_key(&mut state, KeyEvent::new(KeyCode::Char(ch), altgr));
+            let typed = state.composer.text().to_owned();
+            assert_eq!(typed == ch.to_string(), ALTGR_IS_CTRL_ALT, "{ch}: {typed}");
+        }
+        assert!(!is_altgr_character('b', altgr), "a shortcut");
+    }
 }

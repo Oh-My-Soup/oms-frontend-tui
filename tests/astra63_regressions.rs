@@ -415,6 +415,10 @@ async fn h4_multiline_paste_normalizes_sanitizes_never_submits_and_never_approve
     session
         .state
         .show_approval_modal(sample_approval_request("appr-paste-guard"));
+    session
+        .handle_input_event(TerminalInputEvent::PastedKey(press(KeyCode::Char('y'))))
+        .await
+        .unwrap();
     session.handle_paste("y\n");
     assert!(
         session.state.approval_modal.is_some(),
@@ -1159,6 +1163,16 @@ fn r7_small_terminal_scrolls_through_all_text_and_keeps_choices() {
     let top = buffer_to_string(&render_oh_my_soup_to_test_buffer(&state, 40, 10));
     assert_eq!(top, first);
 
+    for modifiers in [KeyModifiers::ALT, KeyModifiers::CONTROL] {
+        for answer in ['y', 's', 'n'] {
+            let key = key_with(KeyCode::Char(answer), modifiers, KeyEventKind::Press);
+            assert_eq!(
+                dispatch_terminal_key(&mut state, key),
+                KeyDispatchOutcome::None,
+                "{modifiers:?} {answer}"
+            );
+        }
+    }
     assert!(matches!(
         dispatch_terminal_key(&mut state, press(KeyCode::Char('y'))),
         KeyDispatchOutcome::TrustedApproval {

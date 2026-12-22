@@ -1,6 +1,8 @@
 //! Signature Powerline Top-Border Status Bar & Embedded Context Gauge
 //! (`packages/coding-agent/src/ui/styles/status/top.ts`).
 
+use std::path::is_separator;
+
 use ratatui::{
     style::{Modifier, Style},
     text::Span,
@@ -89,8 +91,26 @@ fn trim_one_decimal(value: f64) -> String {
         .unwrap_or(formatted)
 }
 
+/// The environment variable with the home directory.
+const HOME_VARIABLE: &str = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+
+/// Whether `path` is in a directory for temporary files.
+fn is_scratch_path(path: &str) -> bool {
+    // On macOS `/tmp` and `/var` are links into `/private`.
+    let path = path.strip_prefix("/private").unwrap_or(path);
+    let is_inside = |dir: &str| {
+        path.strip_prefix(dir.trim_end_matches(is_separator))
+            .is_some_and(|below| below.is_empty() || below.starts_with(is_separator))
+    };
+    // There every user also has a directory of their own, as on Windows.
+    is_inside("/tmp")
+        || ((cfg!(windows) || cfg!(target_os = "macos"))
+            && std::env::temp_dir().to_str().is_some_and(is_inside))
+}
+
 /// Format a workspace directory into `(folder_or_trash_icon, short_display_path)`,
-/// substituting `~` for `$HOME` and `🗑 /tmp` when inside `/tmp` just like upstream `oh-my-soup`.
+/// substituting `~` for the home directory and `🗑 /tmp` when inside the directory for temporary
+/// files, just like upstream `oh-my-soup`.
 pub fn format_workspace_cwd(
     cwd: &str,
     home_dir: Option<&str>,
@@ -98,23 +118,23 @@ pub fn format_workspace_cwd(
 ) -> (&'static str, String) {
     let clean_cwd = sanitize_terminal_text(cwd).replace(['\n', '\t'], " ");
     let trimmed = clean_cwd.trim();
-    if trimmed == "/tmp" || trimmed.starts_with("/tmp/") {
+    if is_scratch_path(trimmed) {
         return (symbols.scratch_folder, trimmed.to_owned());
     }
 
-    let env_home = std::env::var("HOME").ok();
+    let env_home = std::env::var(HOME_VARIABLE).ok();
     let home = home_dir
         .filter(|dir| !dir.is_empty())
         .or(env_home.as_deref())
         .map(|dir| sanitize_terminal_text(dir).replace(['\n', '\t'], " "))
-        .map(|dir| dir.trim_end_matches('/').to_owned());
+        .map(|dir| dir.trim_end_matches(is_separator).to_owned());
 
     let short = if let Some(prefix) = home.as_deref() {
         if !prefix.is_empty() && trimmed == prefix {
             "~".to_owned()
         } else if let Some(below) = trimmed
             .strip_prefix(prefix)
-            .filter(|below| !prefix.is_empty() && below.starts_with('/'))
+            .filter(|below| !prefix.is_empty() && below.starts_with(is_separator))
         {
             format!("~{below}")
         } else {
@@ -565,5 +585,46 @@ fn single_column_glyph(sym: &str, fallback: char) -> char {
     match (chars.next(), chars.next()) {
         (Some(glyph), None) if UnicodeWidthStr::width(sym) == 1 => glyph,
         _ => fallback,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{MAIN_SEPARATOR_STR, Path};
+
+    use super::*;
+    use crate::theme::UNICODE_SYMBOLS;
+
+    #[test]
+    fn the_home_directory_is_shortened_with_the_separators_of_the_system() {
+        let short = |cwd: &Path, home: &Path| {
+            format_workspace_cwd(
+                cwd.to_str().unwrap(),
+                Some(home.to_str().unwrap()),
+                &UNICODE_SYMBOLS,
+            )
+            .1
+        };
+        let home = Path::new(MAIN_SEPARATOR_STR).join("users").join("ada");
+        let project = home.join("code").join("oms");
+        let expected = ["~", "code", "oms"].join(MAIN_SEPARATOR_STR);
+        assert_eq!(short(&project, &home), expected);
+        assert_eq!(short(&home, &home), "~");
+        let other = home.with_file_name("ada2");
+        assert_eq!(short(&other, &home), other.to_str().unwrap());
+    }
+
+    #[test]
+    fn directories_for_temporary_files_have_their_own_icon() {
+        let icon = |cwd: &str| format_workspace_cwd(cwd, None, &UNICODE_SYMBOLS).0;
+        for scratch in ["/tmp", "/tmp/x", "/private/tmp/x"] {
+            assert_eq!(icon(scratch), UNICODE_SYMBOLS.scratch_folder, "{scratch}");
+        }
+        assert_eq!(icon("/tmpfiles"), UNICODE_SYMBOLS.folder);
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            let own = std::env::temp_dir().join("project");
+            assert_eq!(icon(own.to_str().unwrap()), UNICODE_SYMBOLS.scratch_folder);
+        }
     }
 }
