@@ -128,6 +128,8 @@ fn render_phase2_transcript(frame: &mut Frame<'_>, area: Rect, state: &TuiAppSta
                 message,
             } => {
                 let (prefix, color) = match level {
+                    NoticeLevel::Info => ("INFO", Color::Cyan),
+                    NoticeLevel::Success => ("OK", Color::Green),
                     NoticeLevel::Warning => ("WARN", Color::Yellow),
                     NoticeLevel::Error => ("ERROR", Color::Red),
                 };

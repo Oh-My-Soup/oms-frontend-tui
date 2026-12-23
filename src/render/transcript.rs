@@ -304,6 +304,8 @@ fn render_collapsed_thinking_pulse(
     Line::from(spans)
 }
 
+/// Render a notice. A problem has its color on the whole text, everything else reads like normal
+/// text behind a colored code.
 fn render_notice_lines(
     theme: &OmsTheme,
     level: NoticeLevel,
@@ -313,13 +315,33 @@ fn render_notice_lines(
 ) -> Vec<Line<'static>> {
     let sym = theme.symbols();
     let term_bg = theme.terminal_bg.to_ratatui();
-    let (glyph, color, label) = match level {
-        NoticeLevel::Warning => (sym.status_warning, theme.warning, "Warning"),
-        NoticeLevel::Error => (sym.status_error, theme.error, "Error"),
+    let (prefix, color, text_color) = match level {
+        NoticeLevel::Info => (
+            format!("  {} {code}  ", sym.status_info),
+            theme.accent,
+            theme.text,
+        ),
+        NoticeLevel::Success => (
+            format!("  {} {code}  ", sym.status_success),
+            theme.success,
+            theme.text,
+        ),
+        NoticeLevel::Warning => (
+            format!("  {} Warning [{code}]: ", sym.status_warning),
+            theme.warning,
+            theme.warning,
+        ),
+        NoticeLevel::Error => (
+            format!("  {} Error [{code}]: ", sym.status_error),
+            theme.error,
+            theme.error,
+        ),
     };
-    let st = Style::default().fg(color.to_ratatui()).bg(term_bg);
-    let bold_st = st.add_modifier(Modifier::BOLD);
-    let prefix = format!("  {glyph} {label} [{code}]: ");
+    let st = Style::default().fg(text_color.to_ratatui()).bg(term_bg);
+    let bold_st = Style::default()
+        .fg(color.to_ratatui())
+        .bg(term_bg)
+        .add_modifier(Modifier::BOLD);
     let prefix_w = display_width(&prefix);
     let cont_indent = "    ";
     let cont_indent_w = cont_indent.len();
@@ -362,7 +384,7 @@ fn render_notice_lines(
         if para.is_empty() {
             out.push(Line::from(""));
         } else {
-            for chunk in wrap_soft_words(para, cont_budget, cont_budget) {
+            for chunk in wrap_indented(para, cont_budget) {
                 out.push(Line::from(Span::styled(
                     format!("{cont_indent}{chunk}"),
                     st,
@@ -372,4 +394,16 @@ fn render_notice_lines(
     }
 
     out
+}
+
+/// Wrap a line and keep its indentation on every row, for lists and trees.
+fn wrap_indented(line: &str, max_cols: usize) -> Vec<String> {
+    let text = line.trim_start_matches(' ');
+    let indent_cols = (line.len() - text.len()).min(max_cols / 2);
+    let budget = max_cols - indent_cols;
+    let indent = " ".repeat(indent_cols);
+    wrap_soft_words(text, budget, budget)
+        .into_iter()
+        .map(|row| format!("{indent}{row}"))
+        .collect()
 }

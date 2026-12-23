@@ -104,7 +104,7 @@ pub(super) fn fingerprint_tool(tool: &ToolExecutionView) -> u64 {
 pub(super) fn fingerprint_notice(level: NoticeLevel, code: &str, message: &str) -> u64 {
     let mut hasher = DefaultHasher::new();
     3u8.hash(&mut hasher);
-    (level == NoticeLevel::Error).hash(&mut hasher);
+    level.hash(&mut hasher);
     code.hash(&mut hasher);
     message.hash(&mut hasher);
     hasher.finish()

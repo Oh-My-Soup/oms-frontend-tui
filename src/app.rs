@@ -30,10 +30,16 @@ use crate::{
 /// Code of the `TurnFailed` event for a turn that the user cancelled.
 const CANCELLED_TURN_CODE: &str = "CANCELLED";
 
-/// Severity of an inline notice rendered in the transcript.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// What an inline notice in the transcript tells.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum NoticeLevel {
+    /// The answer to a command. Nothing is wrong.
+    Info,
+    /// Something that the user asked for was done.
+    Success,
+    /// Something needs attention, such as an unknown argument or a feature that is not available.
     Warning,
+    /// Something failed.
     Error,
 }
 
