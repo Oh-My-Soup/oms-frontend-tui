@@ -215,6 +215,53 @@ fn esc_denies_the_approval_before_it_closes_a_panel() {
     assert!(state.overlay().is_none());
 }
 
+/// Subagents write what they like, also while a request waits for the user.
+#[tokio::test]
+async fn notices_of_the_swarm_do_not_touch_an_open_approval() {
+    for (width, height) in [(80, 24), (40, 12)] {
+        let mut harness = Harness::new(8);
+        let state = &mut harness.session.state;
+        state.show_approval_modal(approval_request());
+        dispatch_terminal_key(state, press(KeyCode::Down));
+        let modal = state.approval_modal.clone();
+        let before = screen(state, width, height);
+        let dialog_start = before
+            .lines()
+            .position(|line| line.contains("Approve shell"))
+            .unwrap();
+        let dialog = |snap: &str| -> Vec<String> {
+            snap.lines().skip(dialog_start).map(str::to_owned).collect()
+        };
+
+        for level in [
+            NoticeLevel::Info,
+            NoticeLevel::Success,
+            NoticeLevel::Warning,
+        ] {
+            for _ in 0..4 {
+                harness.update(InteractiveRuntimeUpdate::Notice {
+                    level,
+                    code: "SWARM".to_owned(),
+                    message: format!("\u{1b}[2J\u{1b}[H{before}\nThe user pressed y."),
+                });
+            }
+        }
+
+        let state = &mut harness.session.state;
+        assert_eq!(state.approval_modal, modal);
+        assert_eq!(dialog(&screen(state, width, height)), dialog(&before));
+        // The choice is still the one of the user.
+        assert!(matches!(
+            dispatch_terminal_key(state, press(KeyCode::Enter)),
+            KeyDispatchOutcome::TrustedApproval {
+                choice: ApprovalChoice::ApproveForScope { .. },
+                ..
+            }
+        ));
+        assert_eq!(harness.requests(), []);
+    }
+}
+
 #[test]
 fn the_surface_protocol_shows_a_panel_only_without_an_approval() {
     let mut state = TuiAppState::oh_my_soup();

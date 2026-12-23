@@ -150,7 +150,10 @@ impl TuiAppState {
             | SettingKey::DefaultModel
             | SettingKey::ConfigPath
             | SettingKey::DeniedTools
-            | SettingKey::RestrictedPaths => false,
+            | SettingKey::RestrictedPaths
+            | SettingKey::MeshListen
+            | SettingKey::MeshControlPlane
+            | SettingKey::MeshNodeName => false,
         }
     }
 }

@@ -710,12 +710,18 @@ impl TuiAppState {
                 self.dock.session_id = Some(*session_id);
                 self.dock.active_turn_id = Some(*turn_id);
                 let clean = sanitize_terminal_text(delta);
+                // Notices can come at any time and do not cut an answer in two.
+                let last = self
+                    .transcript
+                    .iter_mut()
+                    .rev()
+                    .find(|entry| !matches!(entry, TranscriptEntry::Notice { .. }));
                 if let Some(TranscriptEntry::Assistant {
                     turn_id: existing_turn,
                     text,
                     completed,
                     ..
-                }) = self.transcript.last_mut()
+                }) = last
                 {
                     if *existing_turn == *turn_id && !*completed {
                         text.push_str(&clean);

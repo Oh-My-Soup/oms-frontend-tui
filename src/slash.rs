@@ -2,6 +2,7 @@
 
 mod catalog;
 mod help;
+mod subcommands;
 
 pub use self::catalog::BUILTIN_SLASH_COMMANDS;
 pub(crate) use self::help::{HOTKEYS_TEXT, help_text};
@@ -13,6 +14,9 @@ pub struct SlashCommandSpec {
     pub command: &'static str,
     /// Other names that run the same command. The popup finds the command by them.
     pub aliases: &'static [&'static str],
+    /// Whether the aliases are as good as the name. The popup then completes the one that was
+    /// typed, and `/help` lists all of them.
+    pub keeps_aliases: bool,
     pub category: SlashCategory,
     pub unicode_glyph: &'static str,
     pub ascii_glyph: &'static str,
@@ -20,6 +24,24 @@ pub struct SlashCommandSpec {
     pub argument: SlashArgument,
     /// Whether a live runtime worker executes the command.
     pub runtime_handled: bool,
+}
+
+impl SlashCommandSpec {
+    /// All names that run the command, the main one first.
+    pub fn names(&self) -> impl Iterator<Item = &'static str> {
+        std::iter::once(self.command).chain(self.aliases.iter().copied())
+    }
+
+    /// The name that the popup shows for `typed`, which is in lower case, or `None` if no name of
+    /// this command starts with it.
+    fn shown_name(&self, typed: &str) -> Option<&'static str> {
+        let name = self.names().find(|name| name.starts_with(typed))?;
+        Some(if self.keeps_aliases {
+            name
+        } else {
+            self.command
+        })
+    }
 }
 
 /// What follows the name of a slash command.
@@ -38,6 +60,8 @@ pub enum SlashCategory {
     Session,
     Agent,
     Context,
+    Swarm,
+    Knowledge,
     Workspace,
     System,
     Display,
@@ -45,10 +69,12 @@ pub enum SlashCategory {
 
 impl SlashCategory {
     /// All categories in the order of `/help`.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 8] = [
         Self::Session,
         Self::Agent,
         Self::Context,
+        Self::Swarm,
+        Self::Knowledge,
         Self::Workspace,
         Self::System,
         Self::Display,
@@ -59,6 +85,8 @@ impl SlashCategory {
             Self::Session => "Session",
             Self::Agent => "Agent",
             Self::Context => "Context",
+            Self::Swarm => "Swarm & Mesh",
+            Self::Knowledge => "Knowledge & Forum",
             Self::Workspace => "Workspace",
             Self::System => "System",
             Self::Display => "Display",
@@ -68,13 +96,9 @@ impl SlashCategory {
 
 /// Find a built-in command by its name or an alias, in any letter case.
 pub(crate) fn find_slash_command(name: &str) -> Option<&'static SlashCommandSpec> {
-    BUILTIN_SLASH_COMMANDS.iter().find(|spec| {
-        spec.command.eq_ignore_ascii_case(name)
-            || spec
-                .aliases
-                .iter()
-                .any(|alias| alias.eq_ignore_ascii_case(name))
-    })
+    BUILTIN_SLASH_COMMANDS
+        .iter()
+        .find(|spec| spec.names().any(|known| known.eq_ignore_ascii_case(name)))
 }
 
 /// A single filtered item inside the `/` slash-command completion popup.
@@ -93,33 +117,52 @@ pub struct PopupEntry {
 pub(crate) fn slash_popup_entries(text: &str) -> Vec<PopupEntry> {
     let lower = text.to_ascii_lowercase();
     if let Some((name, argument)) = lower.split_once(' ') {
-        return find_slash_command(name)
-            .map_or_default(|spec| argument_entries(spec, argument.trim_start()));
+        return find_slash_command(name).map_or_default(|spec| {
+            let command = spec.shown_name(name).unwrap_or(spec.command);
+            argument_entries(spec, command, argument.trim_start())
+        });
     }
 
     BUILTIN_SLASH_COMMANDS
         .iter()
-        .filter(|spec| {
-            spec.command.starts_with(&lower)
-                || spec.aliases.iter().any(|alias| alias.starts_with(&lower))
-        })
-        .map(|spec| PopupEntry {
-            label: spec.command.to_owned(),
-            completion: match spec.argument {
-                SlashArgument::None => spec.command.to_owned(),
-                SlashArgument::Optional | SlashArgument::Required => format!("{} ", spec.command),
-            },
-            unicode_glyph: spec.unicode_glyph,
-            ascii_glyph: spec.ascii_glyph,
-            description: spec.description.to_owned(),
-            opens_sub_options: spec.argument == SlashArgument::Required,
+        .filter_map(|spec| {
+            let command = spec.shown_name(&lower)?;
+            Some(word_entry(
+                spec,
+                command.to_owned(),
+                spec.argument,
+                spec.description,
+            ))
         })
         .collect()
 }
 
-/// Entries for the argument of a command, as far as its values are known here.
-fn argument_entries(spec: &SlashCommandSpec, argument: &str) -> Vec<PopupEntry> {
-    let command = spec.command;
+/// An entry for a word after which something can follow.
+fn word_entry(
+    spec: &SlashCommandSpec,
+    label: String,
+    argument: SlashArgument,
+    description: &str,
+) -> PopupEntry {
+    PopupEntry {
+        completion: match argument {
+            SlashArgument::None => label.clone(),
+            SlashArgument::Optional | SlashArgument::Required => format!("{label} "),
+        },
+        label,
+        unicode_glyph: spec.unicode_glyph,
+        ascii_glyph: spec.ascii_glyph,
+        description: description.to_owned(),
+        opens_sub_options: argument == SlashArgument::Required,
+    }
+}
+
+/// Entries for the argument of a command, as far as its values are known here. `command` is its name
+/// in the draft.
+fn argument_entries(spec: &SlashCommandSpec, command: &str, argument: &str) -> Vec<PopupEntry> {
+    if let Some(words) = subcommands::of(spec.command) {
+        return subcommands::entries(spec, command, words, argument);
+    }
     let choices = match command {
         "/settings" => return settings_entries(spec, argument),
         "/theme" => SettingKey::Theme.choices(),
@@ -176,14 +219,7 @@ fn settings_entries(spec: &SlashCommandSpec, argument: &str) -> Vec<PopupEntry> 
         .filter(|key| key.name().starts_with(argument) && !key.choices().is_empty());
     entries.extend(editable.map(|key| {
         let label = format!("{} {}", spec.command, key.name());
-        PopupEntry {
-            completion: format!("{label} "),
-            label,
-            unicode_glyph: spec.unicode_glyph,
-            ascii_glyph: spec.ascii_glyph,
-            description: key.description().to_owned(),
-            opens_sub_options: true,
-        }
+        word_entry(spec, label, SlashArgument::Required, key.description())
     }));
     entries
 }
@@ -199,15 +235,8 @@ fn value_entries(
         .iter()
         .filter(|choice| choice.value.starts_with(typed.trim_end()))
         .map(|choice| {
-            let text = format!("{before} {}", choice.value);
-            PopupEntry {
-                label: text.clone(),
-                completion: text,
-                unicode_glyph: spec.unicode_glyph,
-                ascii_glyph: spec.ascii_glyph,
-                description: choice.description.to_owned(),
-                opens_sub_options: false,
-            }
+            let label = format!("{before} {}", choice.value);
+            word_entry(spec, label, SlashArgument::None, choice.description)
         })
         .collect()
 }
@@ -228,10 +257,11 @@ mod tests {
     #[test]
     fn no_two_commands_share_a_name() {
         let mut names = BTreeSet::new();
-        for spec in BUILTIN_SLASH_COMMANDS {
-            for name in std::iter::once(&spec.command).chain(spec.aliases) {
-                assert!(names.insert(*name), "{name}");
-            }
+        for name in BUILTIN_SLASH_COMMANDS
+            .iter()
+            .flat_map(SlashCommandSpec::names)
+        {
+            assert!(names.insert(name), "{name}");
         }
     }
 
@@ -264,6 +294,18 @@ mod tests {
             ("/settings denied-tools ", vec![]),
             ("/rename l", vec![]),
             ("/nonsense ", vec![]),
+            (
+                "/swarm p",
+                vec!["/swarm post", "/swarm peers", "/swarm policy"],
+            ),
+            ("/swarm channel a", vec!["/swarm channel archive"]),
+            ("/swarm token d", vec!["/swarm token delegate"]),
+            ("/swarm add Scout find the bug", vec![]),
+            ("/irc p", vec!["/irc part"]),
+            ("/irc #", vec!["/irc #main"]),
+            ("/irc #main h", vec![]),
+            ("/forum up", vec!["/forum upvote"]),
+            ("/forum s", vec!["/forum subboards"]),
         ] {
             assert_eq!(labels(text), expected, "{text}");
         }
@@ -279,6 +321,52 @@ mod tests {
             ("/exit", "/quit"),
         ] {
             assert_eq!(labels(alias), [command], "{alias}");
+        }
+    }
+
+    /// Whoever types `/mesh` goes on with `/mesh`.
+    #[test]
+    fn swarm_and_mesh_offer_the_same_under_both_names() {
+        assert_eq!(labels("/swar"), ["/swarm"]);
+        assert_eq!(labels("/mes"), ["/mesh"]);
+        for typed in ["", "st", "channel ", "policy ", "token i"] {
+            let swarm = slash_popup_entries(&format!("/swarm {typed}"));
+            let mesh = slash_popup_entries(&format!("/MESH {typed}"));
+            assert!(!swarm.is_empty(), "{typed}");
+            let renamed: Vec<PopupEntry> = swarm
+                .into_iter()
+                .map(|entry| PopupEntry {
+                    label: entry.label.replace("/swarm", "/mesh"),
+                    completion: entry.completion.replace("/swarm", "/mesh"),
+                    ..entry
+                })
+                .collect();
+            assert_eq!(mesh, renamed, "{typed}");
+        }
+    }
+
+    /// `Enter` runs only what is complete.
+    #[test]
+    fn a_word_that_needs_something_behind_it_is_not_run_alone() {
+        for (text, is_complete) in [
+            ("/swarm status", true),
+            ("/swarm read", true),
+            ("/swarm channel", true),
+            ("/swarm add", false),
+            ("/swarm kill", false),
+            ("/mesh channel create", false),
+            ("/irc who", true),
+            ("/irc join", false),
+            ("/irc @main", false),
+            ("/forum hot", true),
+            ("/forum karma", true),
+            ("/forum upvote", false),
+            ("/forum recall", false),
+        ] {
+            let entries = slash_popup_entries(text);
+            let entry = entries.iter().find(|entry| entry.label == text);
+            let entry = entry.unwrap_or_else(|| panic!("{text}: {entries:?}"));
+            assert_eq!(!entry.opens_sub_options, is_complete, "{text}");
         }
     }
 }

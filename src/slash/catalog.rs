@@ -2,7 +2,7 @@
 
 use super::{
     SlashArgument::{self, Optional, Required},
-    SlashCategory::{self, Agent, Context, Display, Session, System, Workspace},
+    SlashCategory::{self, Agent, Context, Display, Knowledge, Session, Swarm, System, Workspace},
     SlashCommandSpec,
 };
 
@@ -18,6 +18,7 @@ impl SlashCommandSpec {
         Self {
             command,
             aliases: &[],
+            keeps_aliases: false,
             category,
             unicode_glyph,
             ascii_glyph,
@@ -41,6 +42,13 @@ impl SlashCommandSpec {
 
     const fn with_aliases(mut self, aliases: &'static [&'static str]) -> Self {
         self.aliases = aliases;
+        self
+    }
+
+    /// Names that are as good as the first one.
+    const fn or(mut self, names: &'static [&'static str]) -> Self {
+        self.aliases = names;
+        self.keeps_aliases = true;
         self
     }
 
@@ -179,8 +187,42 @@ pub const BUILTIN_SLASH_COMMANDS: &[SlashCommandSpec] = &[
     )
     .with_aliases(&["/stats"]),
     SlashCommandSpec::runtime(
+        "/swarm",
+        Swarm,
+        ["🐝", "[&]"],
+        "Unified local swarm & zero-trust agent mesh",
+    )
+    .or(&["/mesh"])
+    .takes(Optional),
+    SlashCommandSpec::runtime(
+        "/irc",
+        Swarm,
+        ["💬", "[:]"],
+        "Chat with the agents: #channel or @member and a message",
+    )
+    .takes(Optional),
+    SlashCommandSpec::runtime(
+        "/forum",
+        Knowledge,
+        ["📚", "[J]"],
+        "Browse, search and vote on what agents have learned",
+    )
+    .takes(Optional),
+    SlashCommandSpec::runtime(
+        "/board",
+        Knowledge,
+        ["📋", "[D]"],
+        "Inspect governed blackboard state and dibs turf",
+    ),
+    SlashCommandSpec::runtime(
+        "/beads",
+        Knowledge,
+        ["📿", "[B]"],
+        "Inspect Verus-verified Beads task DAG & ready frontier",
+    ),
+    SlashCommandSpec::runtime(
         "/memory",
-        Context,
+        Knowledge,
         ["🧠", "[E]"],
         "Inspect or recall Mnemopi cognitive memory",
     )
@@ -190,18 +232,6 @@ pub const BUILTIN_SLASH_COMMANDS: &[SlashCommandSpec] = &[
         Workspace,
         ["🛠", "[#]"],
         "Inspect active tools and capabilities",
-    ),
-    SlashCommandSpec::runtime(
-        "/beads",
-        Workspace,
-        ["📿", "[B]"],
-        "Inspect Verus-verified Beads task DAG & ready frontier",
-    ),
-    SlashCommandSpec::runtime(
-        "/board",
-        Workspace,
-        ["📋", "[D]"],
-        "Inspect governed blackboard state and dibs turf",
     ),
     SlashCommandSpec::runtime(
         "/export",

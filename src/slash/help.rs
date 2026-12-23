@@ -5,30 +5,37 @@ use std::fmt::Write as _;
 use super::{BUILTIN_SLASH_COMMANDS, SlashCategory};
 
 /// Columns for the names of the categories.
-const LABEL_COLS: usize = 11;
+const LABEL_COLS: usize = 19;
 
-/// Every command under its category, and the most important keys.
+/// Every command under its category, and the most important keys. The lines fit on a screen with 80
+/// columns.
 pub(crate) fn help_text() -> String {
     let mut text = "Type / to see what a command does.".to_owned();
     for category in SlashCategory::ALL {
         let commands: Vec<&str> = BUILTIN_SLASH_COMMANDS
             .iter()
             .filter(|spec| spec.category == category)
-            .map(|spec| spec.command)
+            .flat_map(|spec| {
+                let shown = if spec.keeps_aliases { usize::MAX } else { 1 };
+                spec.names().take(shown)
+            })
             .collect();
-        #[expect(
-            clippy::let_underscore_must_use,
-            reason = "writing to a String cannot fail"
-        )]
-        let _ = write!(
-            text,
-            "\n{:<LABEL_COLS$}{}",
-            category.label(),
-            commands.join(" ")
-        );
+        push_line(&mut text, category.label(), &commands.join(" "));
     }
-    text.push_str("\nKeys       Enter send · Shift+Tab effort · Ctrl+O expand · Ctrl+C quit");
+    push_line(
+        &mut text,
+        "Keys",
+        "Enter send · Shift+Tab effort · Ctrl+O full · Ctrl+C quit",
+    );
     text
+}
+
+fn push_line(text: &mut String, label: &str, content: &str) {
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "writing to a String cannot fail"
+    )]
+    let _ = write!(text, "\n{label:<LABEL_COLS$}{content}");
 }
 
 /// All key bindings, one line for each place. The lines fit on a screen with 80 columns.
@@ -44,3 +51,32 @@ Commands   Up, Down choose · Tab complete · Enter run · Esc close
 Sessions   Up, Down, Ctrl+P, Ctrl+N choose · Enter resume · Esc close
 Settings   Up, Down choose · Left, Right, Enter, Space change · Esc close
 Approvals  Y, S allow · N, Esc deny · Up, Down, Enter choose · Page keys";
+
+#[cfg(test)]
+mod tests {
+    use unicode_width::UnicodeWidthStr;
+
+    use super::*;
+
+    #[test]
+    fn help_lists_every_command_once_and_groups_the_swarm_and_the_forum() {
+        let text = help_text();
+        for spec in BUILTIN_SLASH_COMMANDS {
+            let count = text
+                .split_whitespace()
+                .filter(|word| *word == spec.command)
+                .count();
+            assert_eq!(count, 1, "{}: {text}", spec.command);
+        }
+        for line in [
+            "Swarm & Mesh       /swarm /mesh /irc",
+            "Knowledge & Forum  /forum /board /beads /memory",
+        ] {
+            assert!(text.lines().any(|shown| shown == line), "{line}: {text}");
+        }
+        // A notice is indented by four columns.
+        for line in text.lines() {
+            assert!(line.width() <= 76, "{line}");
+        }
+    }
+}

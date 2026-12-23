@@ -173,7 +173,7 @@ impl TuiAppState {
     }
 
     /// Returns `true` when `raw` is a slash command that a live runtime worker can
-    /// handle (such as `/model`, `/provider`, `/tools`, `/memory`, `/beads`, `/doctor`).
+    /// handle (such as `/model`, `/provider`, `/tools`, `/swarm`, `/forum`, `/doctor`).
     pub fn is_runtime_handled_slash_command(raw: &str) -> bool {
         raw.split_whitespace()
             .next()
@@ -190,15 +190,16 @@ fn notice_code(command: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::slash::BUILTIN_SLASH_COMMANDS;
+    use crate::slash::{BUILTIN_SLASH_COMMANDS, SlashCommandSpec};
 
     #[test]
     fn no_listed_command_or_alias_is_sent_as_a_prompt() {
-        for spec in BUILTIN_SLASH_COMMANDS {
-            for name in std::iter::once(&spec.command).chain(spec.aliases) {
-                let effect = TuiAppState::new().execute_slash_command(name);
-                assert_ne!(effect, SlashCommandEffect::NotASlashCommand, "{name}");
-            }
+        for name in BUILTIN_SLASH_COMMANDS
+            .iter()
+            .flat_map(SlashCommandSpec::names)
+        {
+            let effect = TuiAppState::new().execute_slash_command(name);
+            assert_ne!(effect, SlashCommandEffect::NotASlashCommand, "{name}");
         }
     }
 

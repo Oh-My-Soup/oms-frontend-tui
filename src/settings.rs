@@ -94,10 +94,13 @@ pub enum SettingKey {
     ConfigPath,
     DeniedTools,
     RestrictedPaths,
+    MeshListen,
+    MeshControlPlane,
+    MeshNodeName,
 }
 
 impl SettingKey {
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 19] = [
         Self::ApprovalMode,
         Self::ShellSandbox,
         Self::BrowserPublicSubresources,
@@ -114,6 +117,9 @@ impl SettingKey {
         Self::ConfigPath,
         Self::DeniedTools,
         Self::RestrictedPaths,
+        Self::MeshListen,
+        Self::MeshControlPlane,
+        Self::MeshNodeName,
     ];
 
     /// The name that `/settings <name> <value>` takes.
@@ -135,6 +141,9 @@ impl SettingKey {
             Self::ConfigPath => "config",
             Self::DeniedTools => "denied-tools",
             Self::RestrictedPaths => "restricted-paths",
+            Self::MeshListen => "mesh-listen",
+            Self::MeshControlPlane => "mesh-control-plane",
+            Self::MeshNodeName => "mesh-node-name",
         }
     }
 
@@ -172,6 +181,9 @@ impl SettingKey {
             Self::ConfigPath => "Config file",
             Self::DeniedTools => "Denied tools",
             Self::RestrictedPaths => "Restricted paths",
+            Self::MeshListen => "Mesh address",
+            Self::MeshControlPlane => "Mesh control plane",
+            Self::MeshNodeName => "Mesh node name",
         }
     }
 
@@ -190,7 +202,10 @@ impl SettingKey {
             | Self::DefaultModel
             | Self::ConfigPath
             | Self::DeniedTools
-            | Self::RestrictedPaths => SettingGroup::ReadOnly,
+            | Self::RestrictedPaths
+            | Self::MeshListen
+            | Self::MeshControlPlane
+            | Self::MeshNodeName => SettingGroup::ReadOnly,
         }
     }
 
@@ -219,6 +234,9 @@ impl SettingKey {
             Self::RestrictedPaths => {
                 "Always ask, also with YOLO. Set `restricted_paths` in the config file"
             }
+            Self::MeshListen => "Where other nodes can connect. Set `mesh_listen` in the file",
+            Self::MeshControlPlane => "The mesh to join. Set `mesh_control_plane` in the file",
+            Self::MeshNodeName => "The name of this node. Set `mesh_node_name` in the file",
         }
     }
 
@@ -289,7 +307,10 @@ impl SettingKey {
             | Self::DefaultModel
             | Self::ConfigPath
             | Self::DeniedTools
-            | Self::RestrictedPaths => Vec::new(),
+            | Self::RestrictedPaths
+            | Self::MeshListen
+            | Self::MeshControlPlane
+            | Self::MeshNodeName => Vec::new(),
         }
     }
 
@@ -321,7 +342,10 @@ impl SettingKey {
             | Self::DefaultModel
             | Self::ConfigPath
             | Self::DeniedTools
-            | Self::RestrictedPaths => None,
+            | Self::RestrictedPaths
+            | Self::MeshListen
+            | Self::MeshControlPlane
+            | Self::MeshNodeName => None,
         }
     }
 }
@@ -425,6 +449,7 @@ mod tests {
             ("Thinking_Effort", SettingKey::ThinkingEffort),
             ("composer_shape", SettingKey::ComposerShape),
             ("restricted_paths", SettingKey::RestrictedPaths),
+            ("mesh_control_plane", SettingKey::MeshControlPlane),
         ] {
             assert_eq!(SettingKey::parse(config_key), Some(key), "{config_key}");
         }
