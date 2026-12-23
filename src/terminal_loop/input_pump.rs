@@ -9,7 +9,7 @@ use std::{
 use crossterm::event::{self, Event};
 use tokio::sync::mpsc;
 
-use super::{paste_detection::PasteDetector, session::TerminalInputEvent};
+use super::{messages::TerminalInputEvent, paste_detection::PasteDetector};
 
 /// Whether the console reports pasted text as key presses.
 const PASTE_ARRIVES_AS_KEYS: bool = cfg!(windows);

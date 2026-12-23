@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
-use super::{keys::ends_session, session::TerminalInputEvent};
+use super::{keys::ends_session, messages::TerminalInputEvent};
 
 /// Keys that arrive without a pause of this length belong together. Shorter than the time a key
 /// is held down.

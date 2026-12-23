@@ -6,6 +6,7 @@ mod answer_guard;
 mod guard;
 mod input_pump;
 mod keys;
+mod messages;
 mod panic_report;
 mod paste_detection;
 mod session;
@@ -13,8 +14,6 @@ mod session;
 pub use self::{
     guard::TerminalGuard,
     keys::{KeyDispatchOutcome, dispatch_terminal_key},
-    session::{
-        InteractiveRuntimeUpdate, InteractiveSessionError, InteractiveTuiSession,
-        TerminalInputEvent, WorkerRequest, sanitize_pasted_text,
-    },
+    messages::{InteractiveRuntimeUpdate, TerminalInputEvent, WorkerRequest},
+    session::{InteractiveSessionError, InteractiveTuiSession, sanitize_pasted_text},
 };

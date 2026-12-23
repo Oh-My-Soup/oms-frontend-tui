@@ -10,7 +10,7 @@ use std::{
 };
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use oms_contracts::{EngineEvent, RunId, TurnId};
+use oms_contracts::{EngineEvent, RunId};
 use ratatui::{Frame, Terminal, backend::CrosstermBackend};
 use thiserror::Error;
 use tokio::{
@@ -23,6 +23,7 @@ use super::{
     guard::{TerminalGuard, env_lacks_true_color},
     input_pump::pump_terminal_input,
     keys::{KeyDispatchOutcome, dispatch_terminal_key_inner, ends_session},
+    messages::{InteractiveRuntimeUpdate, TerminalInputEvent, WorkerRequest},
 };
 use crate::{
     app::{NoticeLevel, TuiAppState, UiChromeConfig},
@@ -30,7 +31,6 @@ use crate::{
         ApprovalChannelError, ApprovalDismissReason, ApprovalLifecycleEvent, TrustedApprovalDriver,
     },
     render::{reduce_to_256_colors, render_oh_my_soup_frame},
-    theme::ThinkingEffort,
     tsp::sanitize_terminal_text,
 };
 
@@ -47,24 +47,6 @@ pub enum InteractiveSessionError {
     PromptChannelClosed,
 }
 
-/// Host terminal input event pumped into [`InteractiveTuiSession`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum TerminalInputEvent {
-    Key(KeyEvent),
-    /// One key that arrived the way pasted text does. It counts as typed, but answers no approval
-    /// prompt.
-    PastedKey(KeyEvent),
-    Paste(String),
-    Resize(u16, u16),
-}
-
-/// Unified FIFO request sent from [`InteractiveTuiSession`] to a background runtime worker.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum WorkerRequest {
-    Prompt(String),
-    Command(String),
-}
-
 /// Normalize and sanitize bracketed-paste text:
 /// - Normalizes `\r\n` and `\r` to `\n`
 /// - Strips ANSI escapes, Unicode Bidi controls, and C0/C1 control characters other than `\n` and `\t`
@@ -73,37 +55,6 @@ pub fn sanitize_pasted_text(raw: &str) -> String {
     let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
     let sanitized = sanitize_terminal_text(&normalized);
     sanitized.replace('\t', "    ")
-}
-
-/// Live background runtime event streamed into [`InteractiveTuiSession`].
-#[derive(Debug, Clone)]
-pub enum InteractiveRuntimeUpdate {
-    /// Canonical `oms_contracts::EngineEvent` from `oms-runtime::SessionCoordinator`.
-    Engine(EngineEvent),
-    /// Streaming assistant thinking delta + incremental token count.
-    ThinkingDelta {
-        turn_id: TurnId,
-        delta: String,
-        tokens_delta: u64,
-    },
-    /// Token throughput & context usage telemetry update.
-    Telemetry {
-        tok_per_sec: Option<f64>,
-        context_used_tokens: Option<u64>,
-    },
-    /// Live powerline chrome update (e.g., after `/model`, `/provider`, or `/mode`).
-    ChromeUpdate {
-        model_label: Option<String>,
-        thinking_effort: Option<ThinkingEffort>,
-        context_window_tokens: Option<u64>,
-        status_label: Option<String>,
-    },
-    /// Inline sanitized notice card rendered in the transcript.
-    Notice {
-        level: NoticeLevel,
-        code: String,
-        message: String,
-    },
 }
 
 /// Interactive terminal controller binding `TuiAppState`, `TrustedApprovalDriver` (`R16`),
