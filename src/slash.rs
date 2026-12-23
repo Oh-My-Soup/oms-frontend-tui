@@ -219,7 +219,7 @@ fn settings_entries(spec: &SlashCommandSpec, argument: &str) -> Vec<PopupEntry> 
         .filter(|key| key.name().starts_with(argument) && !key.choices().is_empty());
     entries.extend(editable.map(|key| {
         let label = format!("{} {}", spec.command, key.name());
-        word_entry(spec, label, SlashArgument::Required, key.description())
+        word_entry(spec, label, SlashArgument::Optional, key.description())
     }));
     entries
 }
@@ -309,6 +309,14 @@ mod tests {
         ] {
             assert_eq!(labels(text), expected, "{text}");
         }
+    }
+
+    #[test]
+    fn choosing_a_setting_name_explains_it_instead_of_selecting_a_value() {
+        let entry = slash_popup_entries("/settings app").remove(0);
+        assert_eq!(entry.label, "/settings approval");
+        assert!(!entry.opens_sub_options);
+        assert_eq!(entry.completion, "/settings approval ");
     }
 
     #[test]
