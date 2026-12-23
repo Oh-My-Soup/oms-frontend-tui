@@ -1,7 +1,10 @@
 //! `/settings` with words behind it: list the settings, explain one, or change it.
 
 use super::{NoticeLevel, SlashCommandEffect, TuiAppState};
-use crate::settings::{SettingKey, SettingRow};
+use crate::{
+    overlay::PendingChanges,
+    settings::{SettingKey, SettingRow},
+};
 
 /// The code of the notices.
 const CODE: &str = "SETTINGS";
@@ -24,12 +27,14 @@ impl TuiAppState {
                 .iter()
                 .any(|word| name.eq_ignore_ascii_case(word))
         {
-            self.push_notice(NoticeLevel::Info, CODE, list(&rows));
+            let text = list(&rows, self.pending_settings());
+            self.push_notice(NoticeLevel::Info, CODE, text);
             return SlashCommandEffect::Handled;
         }
         match find_change(&rows, name, value) {
             Ok(Request::Explain(row)) => {
-                self.push_notice(NoticeLevel::Info, CODE, explain(row));
+                let text = explain(row, self.pending_settings());
+                self.push_notice(NoticeLevel::Info, CODE, text);
                 SlashCommandEffect::Handled
             }
             Ok(Request::Change { key, value }) => self.change_setting(key, value),
@@ -47,6 +52,12 @@ impl TuiAppState {
             if key == SettingKey::ExpandedOutput {
                 return SlashCommandEffect::Handled;
             }
+        } else if self.dock.active_turn_id.is_some() {
+            let text = format!(
+                "{} changes to {value} when the running turn is over.",
+                key.label()
+            );
+            self.push_notice(NoticeLevel::Info, CODE, text);
         }
         SlashCommandEffect::SettingChanged { key, value }
     }
@@ -107,7 +118,7 @@ fn find_change<'row>(
     }
 }
 
-fn list(rows: &[SettingRow]) -> String {
+fn list(rows: &[SettingRow], pending: &PendingChanges) -> String {
     let width = widest(rows.iter().map(|row| row.key.name()));
     let mut lines = vec!["Change one with `/settings <name> <value>`.".to_owned()];
     let mut group = None;
@@ -119,16 +130,16 @@ fn list(rows: &[SettingRow]) -> String {
         lines.push(format!(
             "  {:width$}  {}",
             row.key.name(),
-            value_with_note(row)
+            value_with_note(row, pending)
         ));
     }
     lines.join("\n")
 }
 
-fn explain(row: &SettingRow) -> String {
+fn explain(row: &SettingRow, pending: &PendingChanges) -> String {
     let width = widest(row.choices.iter().copied());
     let mut lines = vec![
-        format!("{}: {}", row.key.label(), value_with_note(row)),
+        format!("{}: {}", row.key.label(), value_with_note(row, pending)),
         format!("{}.", row.key.description()),
     ];
     lines.extend(
@@ -145,7 +156,10 @@ fn widest<'text>(texts: impl Iterator<Item = &'text str>) -> usize {
     texts.map(str::len).max().unwrap_or_default()
 }
 
-fn value_with_note(row: &SettingRow) -> String {
+fn value_with_note(row: &SettingRow, pending: &PendingChanges) -> String {
+    if let Some(value) = pending.value(row.key) {
+        return format!("{value}  applying…  (now {})", row.value);
+    }
     match &row.note {
         Some(note) => format!("{}  ({note})", row.value),
         None => row.value.clone(),

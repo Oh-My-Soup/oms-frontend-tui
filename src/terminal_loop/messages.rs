@@ -18,6 +18,9 @@ pub enum TerminalInputEvent {
     /// One key that arrived the way pasted text does. It counts as typed, but answers no approval
     /// prompt, resumes no session and changes no setting.
     PastedKey(KeyEvent),
+    /// One key that arrived together with others, where nothing marks pasted text. Over a slow
+    /// connection typed keys arrive like that too, so it only answers no approval prompt.
+    BurstKey(KeyEvent),
     Paste(String),
     Resize(u16, u16),
 }

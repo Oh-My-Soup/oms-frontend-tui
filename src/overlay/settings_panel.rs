@@ -1,6 +1,5 @@
-//! The settings panel: its filter, its selection and the changes that the host has not confirmed.
-
-use std::collections::BTreeMap;
+//! The settings panel: its filter and its selection, and the changes that the host has not
+//! confirmed.
 
 use super::{SelectionStep, filter::FilterInput};
 use crate::settings::{SettingKey, SettingRow};
@@ -28,7 +27,6 @@ pub struct SettingsPanel {
     filter: FilterInput,
     /// Position among the rows that match the filter.
     selected: usize,
-    pending: BTreeMap<SettingKey, SettingChange>,
 }
 
 impl SettingsPanel {
@@ -69,48 +67,62 @@ impl SettingsPanel {
     pub(crate) fn move_selection(&mut self, step: SelectionStep, rows: &[SettingRow]) {
         self.selected = step.apply(self.selected, self.visible(rows).len());
     }
+}
 
-    /// The change of a setting that the host has not dealt with yet.
-    pub fn pending(&self, key: SettingKey) -> Option<&SettingChange> {
-        self.pending.get(&key)
+/// The changes that the host has not dealt with yet, the oldest first. They outlive the panel, and
+/// the slash commands add to them too.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct PendingChanges(Vec<(SettingKey, SettingChange)>);
+
+impl PendingChanges {
+    pub(crate) fn add(&mut self, key: SettingKey, change: SettingChange) {
+        self.0.push((key, change));
+    }
+
+    /// Forget a change that did not reach the host. The one before it still counts.
+    pub(crate) fn forget(&mut self, number: u64) {
+        self.0.retain(|(_, change)| change.number != number);
+    }
+
+    /// The host has dealt with all changes up to this number.
+    pub(crate) fn confirm(&mut self, applied_change: u64) {
+        self.0.retain(|(_, change)| change.number > applied_change);
+    }
+
+    /// The value that a setting gets, if it is not in effect yet.
+    pub(crate) fn value(&self, key: SettingKey) -> Option<&str> {
+        self.0
+            .iter()
+            .rev()
+            .find(|(changed, _)| *changed == key)
+            .map(|(_, change)| change.value.as_str())
     }
 
     /// The value that the user sees: the chosen one, also before it is in effect.
-    pub fn shown_value<'this>(&'this self, row: &'this SettingRow) -> &'this str {
-        self.pending(row.key)
-            .map_or(row.value.as_str(), |change| change.value.as_str())
+    pub(crate) fn shown_value<'this>(&'this self, row: &'this SettingRow) -> &'this str {
+        self.value(row.key).unwrap_or(&row.value)
+    }
+
+    /// Whether a key can change the setting. The config can hold a value that is not on the list,
+    /// such as a list of tools. A key could not bring it back, so it does not replace it either.
+    pub(crate) fn can_step(&self, row: &SettingRow) -> bool {
+        self.position(row).is_some()
+    }
+
+    fn position(&self, row: &SettingRow) -> Option<usize> {
+        let shown = self.shown_value(row);
+        row.choices.iter().position(|value| *value == shown)
     }
 
     /// The value that `step` leads to from the shown one. `None` if it stays the same.
     pub(crate) fn next_value(&self, row: &SettingRow, step: ValueStep) -> Option<&'static str> {
-        let shown = self.shown_value(row);
-        let position = row.choices.iter().position(|value| *value == shown);
-        let next = match (step, position) {
-            // The config can hold a value that is not on the list, such as a list of tools.
-            (_, None) => 0,
-            (ValueStep::Previous, Some(at)) => at.checked_sub(1)?,
-            (ValueStep::Next, Some(at)) => at + 1,
-            (ValueStep::Cycle, Some(at)) => (at + 1) % row.choices.len(),
+        let at = self.position(row)?;
+        let next = match step {
+            ValueStep::Previous => at.checked_sub(1)?,
+            ValueStep::Next => at + 1,
+            ValueStep::Cycle => (at + 1) % row.choices.len(),
         };
-        row.choices
-            .get(next)
-            .copied()
-            .filter(|value| *value != shown)
-    }
-
-    pub(crate) fn note_change(&mut self, key: SettingKey, change: SettingChange) {
-        self.pending.insert(key, change);
-    }
-
-    /// Forget a change that did not reach the host.
-    pub(crate) fn forget_change(&mut self, number: u64) {
-        self.pending.retain(|_, change| change.number != number);
-    }
-
-    /// The host has dealt with all changes up to this number.
-    pub(crate) fn confirm_changes(&mut self, applied_change: u64) {
-        self.pending
-            .retain(|_, change| change.number > applied_change);
+        row.choices.get(next).copied().filter(|_| next != at)
     }
 }
 
@@ -120,7 +132,7 @@ mod tests {
 
     #[test]
     fn arrows_stop_at_the_ends_and_enter_goes_around() {
-        let panel = SettingsPanel::default();
+        let pending = PendingChanges::default();
         let row = |value: &str| SettingRow::editable(SettingKey::ApprovalMode, value);
         for (value, step, expected) in [
             ("default", ValueStep::Previous, None),
@@ -128,34 +140,60 @@ mod tests {
             ("yolo", ValueStep::Next, None),
             ("yolo", ValueStep::Previous, Some("prompt-all")),
             ("yolo", ValueStep::Cycle, Some("default")),
-            ("something else", ValueStep::Next, Some("default")),
         ] {
             assert_eq!(
-                panel.next_value(&row(value), step),
+                pending.next_value(&row(value), step),
                 expected,
                 "{value} {step:?}"
             );
         }
         let fixed = SettingRow::read_only(SettingKey::ConfigPath, "/etc/config.toml");
-        assert_eq!(panel.next_value(&fixed, ValueStep::Cycle), None);
+        assert_eq!(pending.next_value(&fixed, ValueStep::Cycle), None);
+    }
+
+    /// The first pack on the list has the shell.
+    #[test]
+    fn a_list_of_tools_is_not_replaced_by_a_step() {
+        let pending = PendingChanges::default();
+        let row = SettingRow::editable(SettingKey::ToolPack, "files");
+        for step in [ValueStep::Previous, ValueStep::Next, ValueStep::Cycle] {
+            assert_eq!(pending.next_value(&row, step), None, "{step:?}");
+        }
+        assert!(!pending.can_step(&row));
     }
 
     #[test]
     fn a_change_is_shown_until_the_host_has_dealt_with_it() {
-        let mut panel = SettingsPanel::default();
+        let mut pending = PendingChanges::default();
         let row = SettingRow::editable(SettingKey::Memory, "off");
         for (number, value) in [(4, "local"), (5, "mnemopi")] {
             let change = SettingChange {
                 number,
                 value: value.to_owned(),
             };
-            panel.note_change(row.key, change);
+            pending.add(row.key, change);
         }
         // The answer to the change before does not bring the old value back.
-        panel.confirm_changes(4);
-        assert_eq!(panel.shown_value(&row), "mnemopi");
-        panel.confirm_changes(5);
-        assert_eq!(panel.shown_value(&row), "off");
+        pending.confirm(4);
+        assert_eq!(pending.shown_value(&row), "mnemopi");
+        pending.confirm(5);
+        assert_eq!(pending.shown_value(&row), "off");
+    }
+
+    #[test]
+    fn a_change_that_was_not_sent_leaves_the_one_before_it() {
+        let mut pending = PendingChanges::default();
+        for (number, value) in [(1, "yolo"), (2, "default")] {
+            let change = SettingChange {
+                number,
+                value: value.to_owned(),
+            };
+            pending.add(SettingKey::ApprovalMode, change);
+        }
+        pending.forget(2);
+        assert_eq!(pending.value(SettingKey::ApprovalMode), Some("yolo"));
+        pending.forget(1);
+        assert_eq!(pending.value(SettingKey::ApprovalMode), None);
     }
 
     #[test]

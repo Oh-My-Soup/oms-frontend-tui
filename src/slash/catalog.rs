@@ -233,6 +233,13 @@ pub const BUILTIN_SLASH_COMMANDS: &[SlashCommandSpec] = &[
         ["🛠", "[#]"],
         "Inspect active tools and capabilities",
     ),
+    // In front of `/export`, which writes a file: `/ex` and `/exp` find both.
+    SlashCommandSpec::local(
+        "/expand",
+        Display,
+        ["⤢", "[+]"],
+        "Toggle expanded thinking and tool output (Ctrl+O)",
+    ),
     SlashCommandSpec::runtime(
         "/export",
         Session,
@@ -282,12 +289,6 @@ pub const BUILTIN_SLASH_COMMANDS: &[SlashCommandSpec] = &[
         Display,
         ["🧹", "[X]"],
         "Clear transcript and restore welcome card",
-    ),
-    SlashCommandSpec::local(
-        "/expand",
-        Display,
-        ["⤢", "[+]"],
-        "Toggle expanded thinking and tool output (Ctrl+O)",
     ),
     SlashCommandSpec::local("/hotkeys", Display, ["🎹", "[K]"], "Show all key bindings"),
     SlashCommandSpec::local(

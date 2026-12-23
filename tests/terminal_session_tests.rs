@@ -1188,6 +1188,39 @@ fn small_terminal_scrolls_through_all_text_and_keeps_choices() {
 }
 
 #[test]
+fn a_draft_leaves_only_deliberate_keys_for_the_approval_prompt() {
+    let mut state = approval_state("command: ls");
+    state.composer.set_text("abc");
+    let before = state.approval_modal.clone();
+    for letter in ['y', 'Y', 's', 'S', 'j', 'k'] {
+        assert_eq!(
+            dispatch_terminal_key(&mut state, press(KeyCode::Char(letter))),
+            KeyDispatchOutcome::None,
+            "{letter}"
+        );
+        assert_eq!(state.approval_modal, before, "{letter}");
+    }
+    assert_eq!(state.composer.text(), "abc");
+
+    dispatch_terminal_key(&mut state, press(KeyCode::Down));
+    let mut denied = state.clone();
+    assert!(matches!(
+        dispatch_terminal_key(&mut state, press(KeyCode::Enter)),
+        KeyDispatchOutcome::TrustedApproval {
+            choice: ApprovalChoice::ApproveForScope { .. },
+            ..
+        }
+    ));
+    assert!(matches!(
+        dispatch_terminal_key(&mut denied, press(KeyCode::Char('n'))),
+        KeyDispatchOutcome::TrustedApproval {
+            choice: ApprovalChoice::Deny { .. },
+            ..
+        }
+    ));
+}
+
+#[test]
 fn hidden_text_is_reported_at_every_terminal_height() {
     let state = approval_state(&thirty_line_summary());
     for height in 1..=24 {

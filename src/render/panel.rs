@@ -225,7 +225,8 @@ fn filter_row(theme: &OmsTheme, filter: &FilterInput, cols: usize) -> (Row, usiz
 }
 
 /// The part of `len` rows that fits into `capacity` and holds `selected`, in the middle if it can.
-/// It has whole entries of `entry_rows` rows, unless not even one fits.
+/// It has whole entries of `entry_rows` rows, unless not even one fits. If `selected` is larger,
+/// its end stays visible: the rows in front can be the title of a group.
 fn visible_rows(
     len: usize,
     selected: &Range<usize>,
@@ -236,8 +237,10 @@ fn visible_rows(
     if count >= entry_rows {
         count -= count % entry_rows;
     }
-    let spare = count.saturating_sub(selected.len());
-    let start = selected.start.saturating_sub(spare / 2).min(len - count);
+    let start = match count.checked_sub(selected.len()) {
+        Some(spare) => selected.start.saturating_sub(spare / 2).min(len - count),
+        None => selected.end - count,
+    };
     let start = start - start % entry_rows;
     start..start + count
 }
@@ -327,6 +330,13 @@ pub(super) fn row_color(theme: &OmsTheme, is_selected: bool) -> Color {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_end_of_a_selection_that_does_not_fit_is_visible() {
+        assert_eq!(visible_rows(9, &(3..5), 1, 1), 4..5);
+        // The headline of a session says more than its details.
+        assert_eq!(visible_rows(8, &(2..4), 2, 1), 2..3);
+    }
 
     #[test]
     fn the_window_has_whole_entries_and_the_selected_one() {

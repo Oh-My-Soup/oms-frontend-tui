@@ -8,7 +8,7 @@ use ratatui::{
 use super::panel::{PanelContent, Row, inner_cols, row_color, style};
 use crate::{
     app::TuiAppState,
-    overlay::SettingsPanel,
+    overlay::{PendingChanges, SettingsPanel},
     settings::{SettingKey, SettingRow},
     text_layout::{display_width, wrap_soft_words},
     theme::{OmsTheme, SymbolPreset},
@@ -27,6 +27,7 @@ pub(super) fn render_settings_panel<'state>(
     width: usize,
 ) -> PanelContent<'state> {
     let rows = state.settings_rows();
+    let pending = state.pending_settings();
     let visible = panel.visible(&rows);
     let selected = panel.selected_index().min(visible.len().saturating_sub(1));
     let label_cols = LABEL_COLS.min(inner_cols(width) / 2);
@@ -50,7 +51,7 @@ pub(super) fn render_settings_panel<'state>(
         }
         body.push(setting_row(
             theme,
-            panel,
+            pending,
             row,
             label_cols,
             index == selected,
@@ -75,9 +76,9 @@ pub(super) fn render_settings_panel<'state>(
         body,
         selected: selected_rows,
         entry_rows: 1,
-        details: detail_rows(theme, state, panel, current, inner_cols(width)),
+        details: detail_rows(theme, state, current, inner_cols(width)),
         hints: match (
-            current.is_some_and(SettingRow::is_editable),
+            current.is_some_and(|row| pending.can_step(row)),
             panel.filter().is_empty(),
         ) {
             (true, true) => "↑/↓ choose · ←/→, enter or space change · type to filter · esc close",
@@ -89,7 +90,7 @@ pub(super) fn render_settings_panel<'state>(
 
 fn setting_row(
     theme: &OmsTheme,
-    panel: &SettingsPanel,
+    pending: &PendingChanges,
     row: &SettingRow,
     label_cols: usize,
     is_selected: bool,
@@ -101,8 +102,8 @@ fn setting_row(
     };
     let label = row.key.label();
     let gap = label_cols.saturating_sub(2 + display_width(label)).max(1);
-    let shown = panel.shown_value(row);
-    let value = if is_selected && row.is_editable() {
+    let shown = pending.shown_value(row);
+    let value = if is_selected && pending.can_step(row) {
         let [before, after] = if theme.symbol_preset == SymbolPreset::Ascii {
             ["< ", " >"]
         } else {
@@ -121,7 +122,7 @@ fn setting_row(
         ),
         Span::styled(value, value_style(theme, row, shown)),
     ];
-    if panel.pending(row.key).is_some() {
+    if pending.value(row.key).is_some() {
         left.push(Span::styled("  applying…", style(theme, theme.warning)));
     } else if row.note.is_some() {
         left.push(Span::styled("  *", style(theme, theme.warning)));
@@ -148,7 +149,6 @@ fn value_style(theme: &OmsTheme, row: &SettingRow, shown: &str) -> Style {
 fn detail_rows(
     theme: &OmsTheme,
     state: &TuiAppState,
-    panel: &SettingsPanel,
     row: Option<&SettingRow>,
     cols: usize,
 ) -> Vec<Row> {
@@ -164,10 +164,18 @@ fn detail_rows(
         );
     } else if let Some(row) = row {
         rows.push(Row::text(row.key.description(), style(theme, theme.muted)));
-        if let Some(note) = &row.note {
+        if row.is_editable() && !state.pending_settings().can_step(row) {
+            rows.push(Row::text(
+                format!(
+                    "Change your own value with `/settings {} <value>`",
+                    row.key.name()
+                ),
+                style(theme, theme.text),
+            ));
+        } else if let Some(note) = &row.note {
             rows.push(Row::text(format!("* {note}"), style(theme, theme.warning)));
         } else {
-            let shown = panel.shown_value(row);
+            let shown = state.pending_settings().shown_value(row);
             let choices = row.key.choices();
             let meaning = choices.iter().find(|choice| choice.value == shown);
             rows.extend(meaning.map(|choice| {

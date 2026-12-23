@@ -2,7 +2,10 @@
 
 use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
 
-use crate::slash::{PopupEntry, slash_popup_entries};
+use crate::{
+    overlay::SelectionStep,
+    slash::{PopupEntry, is_complete_without, slash_popup_entries},
+};
 
 /// Multi-line cursor-aware composer editor state with prompt history & live `/` popup filtering.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -12,7 +15,8 @@ pub struct ComposerEditor {
     history: Vec<String>,
     history_index: Option<usize>,
     saved_draft: Option<(String, usize)>,
-    popup_selected: usize,
+    /// The popup entry that a key has chosen.
+    popup_selected: Option<usize>,
     popup_dismissed: bool,
 }
 
@@ -37,11 +41,6 @@ impl ComposerEditor {
         self.clamped_grapheme_boundary(self.cursor_byte)
     }
 
-    /// Currently highlighted index inside the slash-command popup.
-    pub fn popup_selected(&self) -> usize {
-        self.popup_selected
-    }
-
     /// Submitted prompt history entries.
     pub fn history(&self) -> &[String] {
         &self.history
@@ -49,14 +48,14 @@ impl ComposerEditor {
 
     /// Whether any text, history, or popup interaction has occurred.
     pub fn has_activity(&self) -> bool {
-        !self.text.is_empty() || !self.history.is_empty() || self.popup_selected > 0
+        !self.text.is_empty() || !self.history.is_empty() || self.popup_selected.is_some()
     }
 
     /// Replace the entire draft text and move the cursor to the end.
     pub fn set_text(&mut self, next: impl Into<String>) {
         self.text = next.into();
         self.cursor_byte = self.text.len();
-        self.popup_selected = 0;
+        self.popup_selected = None;
         self.popup_dismissed = false;
         self.detach_history();
     }
@@ -65,7 +64,7 @@ impl ComposerEditor {
     pub fn clear(&mut self) {
         self.text.clear();
         self.cursor_byte = 0;
-        self.popup_selected = 0;
+        self.popup_selected = None;
         self.popup_dismissed = false;
         self.detach_history();
     }
@@ -75,7 +74,7 @@ impl ComposerEditor {
         let idx = self.clamped_grapheme_boundary(self.cursor_byte);
         self.text.insert(idx, ch);
         self.cursor_byte = idx + ch.len_utf8();
-        self.popup_selected = 0;
+        self.popup_selected = None;
         self.popup_dismissed = false;
         self.detach_history();
     }
@@ -85,7 +84,7 @@ impl ComposerEditor {
         let idx = self.clamped_grapheme_boundary(self.cursor_byte);
         self.text.insert_str(idx, fragment);
         self.cursor_byte = idx + fragment.len();
-        self.popup_selected = 0;
+        self.popup_selected = None;
         self.popup_dismissed = false;
         self.detach_history();
     }
@@ -108,7 +107,7 @@ impl ComposerEditor {
         if let Some((prev_idx, _)) = self.text[..idx].grapheme_indices(true).next_back() {
             self.text.drain(prev_idx..idx);
             self.cursor_byte = prev_idx;
-            self.popup_selected = 0;
+            self.popup_selected = None;
             self.popup_dismissed = false;
             self.detach_history();
         }
@@ -125,7 +124,7 @@ impl ComposerEditor {
             let end = idx + grapheme.len();
             self.text.drain(idx..end);
             self.cursor_byte = idx;
-            self.popup_selected = 0;
+            self.popup_selected = None;
             self.detach_history();
         }
     }
@@ -164,7 +163,7 @@ impl ComposerEditor {
         if start < idx {
             self.text.drain(start..idx);
             self.cursor_byte = start;
-            self.popup_selected = 0;
+            self.popup_selected = None;
             self.popup_dismissed = false;
             self.detach_history();
         }
@@ -191,7 +190,7 @@ impl ComposerEditor {
         if end > idx {
             self.text.drain(idx..end);
             self.cursor_byte = idx;
-            self.popup_selected = 0;
+            self.popup_selected = None;
             self.popup_dismissed = false;
             self.detach_history();
         }
@@ -271,7 +270,7 @@ impl ComposerEditor {
         let recalled = &self.history[next_idx];
         self.text.clone_from(recalled);
         self.cursor_byte = self.text.len();
-        self.popup_selected = 0;
+        self.popup_selected = None;
         self.popup_dismissed = false;
     }
 
@@ -301,7 +300,7 @@ impl ComposerEditor {
                 self.cursor_byte = 0;
             }
         }
-        self.popup_selected = 0;
+        self.popup_selected = None;
         self.popup_dismissed = false;
     }
 
@@ -333,70 +332,91 @@ impl ComposerEditor {
         !self.matching_popup_items().is_empty()
     }
 
-    /// Move selection up in the `/` popup (`Up` arrow).
-    pub fn popup_up(&mut self) {
-        let len = self.matching_popup_items().len();
-        if len == 0 {
-            return;
+    /// The entry that the popup highlights. `items` are the entries for the draft.
+    ///
+    /// The first one is highlighted without a key only if the draft needs it. If the draft is a
+    /// complete command, `Enter` runs just that.
+    pub(super) fn highlighted(&self, items: &[PopupEntry]) -> Option<usize> {
+        let last = items.len().checked_sub(1)?;
+        match self.popup_selected {
+            Some(selected) => Some(selected.min(last)),
+            None => (!is_complete_without(&self.text, items)).then_some(0),
         }
-        let cur = self.popup_selected.min(len - 1);
-        self.popup_selected = if cur == 0 { len - 1 } else { cur - 1 };
     }
 
-    /// Move selection down in the `/` popup (`Down` arrow).
-    pub fn popup_down(&mut self) {
-        let len = self.matching_popup_items().len();
-        if len == 0 {
+    /// Move the highlight in the `/` popup (`Up` and `Down`). If there is none yet, a list of
+    /// values starts at `current`, the value that is set now.
+    pub(crate) fn popup_step(&mut self, step: SelectionStep, current: Option<&str>) {
+        let items = self.matching_popup_items();
+        if items.is_empty() {
             return;
         }
-        let cur = self.popup_selected.min(len - 1);
-        self.popup_selected = (cur + 1) % len;
+        let next = if let Some(selected) = self.highlighted(&items) {
+            step.apply(selected, items.len())
+        } else {
+            let edge = if step == SelectionStep::Previous {
+                SelectionStep::Last
+            } else {
+                SelectionStep::First
+            };
+            current
+                .and_then(|value| {
+                    items
+                        .iter()
+                        .position(|item| item.label.split(' ').next_back() == Some(value))
+                })
+                .unwrap_or_else(|| edge.apply(0, items.len()))
+        };
+        self.popup_selected = Some(next);
     }
 
     /// Autocomplete the highlighted `/` popup entry into the editor (`Tab`).
     pub fn popup_tab_complete(&mut self) -> bool {
         let items = self.matching_popup_items();
-        if items.is_empty() {
+        let Some(entry) = self.highlighted(&items).and_then(|index| items.get(index)) else {
             return false;
-        }
-        #[expect(
-            clippy::indexing_slicing,
-            reason = "items is non-empty and the index is capped at len - 1"
-        )]
-        let entry = &items[self.popup_selected.min(items.len() - 1)];
-        self.text.clone_from(&entry.completion);
-        self.cursor_byte = self.text.len();
-        self.popup_selected = 0;
-        self.detach_history();
+        };
+        self.complete_draft(entry);
         true
     }
 
-    /// Accept the highlighted `/` popup entry on `Enter`:
-    /// - If something has to follow the entry (`/theme` or `/shape` without an argument), expands
-    ///   into `"/theme "` / `"/shape "` and returns `None` so the sub-option picker opens.
-    /// - Otherwise returns `Some(resolved_command)` and clears the composer!
+    /// Accept the `/` popup on `Enter`:
+    /// - If something has to follow the highlighted entry (`/theme` or `/shape` without an
+    ///   argument), expands into `"/theme "` / `"/shape "` and returns `None` so the sub-option
+    ///   picker opens.
+    /// - Otherwise clears the composer and returns the command of the highlighted entry, or the
+    ///   draft if no entry is highlighted.
     pub fn popup_enter_accept(&mut self) -> Option<String> {
         let items = self.matching_popup_items();
         if items.is_empty() {
             return None;
         }
-        #[expect(
-            clippy::indexing_slicing,
-            reason = "items is non-empty and the index is capped at len - 1"
-        )]
-        let entry = &items[self.popup_selected.min(items.len() - 1)];
-        if entry.opens_sub_options {
-            self.text.clone_from(&entry.completion);
-            self.cursor_byte = self.text.len();
-            self.popup_selected = 0;
-            self.detach_history();
-            None
-        } else {
-            // `Tab` leaves room for an argument that can be left out.
-            let cmd = entry.completion.trim_end().to_owned();
-            self.history.push(cmd.clone());
-            self.clear();
-            Some(cmd)
+        let entry = self.highlighted(&items).and_then(|index| items.get(index));
+        if let Some(entry) = entry.filter(|entry| entry.opens_sub_options) {
+            self.complete_draft(entry);
+            return None;
+        }
+        // `Tab` leaves room for an argument that can be left out.
+        let cmd = entry
+            .map_or(self.text.as_str(), |entry| entry.completion.as_str())
+            .trim_end()
+            .to_owned();
+        self.history.push(cmd.clone());
+        self.clear();
+        Some(cmd)
+    }
+
+    fn complete_draft(&mut self, entry: &PopupEntry) {
+        self.text.clone_from(&entry.completion);
+        self.cursor_byte = self.text.len();
+        self.popup_selected = None;
+        self.detach_history();
+    }
+
+    /// Make the text that was submitted last the draft again, because it was refused.
+    pub(crate) fn take_back_submission(&mut self) {
+        if let Some(text) = self.history.pop() {
+            self.set_text(text);
         }
     }
 

@@ -3,18 +3,80 @@
 //! The Windows console has no paste event: every pasted character arrives as a key press and its
 //! release. Taken as typing, a line break in the text would send the prompt, and a `y` would
 //! answer an approval prompt. The keys of a paste arrive together, much faster than anybody types.
+//!
+//! Elsewhere terminals mark pasted text, except for a few old ones such as the Linux text console.
 
 use std::time::Duration;
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
-use super::{keys::ends_session, messages::TerminalInputEvent};
+use super::{
+    keys::{ends_session, is_navigation, prompt_key},
+    messages::TerminalInputEvent,
+};
 
 /// Keys that arrive without a pause of this length belong together. Shorter than the time a key
 /// is held down.
 const KEY_GAP: Duration = Duration::from_millis(10);
 /// Longest pause within a paste, which can reach the console in several parts.
 const PASTE_GAP: Duration = Duration::from_millis(50);
+
+/// Looks at when input arrives to tell typed keys from pasted ones.
+pub(super) trait InputDetector {
+    /// How long to wait for more input before [`Self::finish`]. `None` if nothing depends on it.
+    fn pending_gap(&self) -> Option<Duration>;
+
+    /// Take the next event. Adds what is complete to `out`.
+    fn push(&mut self, event: Event, out: &mut Vec<TerminalInputEvent>);
+
+    /// No input arrived for [`Self::pending_gap`]: add the waiting keys to `out`.
+    fn finish(&mut self, out: &mut Vec<TerminalInputEvent>);
+}
+
+/// Marks the keys for an approval prompt that arrive together with other keys.
+#[derive(Debug, Default)]
+pub(super) struct BurstDetector {
+    /// A key for an approval prompt, until it is known whether another one follows at once.
+    waiting: Option<KeyEvent>,
+    /// Whether something was typed or pasted since the last pause.
+    in_burst: bool,
+}
+
+impl InputDetector for BurstDetector {
+    fn pending_gap(&self) -> Option<Duration> {
+        self.in_burst.then_some(KEY_GAP)
+    }
+
+    fn push(&mut self, event: Event, out: &mut Vec<TerminalInputEvent>) {
+        match event {
+            // Nothing in the interface depends on a release.
+            Event::Key(key) if key.kind == KeyEventKind::Release => {}
+            Event::Key(key) => {
+                out.extend(self.waiting.take().map(TerminalInputEvent::BurstKey));
+                let has_company = std::mem::replace(&mut self.in_burst, true);
+                if is_navigation(key.code) || prompt_key(key, false).is_none() {
+                    out.push(TerminalInputEvent::Key(key));
+                } else if has_company {
+                    out.push(TerminalInputEvent::BurstKey(key));
+                } else {
+                    self.waiting = Some(key);
+                }
+            }
+            Event::Paste(text) => {
+                out.extend(self.waiting.take().map(TerminalInputEvent::BurstKey));
+                self.in_burst = true;
+                out.push(TerminalInputEvent::Paste(text));
+            }
+            Event::Resize(width, height) => out.push(TerminalInputEvent::Resize(width, height)),
+            Event::FocusGained | Event::FocusLost | Event::Mouse(_) => {}
+        }
+    }
+
+    fn finish(&mut self, out: &mut Vec<TerminalInputEvent>) {
+        self.in_burst = false;
+        out.extend(self.waiting.take().map(TerminalInputEvent::Key));
+    }
+}
 
 /// Collects keys until a pause, and turns them into typed keys or pasted text.
 #[derive(Debug, Default)]
@@ -27,7 +89,8 @@ pub(super) struct PasteDetector {
     group: Vec<KeyEvent>,
     /// Whether a key of `group` was released again.
     group_released: bool,
-    /// The last key passed on, until its release arrives.
+    /// The last key passed on, until its release arrives. While it is held down, the console
+    /// reports it again and again.
     held: Option<KeyCode>,
     /// Whether the console reports when a key is really released. Some terminals report the
     /// release together with the press, for typed keys too.
@@ -41,9 +104,8 @@ pub(super) struct PasteDetector {
     is_started: bool,
 }
 
-impl PasteDetector {
-    /// How long to wait for more input before [`Self::finish`]. `None` if no key waits.
-    pub(super) fn pending_gap(&self) -> Option<Duration> {
+impl InputDetector for PasteDetector {
+    fn pending_gap(&self) -> Option<Duration> {
         match self.group.len() {
             0 => None,
             1 => Some(KEY_GAP),
@@ -51,8 +113,7 @@ impl PasteDetector {
         }
     }
 
-    /// Take the next event. Adds what is complete to `out`.
-    pub(super) fn push(&mut self, event: Event, out: &mut Vec<TerminalInputEvent>) {
+    fn push(&mut self, event: Event, out: &mut Vec<TerminalInputEvent>) {
         match event {
             Event::Key(key) if key.kind == KeyEventKind::Release => self.push_release(key),
             Event::Key(key) => {
@@ -70,54 +131,27 @@ impl PasteDetector {
             }
             Event::Resize(width, height) => out.push(TerminalInputEvent::Resize(width, height)),
             // Keys released in another window are not reported.
-            Event::FocusGained | Event::FocusLost => self.held_characters.clear(),
+            Event::FocusGained | Event::FocusLost => {
+                self.held = None;
+                self.held_characters.clear();
+            }
             Event::Mouse(_) => {}
         }
     }
 
-    fn push_release(&mut self, key: KeyEvent) {
-        if self.group.is_empty() {
-            if self.held == Some(key.code) {
-                self.held = None;
-                self.reports_releases = true;
-            }
-        } else {
-            self.group_released = true;
-        }
-        let KeyCode::Char(character) = key.code else {
-            return;
-        };
-        if let Some(index) = self.held_position(character) {
-            self.held_characters.remove(index);
-        } else if !self.held_characters.is_empty() {
-            // `Shift` or `AltGr` was released before the key, so the key has another character now.
-            self.held_characters.remove(0);
-        } else if self.is_started {
-            // A character that is on no key is entered by its number, and arrives with the
-            // release of `Alt`.
-            self.group
-                .push(KeyEvent::new(key.code, KeyModifiers::empty()));
-            self.group_by_number = true;
-        }
-    }
-
-    fn held_position(&self, character: char) -> Option<usize> {
-        self.held_characters
-            .iter()
-            .position(|held| held.to_lowercase().eq(character.to_lowercase()))
-    }
-
-    /// No input arrived for [`Self::pending_gap`]: add the waiting keys to `out`.
-    pub(super) fn finish(&mut self, out: &mut Vec<TerminalInputEvent>) {
+    fn finish(&mut self, out: &mut Vec<TerminalInputEvent>) {
         self.is_started = true;
         let released = std::mem::take(&mut self.group_released);
         let by_number = std::mem::take(&mut self.group_by_number);
         if let [key] = self.group.as_slice() {
-            let key = *key;
+            let mut key = *key;
             self.group.clear();
             if by_number || (released && self.reports_releases) {
                 out.push(TerminalInputEvent::PastedKey(key));
             } else {
+                if self.reports_releases && self.is_held(key.code) {
+                    key.kind = KeyEventKind::Repeat;
+                }
                 self.held = (!released).then_some(key.code);
                 out.push(TerminalInputEvent::Key(key));
             }
@@ -143,6 +177,55 @@ impl PasteDetector {
             out.push(TerminalInputEvent::Paste(text));
         }
     }
+}
+
+impl PasteDetector {
+    fn push_release(&mut self, key: KeyEvent) {
+        let ends_hold = self.is_held(key.code);
+        if ends_hold {
+            self.held = None;
+        }
+        if self.group.is_empty() {
+            self.reports_releases |= ends_hold;
+        } else {
+            self.group_released = true;
+        }
+        let KeyCode::Char(character) = key.code else {
+            return;
+        };
+        if let Some(index) = self.held_position(character) {
+            self.held_characters.remove(index);
+        } else if !self.held_characters.is_empty() {
+            // `Shift` or `AltGr` was released before the key, so the key has another character now.
+            self.held_characters.remove(0);
+        } else if self.is_started {
+            // A character that is on no key is entered by its number, and arrives with the
+            // release of `Alt`.
+            self.group
+                .push(KeyEvent::new(key.code, KeyModifiers::empty()));
+            self.group_by_number = true;
+        }
+    }
+
+    fn held_position(&self, character: char) -> Option<usize> {
+        self.held_characters
+            .iter()
+            .position(|held| is_same_letter(*held, character))
+    }
+
+    /// Whether `code` is the key that is held down. `Shift` can change its character meanwhile.
+    fn is_held(&self, code: KeyCode) -> bool {
+        match (self.held, code) {
+            (Some(KeyCode::Char(held)), KeyCode::Char(character)) => {
+                is_same_letter(held, character)
+            }
+            (held, _) => held == Some(code),
+        }
+    }
+}
+
+fn is_same_letter(one: char, other: char) -> bool {
+    one.to_lowercase().eq(other.to_lowercase())
 }
 
 /// Whether pasted text can hold what a console reports as this key, which is not text. Keys that end
@@ -224,6 +307,94 @@ mod tests {
             assert_eq!(burst(&mut detector, [down(code)]), [typed(code)]);
             assert_eq!(burst(&mut detector, [up(code)]), []);
         }
+    }
+
+    #[test]
+    fn a_key_that_is_held_down_is_reported_as_a_repeat() {
+        let mut detector = PasteDetector::default();
+        let repeated = |code| {
+            TerminalInputEvent::Key(KeyEvent::new_with_kind(
+                code,
+                KeyModifiers::NONE,
+                KeyEventKind::Repeat,
+            ))
+        };
+        let enter = KeyCode::Enter;
+        assert_eq!(burst(&mut detector, [down(enter)]), [typed(enter)]);
+        // Nothing shows yet that this console reports releases.
+        assert_eq!(burst(&mut detector, [down(enter)]), [typed(enter)]);
+        assert_eq!(burst(&mut detector, [up(enter)]), []);
+
+        for (code, later) in [
+            (enter, enter),
+            (KeyCode::Char('y'), KeyCode::Char('y')),
+            (KeyCode::Char('Y'), KeyCode::Char('y')),
+        ] {
+            assert_eq!(burst(&mut detector, [down(code)]), [typed(code)]);
+            for _ in 0..2 {
+                assert_eq!(burst(&mut detector, [down(later)]), [repeated(later)]);
+            }
+            assert_eq!(burst(&mut detector, [up(later)]), []);
+            assert_eq!(burst(&mut detector, [down(code)]), [typed(code)]);
+            assert_eq!(burst(&mut detector, [up(code)]), []);
+        }
+
+        // The release arrives right after the next key.
+        let other = KeyCode::Char('a');
+        assert_eq!(burst(&mut detector, [down(enter)]), [typed(enter)]);
+        burst(&mut detector, [down(other), up(enter)]);
+        burst(&mut detector, [up(other)]);
+        assert_eq!(burst(&mut detector, [down(enter)]), [typed(enter)]);
+
+        // It was released in another window.
+        burst(&mut detector, [Event::FocusLost, Event::FocusGained]);
+        assert_eq!(burst(&mut detector, [down(enter)]), [typed(enter)]);
+    }
+
+    #[test]
+    fn keys_for_a_prompt_are_marked_if_others_arrive_with_them() {
+        let marked = |code| TerminalInputEvent::BurstKey(KeyEvent::new(code, KeyModifiers::NONE));
+        let [letter_y, letter_e, letter_s] = ['y', 'e', 's'].map(KeyCode::Char);
+        let mut detector = BurstDetector::default();
+        let mut out = Vec::new();
+
+        detector.push(down(letter_y), &mut out);
+        assert_eq!(out, [], "another key may follow");
+        assert_eq!(detector.pending_gap(), Some(KEY_GAP));
+        detector.push(up(letter_y), &mut out);
+        detector.finish(&mut out);
+        assert_eq!(std::mem::take(&mut out), [typed(letter_y)]);
+        assert_eq!(detector.pending_gap(), None);
+
+        for code in [letter_y, letter_e, letter_s, KeyCode::Enter] {
+            detector.push(down(code), &mut out);
+        }
+        detector.finish(&mut out);
+        assert_eq!(
+            std::mem::take(&mut out),
+            [
+                marked(letter_y),
+                typed(letter_e),
+                marked(letter_s),
+                marked(KeyCode::Enter)
+            ]
+        );
+
+        // Neither arrows nor the keys that end the session are held back or marked.
+        let ctrl_c = key(
+            KeyCode::Char('c'),
+            KeyModifiers::CONTROL,
+            KeyEventKind::Press,
+        );
+        detector.push(down(KeyCode::Down), &mut out);
+        detector.push(ctrl_c, &mut out);
+        assert_eq!(
+            out,
+            [
+                typed(KeyCode::Down),
+                TerminalInputEvent::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL))
+            ]
+        );
     }
 
     #[test]

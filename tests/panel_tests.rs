@@ -215,6 +215,26 @@ fn esc_denies_the_approval_before_it_closes_a_panel() {
     assert!(state.overlay().is_none());
 }
 
+/// While there is a draft, a letter may belong to it.
+#[test]
+fn the_prompt_names_only_the_keys_that_work() {
+    for (width, height, with_letters, with_draft) in [
+        (80, 24, "y approve", "enter select"),
+        (40, 8, "y approve · s scope", "enter select"),
+        (8, 6, "y/n?", "⏎/n?"),
+    ] {
+        let mut state = TuiAppState::oh_my_soup();
+        state.show_approval_modal(approval_request());
+        let snap = screen(&state, width, height);
+        assert!(snap.contains(with_letters), "{width}x{height}:\n{snap}");
+
+        state.composer.set_text("a draft");
+        let snap = screen(&state, width, height);
+        assert!(snap.contains(with_draft), "{width}x{height}:\n{snap}");
+        assert!(!snap.contains(with_letters), "{width}x{height}:\n{snap}");
+    }
+}
+
 /// Subagents write what they like, also while a request waits for the user.
 #[tokio::test]
 async fn notices_of_the_swarm_do_not_touch_an_open_approval() {
@@ -532,6 +552,140 @@ async fn a_read_only_row_does_not_change_and_says_how_to_change_it() {
     assert!(snap.contains("run /reload"), "{snap}");
 }
 
+#[tokio::test]
+async fn a_waiting_change_is_shown_after_the_panel_was_closed() {
+    for is_typed in [false, true] {
+        let mut harness = Harness::new(8);
+        harness.update(InteractiveRuntimeUpdate::Settings(snapshot(
+            "default", "off", 0,
+        )));
+        if is_typed {
+            harness.run("/settings approval yolo").await;
+        } else {
+            harness.run("/settings").await;
+            harness
+                .press([KeyCode::Right, KeyCode::Right, KeyCode::Esc].map(press))
+                .await;
+        }
+        let number = u64::try_from(harness.requests().len()).unwrap();
+
+        harness.run("/settings").await;
+        let snap = screen(&harness.session.state, 100, 36);
+        assert!(snap.contains("‹ yolo ›  applying…"), "{snap}");
+        assert!(!snap.contains(" YOLO "), "not in effect yet:\n{snap}");
+        harness.press([press(KeyCode::Esc)]).await;
+        for command in ["/settings approval", "/settings list"] {
+            harness.run(command).await;
+            let last = harness.session.state.transcript.last();
+            assert!(
+                matches!(last, Some(TranscriptEntry::Notice { message, .. })
+                    if message.contains("yolo  applying…  (now default)")),
+                "{last:?}"
+            );
+        }
+
+        harness.update(InteractiveRuntimeUpdate::Settings(snapshot(
+            "yolo", "off", number,
+        )));
+        harness.session.state.transcript.clear();
+        harness.run("/settings").await;
+        let snap = screen(&harness.session.state, 100, 36);
+        assert!(snap.contains("‹ yolo ›"), "{snap}");
+        assert!(!snap.contains("applying"), "{snap}");
+        assert!(snap.contains(" YOLO "), "{snap}");
+    }
+}
+
+#[tokio::test]
+async fn a_typed_change_says_that_it_waits_for_the_running_turn() {
+    let mut harness = Harness::new(8);
+    harness.update(InteractiveRuntimeUpdate::Settings(snapshot(
+        "default", "off", 0,
+    )));
+    harness.session.state.dock.active_turn_id = Some(TurnId::new(1));
+    harness.run("/settings approval yolo").await;
+    assert_eq!(
+        harness.requests(),
+        [change(SettingKey::ApprovalMode, 1, "yolo")]
+    );
+    assert!(matches!(
+        harness.session.state.transcript.last(),
+        Some(TranscriptEntry::Notice {
+            level: NoticeLevel::Info,
+            message,
+            ..
+        }) if message.contains("when the running turn is over")
+    ));
+}
+
+/// The host repeats the problem of the last change in every snapshot.
+#[tokio::test]
+async fn a_problem_that_was_seen_does_not_come_back() {
+    let mut harness = Harness::new(8);
+    let failed = |number| SettingsSnapshot {
+        problem: Some("the database is locked".to_owned()),
+        ..snapshot("default", "off", number)
+    };
+    harness.run("/settings").await;
+    harness.update(InteractiveRuntimeUpdate::Settings(failed(1)));
+    let is_shown = |harness: &Harness| screen(&harness.session.state, 100, 36).contains("locked");
+    assert!(is_shown(&harness));
+
+    harness.press([press(KeyCode::Esc)]).await;
+    harness.run("/settings").await;
+    let mut again = failed(1);
+    again
+        .rows
+        .push(SettingRow::editable(SettingKey::ThinkingEffort, "low"));
+    harness.update(InteractiveRuntimeUpdate::Settings(again));
+    assert!(!is_shown(&harness));
+
+    // The next change fails for the same reason.
+    harness.update(InteractiveRuntimeUpdate::Settings(failed(2)));
+    assert!(is_shown(&harness));
+}
+
+/// The first pack on the list has the shell, and no key could bring the list of tools back.
+#[tokio::test]
+async fn a_key_does_not_replace_a_list_of_tools() {
+    let mut harness = Harness::new(8);
+    harness.update(InteractiveRuntimeUpdate::Settings(SettingsSnapshot {
+        rows: vec![SettingRow::editable(SettingKey::ToolPack, "files")],
+        ..SettingsSnapshot::default()
+    }));
+    harness.run("/settings").await;
+    assert_eq!(harness.selected_setting(), Some(SettingKey::ToolPack));
+    harness
+        .press(
+            [
+                KeyCode::Left,
+                KeyCode::Right,
+                KeyCode::Char(' '),
+                KeyCode::Enter,
+            ]
+            .map(press),
+        )
+        .await;
+    assert_eq!(harness.requests(), []);
+    let snap = screen(&harness.session.state, 100, 36);
+    assert!(snap.contains("/settings tools <value>"), "{snap}");
+}
+
+#[test]
+fn the_selected_setting_is_visible_at_every_size() {
+    let mut state = TuiAppState::oh_my_soup();
+    state.apply_settings(snapshot("default", "off", 0));
+    state.open_settings();
+    for row in state.settings_rows() {
+        for (width, height) in [(100, 36), (80, 12), (80, 5), (80, 2), (80, 1)] {
+            let snap = screen(&state, width, height);
+            let selected = format!("❯ {}", row.key.label());
+            assert!(snap.contains(&selected), "{width}x{height}:\n{snap}");
+        }
+        dispatch_terminal_key(&mut state, press(KeyCode::Down));
+    }
+}
+
 /// The worker takes no requests while a turn runs and its queue is full.
 #[tokio::test]
 async fn a_change_that_cannot_be_delivered_is_taken_back() {
@@ -669,13 +823,190 @@ fn the_selected_entry_is_visible_at_every_size() {
     for position in 1..=40 {
         for (width, height) in [(200, 60), (80, 24), (60, 12), (36, 9), (24, 5), (16, 2)] {
             let snap = screen(&state, width, height);
-            let selected = format!("❯ Title{position}x");
+            // A list without details names the session in the only row.
+            let number = if width < 44 {
+                format!("#{position} ")
+            } else {
+                String::new()
+            };
+            let selected = format!("❯ {number}Title{position}x");
             assert!(snap.contains(&selected), "{width}x{height}:\n{snap}");
         }
         dispatch_terminal_key(&mut state, press(KeyCode::Down));
     }
     for (width, height) in (1..=30).flat_map(|height| [(1, height), (7, height), (31, height)]) {
         screen(&state, width, height);
+    }
+}
+
+#[test]
+fn sessions_with_the_same_title_differ_by_their_number() {
+    let mut state = TuiAppState::oh_my_soup();
+    state.open_session_picker(false);
+    state.fill_session_picker(vec![entry(12, "Parser"), entry(9, "Parser")], false);
+    for width in [40, 80] {
+        let snap = screen(&state, width, 24);
+        assert!(snap.contains("#12 ") && snap.contains("#9 "), "{snap}");
+    }
+}
+
+// ============================================================================
+// The command popup
+// ============================================================================
+
+/// The rows of the host that the commands below are about, each with a value that is not the first.
+fn careful_settings() -> SettingsSnapshot {
+    SettingsSnapshot {
+        rows: vec![
+            SettingRow::editable(SettingKey::ApprovalMode, "prompt-all"),
+            SettingRow::editable(SettingKey::ThinkingEffort, "high"),
+            SettingRow::editable(SettingKey::ExecutionMode, "plan"),
+            SettingRow::editable(SettingKey::ToolPack, "safe"),
+        ],
+        approval: ApprovalIndicator::AskAll,
+        ..SettingsSnapshot::default()
+    }
+}
+
+fn typed(text: &str) -> impl Iterator<Item = KeyEvent> + '_ {
+    text.chars().map(|ch| press(KeyCode::Char(ch)))
+}
+
+/// `Tab` makes room for an argument, and `Enter` runs the command without one.
+#[tokio::test]
+async fn a_value_that_can_be_left_out_is_never_chosen_for_the_user() {
+    let tab_enter = &[KeyCode::Tab, KeyCode::Enter][..];
+    for (text, keys, expected) in [
+        ("/settings to", tab_enter, "/settings tools"),
+        ("/settings mode", tab_enter, "/settings mode"),
+        ("/mode", tab_enter, "/mode"),
+        // The whole name comes first now, so this is the other command.
+        (
+            "/mode",
+            &[KeyCode::Down, KeyCode::Tab, KeyCode::Enter],
+            "/model",
+        ),
+        ("/settings approval", tab_enter, "/settings approval"),
+        ("/branch", tab_enter, "/branch"),
+        ("/resume", tab_enter, "/resume"),
+        ("/effort", tab_enter, "/effort"),
+        ("/settings", tab_enter, "/settings"),
+        ("/swarm channel", tab_enter, "/swarm channel"),
+        ("/irc", tab_enter, "/irc"),
+        // Another `Tab` chooses nothing either.
+        (
+            "/mode",
+            &[KeyCode::Tab, KeyCode::Tab, KeyCode::Enter],
+            "/mode",
+        ),
+        ("/settings tools ", &[KeyCode::Enter], "/settings tools"),
+        ("/effort high ", &[KeyCode::Enter], "/effort high"),
+    ] {
+        let all_keys = || typed(text).chain(keys.iter().copied().map(press));
+
+        let mut state = TuiAppState::oh_my_soup();
+        state.apply_settings(careful_settings());
+        for key in all_keys() {
+            let outcome = dispatch_terminal_key(&mut state, key);
+            assert_eq!(outcome, KeyDispatchOutcome::None, "{text} {keys:?}");
+        }
+        assert!(state.composer.is_empty(), "{text} {keys:?}");
+        let ran = state.composer.history().last().map(|line| line.trim_end());
+        assert_eq!(ran, Some(expected), "{text} {keys:?}");
+
+        // What a runtime gets.
+        let mut harness = Harness::new(8);
+        harness.update(InteractiveRuntimeUpdate::Settings(careful_settings()));
+        harness.press(all_keys()).await;
+        let requests = if expected.starts_with("/settings") {
+            Vec::new()
+        } else {
+            vec![WorkerRequest::Command(expected.to_owned())]
+        };
+        assert_eq!(harness.requests(), requests, "{text} {keys:?}");
+    }
+}
+
+#[tokio::test]
+async fn looking_at_a_setting_explains_it() {
+    let mut harness = Harness::new(8);
+    harness.update(InteractiveRuntimeUpdate::Settings(careful_settings()));
+    harness.type_text("/settings to").await;
+    harness.press([press(KeyCode::Tab)]).await;
+    let snap = screen(&harness.session.state, 100, 36);
+    assert!(snap.contains("/settings tools standard"), "{snap}");
+    assert!(!snap.contains("❯ 🔧"), "nothing is chosen yet:\n{snap}");
+    harness.press([press(KeyCode::Enter)]).await;
+    assert!(matches!(
+        harness.session.state.transcript.last(),
+        Some(TranscriptEntry::Notice {
+            level: NoticeLevel::Info,
+            message,
+            ..
+        }) if message.starts_with("Tool pack: safe")
+    ));
+}
+
+#[test]
+fn a_list_of_values_starts_at_the_current_one() {
+    for (text, keys, expected) in [
+        (
+            "/settings tools ",
+            &[KeyCode::Down][..],
+            "/settings tools safe",
+        ),
+        ("/settings tools ", &[KeyCode::Up], "/settings tools safe"),
+        (
+            "/settings approval_mode ",
+            &[KeyCode::Down, KeyCode::Down],
+            "/settings approval yolo",
+        ),
+        ("/mode ", &[KeyCode::Down], "/mode plan"),
+        ("/think ", &[KeyCode::Down, KeyCode::Up], "/effort medium"),
+        (
+            "/settings theme ",
+            &[KeyCode::Down],
+            "/settings theme light",
+        ),
+        ("/settings ", &[KeyCode::Down], "/settings list"),
+        ("/branch ", &[KeyCode::Down], "/branch new"),
+        ("/resume l", &[], "/resume last"),
+        ("/mode n", &[], "/mode normal"),
+    ] {
+        let mut state = TuiAppState::oh_my_soup();
+        state.apply_settings(careful_settings());
+        state.chrome.theme_name = "light".to_owned();
+        let accept = [KeyCode::Tab, KeyCode::Enter];
+        for key in typed(text).chain(keys.iter().chain(&accept).copied().map(press)) {
+            dispatch_terminal_key(&mut state, key);
+        }
+        let ran = state.composer.history().last();
+        assert_eq!(ran.map(String::as_str), Some(expected), "{text} {keys:?}");
+    }
+}
+
+#[tokio::test]
+async fn new_does_not_drop_a_text_in_silence() {
+    for command in ["/new fix the parser", "/fresh fix the parser"] {
+        let mut harness = Harness::new(8);
+        harness.type_text(command).await;
+        harness.press([press(KeyCode::Enter)]).await;
+        assert_eq!(harness.requests(), []);
+        assert_eq!(harness.session.state.composer.text(), command);
+        assert_eq!(harness.session.state.composer.history(), [] as [&str; 0]);
+        assert!(matches!(
+            harness.session.state.transcript.last(),
+            Some(TranscriptEntry::Notice {
+                level: NoticeLevel::Warning,
+                ..
+            })
+        ));
+
+        harness.run("/new").await;
+        assert_eq!(
+            harness.requests(),
+            [WorkerRequest::Command("/new".to_owned())]
+        );
     }
 }
 

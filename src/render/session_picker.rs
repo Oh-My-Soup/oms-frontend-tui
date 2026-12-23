@@ -36,6 +36,7 @@ pub(super) fn render_session_picker<'state>(
             session,
             state.chrome.now_ms,
             is_selected,
+            rows_each == 1,
         ));
         if rows_each == 2 {
             body.push(detail_row(theme, session, is_selected));
@@ -83,7 +84,14 @@ pub(super) fn render_session_picker<'state>(
     }
 }
 
-fn headline_row(theme: &OmsTheme, session: &SessionEntry, now_ms: u64, is_selected: bool) -> Row {
+/// The first row of a session. `has_number` is for lists without the row that names it.
+fn headline_row(
+    theme: &OmsTheme,
+    session: &SessionEntry,
+    now_ms: u64,
+    is_selected: bool,
+    has_number: bool,
+) -> Row {
     let marker = if is_selected {
         format!("{} ", theme.symbols().nav_cursor)
     } else {
@@ -93,11 +101,16 @@ fn headline_row(theme: &OmsTheme, session: &SessionEntry, now_ms: u64, is_select
     if session.title.is_some() {
         headline = headline.add_modifier(Modifier::BOLD);
     }
+    let mut left = vec![Span::styled(marker, style(theme, theme.accent))];
+    if has_number {
+        left.push(Span::styled(
+            format!("#{} ", session.session_id.as_u64()),
+            style(theme, theme.muted),
+        ));
+    }
+    left.push(Span::styled(session.headline().to_owned(), headline));
     Row {
-        left: vec![
-            Span::styled(marker, style(theme, theme.accent)),
-            Span::styled(session.headline().to_owned(), headline),
-        ],
+        left,
         right: Some(Span::styled(
             format_age(now_ms.saturating_sub(session.updated_at_ms)),
             style(theme, theme.muted),

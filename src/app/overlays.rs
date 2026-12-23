@@ -3,8 +3,12 @@
 use super::TuiAppState;
 use crate::{
     composer::ComposerShapeId,
-    overlay::{Overlay, SessionEntry, SessionPicker, SettingChange, SettingsPanel, ValueStep},
+    overlay::{
+        Overlay, PendingChanges, SelectionStep, SessionEntry, SessionPicker, SettingChange,
+        SettingsPanel, ValueStep,
+    },
     settings::{SettingKey, SettingRow, SettingsSnapshot},
+    slash::listed_setting,
     theme::OmsTheme,
 };
 
@@ -25,7 +29,9 @@ impl TuiAppState {
 
     /// Open the settings with what the host has reported last.
     pub fn open_settings(&mut self) {
-        self.settings.problem = None;
+        if let Some(problem) = self.settings.problem.take() {
+            self.seen_problem = Some((self.settings.applied_change, problem));
+        }
         self.show_overlay(Overlay::Settings(SettingsPanel::default()));
     }
 
@@ -72,18 +78,47 @@ impl TuiAppState {
     pub fn apply_settings(&mut self, snapshot: SettingsSnapshot) {
         self.settings = snapshot.sanitized();
         self.chrome.approval = self.settings.approval;
-        if let Some(Overlay::Settings(panel)) = &mut self.overlay {
-            panel.confirm_changes(self.settings.applied_change);
+        self.pending_settings.confirm(self.settings.applied_change);
+        // The host repeats a problem with every snapshot until the next change.
+        let applied_change = self.settings.applied_change;
+        let is_seen = self.seen_problem.as_ref().is_some_and(|(number, seen)| {
+            *number == applied_change && self.settings.problem.as_ref() == Some(seen)
+        });
+        if is_seen {
+            self.settings.problem = None;
         }
     }
 
-    /// Number a change for the host.
-    pub(crate) fn new_setting_change(&mut self, value: &str) -> SettingChange {
+    /// The changes that the host has not dealt with yet.
+    pub(crate) fn pending_settings(&self) -> &PendingChanges {
+        &self.pending_settings
+    }
+
+    /// Number a change for the host. A setting of the host is pending until a snapshot confirms it.
+    pub(crate) fn new_setting_change(&mut self, key: SettingKey, value: &str) -> SettingChange {
         self.setting_changes = self.setting_changes.saturating_add(1);
-        SettingChange {
+        let change = SettingChange {
             number: self.setting_changes,
             value: value.to_owned(),
+        };
+        if key.own_value(&self.chrome).is_none() {
+            self.pending_settings.add(key, change.clone());
         }
+        change
+    }
+
+    /// Forget a change that did not reach the host.
+    pub(crate) fn forget_setting_change(&mut self, number: u64) {
+        self.pending_settings.forget(number);
+    }
+
+    /// Move the highlight in the `/` popup. A list of values starts at the one that is set now.
+    pub(crate) fn step_slash_popup(&mut self, step: SelectionStep) {
+        let rows = self.settings_rows();
+        let current = listed_setting(self.composer.text())
+            .and_then(|key| rows.iter().find(|row| row.key == key))
+            .map(|row| self.pending_settings.shown_value(row));
+        self.composer.popup_step(step, current);
     }
 
     /// Move the selected setting to another value. Returns the change if the host has to know it.
@@ -97,17 +132,10 @@ impl TuiAppState {
         };
         let row = panel.selected(&rows)?;
         let key = row.key;
-        let value = panel.next_value(row, step)?;
-        if self.apply_own_setting(key, value) {
-            // Nobody but the interface shows output, so there is nothing to save.
-            return (key != SettingKey::ExpandedOutput)
-                .then(|| (key, self.new_setting_change(value)));
-        }
-        let change = self.new_setting_change(value);
-        if let Some(Overlay::Settings(panel)) = &mut self.overlay {
-            panel.note_change(key, change.clone());
-        }
-        Some((key, change))
+        let value = self.pending_settings.next_value(row, step)?;
+        self.apply_own_setting(key, value);
+        // Nobody but the interface shows output, so there is nothing to save.
+        (key != SettingKey::ExpandedOutput).then(|| (key, self.new_setting_change(key, value)))
     }
 
     /// Apply a setting of the interface itself. Returns `false` if it belongs to the host, or if

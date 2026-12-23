@@ -136,9 +136,9 @@ impl TuiAppState {
                     .map(|row| {
                         json!({
                             "name": row.key.name(),
-                            "value": panel.shown_value(row),
+                            "value": self.pending_settings().shown_value(row),
                             "is_editable": row.is_editable(),
-                            "is_pending": panel.pending(row.key).is_some(),
+                            "is_pending": self.pending_settings().value(row.key).is_some(),
                         })
                     })
                     .collect();

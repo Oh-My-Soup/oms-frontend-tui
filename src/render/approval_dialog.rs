@@ -14,6 +14,29 @@ use crate::{
     tsp::{sanitize_approval_text, sanitize_terminal_text},
 };
 
+/// The keys that the dialog names, by the room that it has.
+struct KeyHints {
+    full: &'static str,
+    compact: &'static str,
+    short: &'static str,
+    tiny: &'static str,
+}
+
+const LETTER_HINTS: KeyHints = KeyHints {
+    full: "↑/↓ choose · enter select · y approve · esc deny",
+    compact: "y approve · s scope · esc deny",
+    short: "y/s/esc",
+    tiny: "y/n?",
+};
+
+/// While there is a draft, letters approve nothing: somebody may still be typing.
+const DRAFT_HINTS: KeyHints = KeyHints {
+    full: "↑/↓ choose · enter select · esc deny",
+    compact: "enter select · esc deny",
+    short: "enter/esc",
+    tiny: "⏎/n?",
+};
+
 /// Render the dock `ApprovalDialog` rounded card (`styles/panels/approval-dialog.ts` + `common.ts`).
 ///
 /// Always renders a visible, actionable approval prompt even on ultra-small terminals (e.g. `4×4`)
@@ -53,6 +76,11 @@ pub(super) fn render_dock_approval_dialog(
         .add_modifier(Modifier::BOLD);
     let hidden_style = Style::default().fg(theme.warning.to_ratatui()).bg(term_bg);
 
+    let hints = if state.composer.is_empty() {
+        &LETTER_HINTS
+    } else {
+        &DRAFT_HINTS
+    };
     let req = &modal.request;
     let clean_tool = sanitize_terminal_text(&req.binding.tool_id);
     let clean_id = sanitize_terminal_text(&req.approval_id);
@@ -111,7 +139,7 @@ pub(super) fn render_dock_approval_dialog(
         }
         if max_height >= 2 {
             compact.push(Line::from(Span::styled(
-                clip_to_cols("y/n?", width),
+                clip_to_cols(hints.tiny, width),
                 dim_style,
             )));
         }
@@ -220,11 +248,11 @@ pub(super) fn render_dock_approval_dialog(
         if max_height >= 3 {
             rows.push(if overflow && !own_scroll_row {
                 boxed_row(
-                    &format!("{hidden} hidden · pgup/pgdn · y/s/esc"),
+                    &format!("{hidden} hidden · pgup/pgdn · {}", hints.short),
                     hidden_style,
                 )
             } else {
-                boxed_row("y approve · s scope · esc deny", dim_style)
+                boxed_row(hints.compact, dim_style)
             });
         }
         return rows;
@@ -297,10 +325,7 @@ pub(super) fn render_dock_approval_dialog(
     )));
 
     // Key hints footer
-    rows.push(boxed_row(
-        "↑/↓ choose · enter select · y approve · esc deny",
-        dim_style,
-    ));
+    rows.push(boxed_row(hints.full, dim_style));
 
     // Bottom border `╰───────╯`
     rows.push(Line::from(Span::styled(

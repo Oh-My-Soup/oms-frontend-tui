@@ -123,18 +123,55 @@ pub(crate) fn slash_popup_entries(text: &str) -> Vec<PopupEntry> {
         });
     }
 
-    BUILTIN_SLASH_COMMANDS
+    let mut found: Vec<(&SlashCommandSpec, &str)> = BUILTIN_SLASH_COMMANDS
         .iter()
-        .filter_map(|spec| {
-            let command = spec.shown_name(&lower)?;
-            Some(word_entry(
-                spec,
-                command.to_owned(),
-                spec.argument,
-                spec.description,
-            ))
+        .filter_map(|spec| Some((spec, spec.shown_name(&lower)?)))
+        .collect();
+    // A whole name comes before the longer names that begin with it.
+    found.sort_by_key(|(spec, _)| !spec.names().any(|name| name == lower));
+    found
+        .into_iter()
+        .map(|(spec, command)| {
+            word_entry(spec, command.to_owned(), spec.argument, spec.description)
         })
         .collect()
+}
+
+/// Whether the draft `text` is a complete command, and its popup `entries` only offer one more
+/// word. Such a word is used only if the user has chosen it.
+pub(crate) fn is_complete_without(text: &str, entries: &[PopupEntry]) -> bool {
+    let word_count = |text: &str| text.split_whitespace().count();
+    let can_stand_alone = text
+        .split_whitespace()
+        .next()
+        .and_then(find_slash_command)
+        .is_some_and(|spec| spec.argument != SlashArgument::Required);
+    can_stand_alone
+        && entries
+            .first()
+            .is_some_and(|entry| word_count(&entry.label) > word_count(text))
+}
+
+/// The setting whose values can follow in the draft `text`.
+pub(crate) fn listed_setting(text: &str) -> Option<SettingKey> {
+    let mut words = text.split_whitespace();
+    let spec = find_slash_command(words.next()?)?;
+    if spec.command == "/settings" {
+        SettingKey::parse(words.next()?)
+    } else {
+        setting_of(spec.command)
+    }
+}
+
+/// The setting that a command changes with the value behind it.
+fn setting_of(command: &str) -> Option<SettingKey> {
+    match command {
+        "/theme" => Some(SettingKey::Theme),
+        "/shape" => Some(SettingKey::ComposerShape),
+        "/mode" => Some(SettingKey::ExecutionMode),
+        "/effort" => Some(SettingKey::ThinkingEffort),
+        _ => None,
+    }
 }
 
 /// An entry for a word after which something can follow.
@@ -165,9 +202,6 @@ fn argument_entries(spec: &SlashCommandSpec, command: &str, argument: &str) -> V
     }
     let choices = match command {
         "/settings" => return settings_entries(spec, argument),
-        "/theme" => SettingKey::Theme.choices(),
-        "/shape" => SettingKey::ComposerShape.choices(),
-        "/mode" => SettingKey::ExecutionMode.choices(),
         "/effort" => {
             if let Some((level, rest)) = argument.split_once(' ') {
                 return match SettingKey::ThinkingEffort.parse_value(level) {
@@ -193,7 +227,7 @@ fn argument_entries(spec: &SlashCommandSpec, command: &str, argument: &str) -> V
             value: "last",
             description: "The session that was used before this one",
         }],
-        _ => Vec::new(),
+        _ => setting_of(command).map_or_default(SettingKey::choices),
     };
     value_entries(spec, command, &choices, argument)
 }
@@ -308,6 +342,42 @@ mod tests {
             ("/forum s", vec!["/forum subboards"]),
         ] {
             assert_eq!(labels(text), expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_whole_name_comes_first_and_looking_comes_before_writing() {
+        for (text, first) in [
+            ("/mode", "/mode"),
+            ("/model", "/model"),
+            ("/MODE", "/mode"),
+            ("/ex", "/expand"),
+            ("/exp", "/expand"),
+            ("/expo", "/export"),
+        ] {
+            assert_eq!(labels(text)[0], first, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_word_that_can_be_left_out_is_not_needed() {
+        for (text, is_complete) in [
+            ("/", false),
+            ("/mode", false),
+            ("/mode ", true),
+            ("/mode p", false),
+            ("/mode p ", false),
+            ("/think ", true),
+            ("/effort high ", true),
+            ("/settings ", true),
+            ("/settings shell_sandbox  ", true),
+            ("/swarm channel ", true),
+            ("/theme ", false),
+            ("/shape ", false),
+        ] {
+            let entries = slash_popup_entries(text);
+            assert!(!entries.is_empty(), "{text}");
+            assert_eq!(is_complete_without(text, &entries), is_complete, "{text}");
         }
     }
 

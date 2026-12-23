@@ -22,14 +22,14 @@ use oms_contracts::{
 };
 use ratatui::text::Line;
 
-use self::tool_output::apply_tool_outcome;
+use self::tool_output::{DetailLimit, apply_tool_outcome};
 pub use self::{
     hydration::history_tail, slash_execution::SlashCommandEffect,
     tool_output::format_structured_details,
 };
 use crate::{
     composer::{ComposerEditor, ComposerShapeId},
-    overlay::Overlay,
+    overlay::{Overlay, PendingChanges},
     settings::{ApprovalIndicator, SettingsSnapshot},
     theme::{OmsTheme, SymbolPreset, ThinkingEffort},
     tsp::sanitize_terminal_text,
@@ -381,6 +381,9 @@ pub struct TuiAppState {
     settings: SettingsSnapshot,
     /// How many setting changes were sent to the host.
     setting_changes: u64,
+    pending_settings: PendingChanges,
+    /// The last problem of the host that the user has seen, and the number of its change.
+    seen_problem: Option<(u64, String)>,
     pub(crate) render_cache: TranscriptRenderCache,
 }
 
@@ -841,7 +844,7 @@ impl TuiAppState {
                 };
                 if let Some(TranscriptEntry::Tool(view)) = self.transcript.get_mut(idx) {
                     view.tool_name = clean_name;
-                    apply_tool_outcome(view, &result.outcome);
+                    apply_tool_outcome(view, &result.outcome, DetailLimit::NONE);
                 }
             }
             EngineEvent::TurnCompleted {

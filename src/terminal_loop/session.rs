@@ -11,7 +11,7 @@ use std::{
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use oms_contracts::{EngineEvent, RunId};
-use ratatui::{Frame, Terminal, backend::CrosstermBackend};
+use ratatui::{Frame, Terminal, backend::CrosstermBackend, layout::Rect};
 use thiserror::Error;
 use tokio::{
     sync::{mpsc, mpsc::error::TrySendError, watch},
@@ -23,7 +23,9 @@ use super::{
     clipboard,
     guard::{TerminalGuard, env_lacks_true_color},
     input_pump::pump_terminal_input,
-    keys::{KeyDispatchOutcome, dispatch_terminal_key_inner, ends_session},
+    keys::{
+        KeyDispatchOutcome, dispatch_terminal_key_inner, ends_session, is_navigation, prompt_key,
+    },
     messages::{InteractiveRuntimeUpdate, TerminalInputEvent, WorkerRequest},
     overlay_keys::{PanelEffect, effect_on_overlay, type_into_filter},
 };
@@ -323,6 +325,12 @@ impl InteractiveTuiSession {
                 }
                 self.handle_key_event(key).await
             }
+            TerminalInputEvent::BurstKey(key) => {
+                if self.state.approval_modal.is_some() {
+                    return Ok(false);
+                }
+                self.handle_key_event(key).await
+            }
             TerminalInputEvent::Paste(text) => {
                 self.handle_paste(&text);
                 Ok(false)
@@ -489,9 +497,7 @@ impl InteractiveTuiSession {
         {
             return;
         }
-        if let Some(Overlay::Settings(panel)) = self.state.overlay_mut() {
-            panel.forget_change(number);
-        }
+        self.state.forget_setting_change(number);
         let is_applied = key.own_value(&self.state.chrome).is_some();
         let result = if is_applied {
             "was changed only for now, not saved"
@@ -544,8 +550,9 @@ impl InteractiveTuiSession {
     /// Drive the non-blocking frame/input select loop against an explicit `Backend` and
     /// [`TerminalInputEvent`] stream (`Key`, `Paste`, `Resize`).
     ///
-    /// An approval prompt takes no answer until it was visible for a moment without any key, so that
-    /// nobody approves a request by typing on. A panel does not take the key that opened it either.
+    /// An approval prompt takes no answer until it was visible for a moment without any input, so
+    /// that nobody approves a request by typing on or by pasting. A panel does not take the key that
+    /// opened it either.
     pub async fn run_with_input_channel<B: ratatui::backend::Backend>(
         &mut self,
         terminal: &mut Terminal<B>,
@@ -569,10 +576,9 @@ impl InteractiveTuiSession {
         loop {
             let now = wall_clock_ms();
             self.drain_pending_updates(now);
-            terminal.draw(|frame| self.render_frame(frame))?;
+            let area = terminal.draw(|frame| self.render_frame(frame))?.area;
             self.state.clamp_scroll_to_last_layout();
-            self.answer_guard
-                .frame_drawn(self.open_question(), Instant::now());
+            self.frame_drawn(area, Instant::now());
 
             let mut next = tokio::select! {
                 _ = ticker.tick() => input_rx.try_recv().ok(),
@@ -582,8 +588,7 @@ impl InteractiveTuiSession {
                 },
             };
             while let Some(item) = next {
-                let event = to_event(item?);
-                if !self.is_early_answer(&event) && self.handle_input_event(event).await? {
+                if self.receive(to_event(item?), Instant::now()).await? {
                     return Ok(());
                 }
                 next = input_rx.try_recv().ok();
@@ -599,26 +604,108 @@ impl InteractiveTuiSession {
             .or_else(|| self.state.open_overlay_number().map(Question::Panel))
     }
 
-    /// Whether `event` is a key for something that the user may not have seen yet.
-    fn is_early_answer(&mut self, event: &TerminalInputEvent) -> bool {
-        let (Some(question), TerminalInputEvent::Key(key)) = (self.open_question(), event) else {
-            return false;
+    /// A frame was drawn onto `area` at `now`. Nobody can see a question on an empty one.
+    fn frame_drawn(&mut self, area: Rect, now: Instant) {
+        let question = self.open_question().filter(|_| !area.is_empty());
+        self.answer_guard.frame_drawn(question, now);
+    }
+
+    /// Process an event of the frame loop that arrives at `now`, unless it is too early for what it
+    /// would answer. Returns `Ok(true)` when the session should exit.
+    async fn receive(
+        &mut self,
+        event: TerminalInputEvent,
+        now: Instant,
+    ) -> Result<bool, InteractiveSessionError> {
+        if self.is_early_answer(&event, now) {
+            return Ok(false);
+        }
+        let had_question = self.open_question().is_some();
+        let is_esc = matches!(
+            &event,
+            TerminalInputEvent::Key(key)
+                | TerminalInputEvent::PastedKey(key)
+                | TerminalInputEvent::BurstKey(key)
+                if key.code == KeyCode::Esc
+        );
+        let quits = self.handle_input_event(event).await?;
+        if is_esc && had_question && self.open_question().is_none() {
+            self.answer_guard.closed_by_esc(now);
+        }
+        Ok(quits)
+    }
+
+    /// Whether `event` is a key for something that the user may not have seen yet, or a key that is
+    /// still held down after it had another effect.
+    fn is_early_answer(&mut self, event: &TerminalInputEvent, now: Instant) -> bool {
+        let question = self.open_question();
+        if let Some(prompt @ Question::Approval(_)) = question {
+            return self.is_early_for_prompt(prompt, event, now);
+        }
+        let (key, is_typed) = match event {
+            TerminalInputEvent::Key(key) | TerminalInputEvent::BurstKey(key) => (*key, true),
+            TerminalInputEvent::PastedKey(key) => (*key, false),
+            TerminalInputEvent::Paste(_) | TerminalInputEvent::Resize(_, _) => return false,
         };
-        if key.kind == KeyEventKind::Release || ends_session(*key) {
+        if key.kind == KeyEventKind::Release || ends_session(key) {
             return false;
         }
-        let now = Instant::now();
-        if let Question::Panel(_) = question {
-            match effect_on_overlay(&self.state, *key) {
-                PanelEffect::Act => {}
-                PanelEffect::Look => {
-                    self.answer_guard.settle(question, now);
-                    return false;
+        match question {
+            Some(panel) if is_typed => match effect_on_overlay(&self.state, key) {
+                PanelEffect::Act => {
+                    // `Left` and `Right` may go on through the values. Any other key that is held
+                    // down may be the one that opened the panel.
+                    let is_held = key.kind == KeyEventKind::Repeat
+                        && !matches!(key.code, KeyCode::Left | KeyCode::Right);
+                    is_held || !self.answer_guard.accepts_key(panel, now)
                 }
-                PanelEffect::Harmless => return false,
+                PanelEffect::Look => {
+                    self.answer_guard.settle(panel, now);
+                    false
+                }
+                PanelEffect::Harmless => false,
+            },
+            Some(_) => false,
+            None => {
+                key.code == KeyCode::Esc
+                    && self.state.run_cancelled_by_esc().is_some()
+                    && (key.kind == KeyEventKind::Repeat || !self.answer_guard.accepts_esc(now))
             }
         }
-        !self.answer_guard.accepts_key(question, now)
+    }
+
+    /// Whether `event` must not reach the open approval prompt. Input that was not meant for the
+    /// prompt starts the time again in which it takes no answer.
+    fn is_early_for_prompt(
+        &mut self,
+        prompt: Question,
+        event: &TerminalInputEvent,
+        now: Instant,
+    ) -> bool {
+        let typed = match event {
+            TerminalInputEvent::Resize(_, _) => return false,
+            TerminalInputEvent::Key(key)
+                if key.kind == KeyEventKind::Release || ends_session(*key) =>
+            {
+                return false;
+            }
+            TerminalInputEvent::Key(key) => {
+                prompt_key(*key, !self.state.composer.is_empty()).map(|meaning| (*key, meaning))
+            }
+            TerminalInputEvent::PastedKey(_)
+            | TerminalInputEvent::BurstKey(_)
+            | TerminalInputEvent::Paste(_) => None,
+        };
+        let Some((key, meaning)) = typed else {
+            self.answer_guard.restart(prompt, now);
+            return false;
+        };
+        if meaning.is_answer() && key.kind == KeyEventKind::Repeat {
+            self.answer_guard.restart(prompt, now);
+            return true;
+        }
+        // Arrow and page keys work at once, because they are never part of typed text.
+        !self.answer_guard.accepts_key(prompt, now) && !is_navigation(key.code)
     }
 
     fn render_frame(&self, frame: &mut Frame<'_>) {
@@ -675,10 +762,11 @@ fn wall_clock_ms() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    use crossterm::event::Event;
     use oms_contracts::{
         ApprovalDecision, ApprovalRequest, ApprovalSeverity, ArtifactDigest, AuthorizationBinding,
         BranchId, CapabilityEpoch, ContentDigest, LeaseEpoch, LogicalCallId, PolicyEpoch,
-        ResourceHandleId, SessionId, SpeculationClass,
+        ResourceHandleId, SessionId, SpeculationClass, TurnId,
     };
     use oms_sdk::TrustedApprovalChannel;
     use ratatui::backend::TestBackend;
@@ -687,6 +775,7 @@ mod tests {
     use crate::{
         TrustedTuiApprovalChannel,
         settings::{SettingRow, SettingsSnapshot},
+        terminal_loop::paste_detection::{BurstDetector, InputDetector},
     };
 
     fn approval_request() -> ApprovalRequest {
@@ -819,6 +908,313 @@ mod tests {
                 !matches!(decision, ApprovalDecision::Denied { .. }),
                 "{key:?}: {decision:?}"
             );
+        }
+    }
+
+    fn press(code: KeyCode) -> TerminalInputEvent {
+        TerminalInputEvent::Key(KeyEvent::new(code, KeyModifiers::NONE))
+    }
+
+    fn repeat(code: KeyCode) -> TerminalInputEvent {
+        TerminalInputEvent::Key(KeyEvent::new_with_kind(
+            code,
+            KeyModifiers::NONE,
+            KeyEventKind::Repeat,
+        ))
+    }
+
+    const SCREEN: Rect = Rect::new(0, 0, 80, 24);
+
+    /// The answer to a prompt that is drawn at 0 ms, if there was one. Each event arrives at its
+    /// time in milliseconds.
+    async fn answer_after(
+        draft: &str,
+        events: &[(u64, TerminalInputEvent)],
+    ) -> Option<ApprovalDecision> {
+        let (mut session, channel) = new_session(4);
+        session.state.composer.set_text(draft);
+        let play = async move {
+            session.drain_pending_updates(0);
+            assert!(session.state.approval_modal.is_some());
+            let start = Instant::now();
+            session.frame_drawn(SCREEN, start);
+            for (millis, event) in events {
+                let now = start + Duration::from_millis(*millis);
+                assert!(!session.receive(event.clone(), now).await.unwrap());
+            }
+            session.state.approval_modal.is_none()
+        };
+        // The request is polled first, so its prompt is there when the session starts.
+        let (decision, is_answered) = tokio::join!(
+            biased;
+            channel.request_approval(approval_request()),
+            play
+        );
+        is_answered.then(|| decision.unwrap())
+    }
+
+    #[tokio::test]
+    async fn a_key_right_after_other_input_does_not_answer_a_prompt() {
+        let paste = || TerminalInputEvent::Paste("a log".to_owned());
+        let key_y = KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE);
+        let letter = |character| press(KeyCode::Char(character));
+        for before in [
+            vec![(600, paste())],
+            vec![(5_000, paste())],
+            vec![(5_000, TerminalInputEvent::PastedKey(key_y))],
+            vec![(5_000, TerminalInputEvent::BurstKey(key_y))],
+            vec![(5_000, letter('h')), (5_100, letter('i'))],
+            vec![(5_000, press(KeyCode::Right))],
+            vec![(5_000, press(KeyCode::Tab)), (5_600, letter('j'))],
+        ] {
+            let last = before.last().unwrap().0;
+            for answer in [KeyCode::Enter, KeyCode::Char('y'), KeyCode::Char('s')] {
+                let mut events = before.clone();
+                events.push((last + 250, press(answer)));
+                assert_eq!(answer_after("", &events).await, None, "{events:?}");
+            }
+            for deliberate in [KeyCode::Enter, KeyCode::Char('y')] {
+                let mut events = before.clone();
+                events.push((last + 700, press(deliberate)));
+                let answer = answer_after("", &events).await;
+                assert!(
+                    matches!(answer, Some(ApprovalDecision::ApprovedOnce { .. })),
+                    "{events:?}: {answer:?}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_single_key_after_the_pause_answers_a_prompt() {
+        for code in [KeyCode::Enter, KeyCode::Char('y')] {
+            let answer = answer_after("", &[(700, press(code))]).await;
+            assert!(
+                matches!(answer, Some(ApprovalDecision::ApprovedOnce { .. })),
+                "{code:?}: {answer:?}"
+            );
+        }
+        for code in [KeyCode::Char('n'), KeyCode::Esc] {
+            let answer = answer_after("", &[(700, press(code))]).await;
+            assert!(
+                matches!(answer, Some(ApprovalDecision::Denied { .. })),
+                "{code:?}: {answer:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn arrows_choose_during_the_wait_and_start_it_again() {
+        let chosen = |millis| [(600, press(KeyCode::Up)), (millis, press(KeyCode::Enter))];
+        assert_eq!(answer_after("", &chosen(1_299)).await, None);
+        let answer = answer_after("", &chosen(1_300)).await;
+        assert!(
+            matches!(answer, Some(ApprovalDecision::Denied { .. })),
+            "{answer:?}"
+        );
+
+        let paged = [
+            (600, press(KeyCode::PageDown)),
+            (1_299, press(KeyCode::Enter)),
+        ];
+        assert_eq!(answer_after("", &paged).await, None);
+
+        // After the wait nobody has to pause between the arrows and `Enter`.
+        let ready = [
+            (700, press(KeyCode::Down)),
+            (750, repeat(KeyCode::Down)),
+            (800, press(KeyCode::Enter)),
+        ];
+        let answer = answer_after("", &ready).await;
+        assert!(
+            matches!(answer, Some(ApprovalDecision::Denied { .. })),
+            "{answer:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn with_a_draft_a_letter_does_not_approve() {
+        for letter in ['y', 's', 'j', 'k'] {
+            let typed = (5_000, press(KeyCode::Char(letter)));
+            assert_eq!(
+                answer_after("abc", std::slice::from_ref(&typed)).await,
+                None
+            );
+            let too_early = [typed.clone(), (5_100, press(KeyCode::Enter))];
+            assert_eq!(answer_after("abc", &too_early).await, None, "{letter}");
+            let after_a_pause = [typed, (5_700, press(KeyCode::Enter))];
+            let answer = answer_after("abc", &after_a_pause).await;
+            assert!(
+                matches!(answer, Some(ApprovalDecision::ApprovedOnce { .. })),
+                "{letter}: {answer:?}"
+            );
+        }
+        for code in [KeyCode::Char('n'), KeyCode::Esc] {
+            let answer = answer_after("abc", &[(700, press(code))]).await;
+            assert!(
+                matches!(answer, Some(ApprovalDecision::Denied { .. })),
+                "{code:?}: {answer:?}"
+            );
+        }
+    }
+
+    /// The repeat delay of the system can be longer than the wait.
+    #[tokio::test]
+    async fn a_held_key_does_not_answer_the_next_prompt() {
+        for code in [KeyCode::Enter, KeyCode::Char('y'), KeyCode::Char('n')] {
+            let (mut session, _channel) = new_session(4);
+            let start = Instant::now();
+            let at = |millis| start + Duration::from_millis(millis);
+            session.state.show_approval_modal(approval_request());
+            session.frame_drawn(SCREEN, at(0));
+            session.receive(press(code), at(700)).await.unwrap();
+            assert!(session.state.approval_modal.is_none(), "{code:?}");
+
+            session.state.show_approval_modal(approval_request());
+            session.frame_drawn(SCREEN, at(701));
+            for millis in [1_700, 1_730, 1_760, 9_000] {
+                session.receive(repeat(code), at(millis)).await.unwrap();
+                assert!(session.state.approval_modal.is_some(), "{code:?}");
+            }
+            session.receive(press(code), at(9_699)).await.unwrap();
+            assert!(session.state.approval_modal.is_some(), "{code:?}");
+            session.receive(press(code), at(10_399)).await.unwrap();
+            assert!(session.state.approval_modal.is_none(), "{code:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_held_enter_does_not_change_the_settings_that_it_opened() {
+        let (session, _channel) = new_session(4);
+        let (request_tx, mut requests) = mpsc::channel(8);
+        let mut session = session.with_worker_request_tx(request_tx);
+        session.state.apply_settings(SettingsSnapshot {
+            rows: vec![SettingRow::editable(SettingKey::ApprovalMode, "default")],
+            ..SettingsSnapshot::default()
+        });
+        session.state.open_settings();
+        let start = Instant::now();
+        let at = |millis| start + Duration::from_millis(millis);
+        session.frame_drawn(SCREEN, start);
+        session
+            .receive(repeat(KeyCode::Enter), at(1_000))
+            .await
+            .unwrap();
+        assert_eq!(requests.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+        session
+            .receive(repeat(KeyCode::Right), at(2_000))
+            .await
+            .unwrap();
+        assert!(requests.try_recv().is_ok(), "goes on through the values");
+    }
+
+    /// A terminal without marks for pasted text reports its characters as keys.
+    #[tokio::test]
+    async fn keys_that_arrive_in_one_burst_do_not_answer_a_prompt() {
+        for text in ["yes", "y\r", "ny", "j\r", "ls\r", "\r\r"] {
+            let mut detector = BurstDetector::default();
+            let mut burst = Vec::new();
+            for character in text.chars() {
+                let code = match character {
+                    '\r' => KeyCode::Enter,
+                    other => KeyCode::Char(other),
+                };
+                let key = KeyEvent::new(code, KeyModifiers::NONE);
+                detector.push(Event::Key(key), &mut burst);
+            }
+            detector.finish(&mut burst);
+            // The session can be slow, so that some of the keys reach it much later.
+            let mut events: Vec<_> = (5_000_u64..).step_by(1_000).zip(burst).collect();
+            assert_eq!(answer_after("", &events).await, None, "{text:?}");
+
+            events.push((60_000, press(KeyCode::Enter)));
+            let answer = answer_after("", &events).await;
+            assert!(
+                matches!(answer, Some(ApprovalDecision::ApprovedOnce { .. })),
+                "{text:?}: {answer:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn the_quit_keys_work_during_the_wait() {
+        for letter in ['c', 'q'] {
+            let (mut session, _channel) = new_session(4);
+            session.state.composer.set_text("abc");
+            session.state.show_approval_modal(approval_request());
+            let start = Instant::now();
+            session.frame_drawn(SCREEN, start);
+            let paste = TerminalInputEvent::Paste("x".to_owned());
+            assert!(!session.receive(paste, start).await.unwrap());
+            let quit = KeyEvent::new(KeyCode::Char(letter), KeyModifiers::CONTROL);
+            let event = TerminalInputEvent::Key(quit);
+            assert!(session.receive(event, start).await.unwrap(), "{letter}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_prompt_on_a_terminal_without_any_cells_was_not_seen() {
+        let (mut session, _channel) = new_session(4);
+        session.answer_guard = AnswerGuard::new(Duration::ZERO);
+        session.state.show_approval_modal(approval_request());
+        let (key_tx, mut key_rx) = mpsc::channel(8);
+        for key in [
+            KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+        ] {
+            key_tx.try_send(Ok(key)).unwrap();
+        }
+        let mut terminal = Terminal::new(TestBackend::new(0, 0)).unwrap();
+        session
+            .run_with_key_channel(&mut terminal, &mut key_rx)
+            .await
+            .unwrap();
+        assert!(session.state.approval_modal.is_some());
+
+        // The time starts with the first frame that shows something.
+        session.answer_guard = AnswerGuard::new(SETTLE_TIME);
+        let start = Instant::now();
+        let at = |millis| start + Duration::from_millis(millis);
+        let enter = press(KeyCode::Enter);
+        session.frame_drawn(Rect::new(0, 0, 80, 0), start);
+        session.frame_drawn(SCREEN, at(5_000));
+        session.receive(enter.clone(), at(5_100)).await.unwrap();
+        assert!(session.state.approval_modal.is_some());
+        session.receive(enter, at(5_800)).await.unwrap();
+        assert!(session.state.approval_modal.is_none());
+    }
+
+    #[tokio::test]
+    async fn the_esc_that_closed_a_panel_does_not_cancel_the_turn() {
+        let start = Instant::now();
+        let at = |millis| start + Duration::from_millis(millis);
+        let opened_by: [fn(&mut TuiAppState); 2] = [TuiAppState::open_settings, |state| {
+            state.show_approval_modal(approval_request());
+        }];
+        for open in opened_by {
+            let (cancel_tx, cancel_rx) = watch::channel(None);
+            let (session, _channel) = new_session(4);
+            let mut session = session.with_turn_cancel_tx(cancel_tx);
+            session.state.apply_event(&EngineEvent::TurnStarted {
+                session_id: SessionId::initial(),
+                run_id: RunId::new(3),
+                turn_id: TurnId::initial(),
+            });
+            open(&mut session.state);
+            session.frame_drawn(SCREEN, at(0));
+            let esc = KeyCode::Esc;
+            session.receive(press(esc), at(1_000)).await.unwrap();
+            assert_eq!(session.open_question(), None, "closed");
+            for (millis, event) in [
+                (1_100, press(esc)),
+                (1_799, press(esc)),
+                (4_000, repeat(esc)),
+            ] {
+                session.receive(event, at(millis)).await.unwrap();
+                assert_eq!(*cancel_rx.borrow(), None, "{millis} ms");
+            }
+            session.receive(press(esc), at(5_000)).await.unwrap();
+            assert_eq!(*cancel_rx.borrow(), Some(RunId::new(3)));
         }
     }
 

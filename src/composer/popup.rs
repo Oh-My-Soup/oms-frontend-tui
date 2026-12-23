@@ -30,7 +30,7 @@ pub fn render_slash_popup(
     let text_style = Style::default().fg(theme.text.to_ratatui()).bg(term_bg);
     let muted_style = Style::default().fg(theme.muted.to_ratatui()).bg(term_bg);
 
-    let selected = editor.popup_selected().min(entries.len() - 1);
+    let selected = editor.highlighted(&entries);
     let visible = max_visible_rows.max(1);
     let overflow = entries.len() > visible;
     let row_width = width.saturating_sub(usize::from(overflow));
@@ -60,6 +60,7 @@ pub fn render_slash_popup(
 
     let start = if overflow {
         selected
+            .unwrap_or_default()
             .saturating_sub(visible / 2)
             .min(entries.len() - visible)
     } else {
@@ -93,7 +94,7 @@ pub fn render_slash_popup(
     let mut rows = Vec::with_capacity(slice.len());
     for (rel_idx, entry) in slice.iter().enumerate() {
         let abs_idx = start + rel_idx;
-        let is_sel = abs_idx == selected;
+        let is_sel = selected == Some(abs_idx);
         let glyph = if is_ascii {
             entry.ascii_glyph
         } else {

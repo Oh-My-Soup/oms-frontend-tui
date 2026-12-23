@@ -8,7 +8,7 @@ mod filter;
 mod session_picker;
 mod settings_panel;
 
-pub(crate) use self::settings_panel::ValueStep;
+pub(crate) use self::settings_panel::{PendingChanges, ValueStep};
 pub use self::{
     filter::FilterInput,
     session_picker::{SessionEntry, SessionPicker},

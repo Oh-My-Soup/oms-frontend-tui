@@ -6,7 +6,8 @@ use std::time::{Duration, Instant};
 ///
 /// Somebody who is typing needs this long to notice the prompt. The next letter could be a `y`.
 /// It is also longer than the usual delay before a held key repeats, which is up to 660 ms.
-/// Otherwise the key that answers one prompt could also answer the next one.
+/// Otherwise the key that answers one prompt could also answer the next one, where nothing marks
+/// repeated keys.
 pub(super) const SETTLE_TIME: Duration = Duration::from_millis(700);
 
 /// Something on the screen that a key can answer. The numbers tell apart one after another.
@@ -24,6 +25,8 @@ pub(super) struct AnswerGuard {
     settle_time: Duration,
     /// The question in the last frame, and when it can be answered.
     visible: Option<(Question, Instant)>,
+    /// Until when an `Esc` may belong to the one that closed a panel or an approval prompt.
+    closing_until: Option<Instant>,
 }
 
 impl AnswerGuard {
@@ -31,6 +34,7 @@ impl AnswerGuard {
         Self {
             settle_time,
             visible: None,
+            closing_until: None,
         }
     }
 
@@ -53,6 +57,29 @@ impl AnswerGuard {
             }
             _ => false,
         }
+    }
+
+    /// Something at `now` was not meant for `question`: the time starts again.
+    pub(super) fn restart(&mut self, question: Question, now: Instant) {
+        if let Some((shown, ready_at)) = &mut self.visible {
+            if *shown == question {
+                *ready_at = now + self.settle_time;
+            }
+        }
+    }
+
+    /// An `Esc` at `now` closed the last panel or approval prompt.
+    pub(super) fn closed_by_esc(&mut self, now: Instant) {
+        self.closing_until = Some(now + self.settle_time);
+    }
+
+    /// Whether an `Esc` at `now` is a new one. If not, the time starts again.
+    pub(super) fn accepts_esc(&mut self, now: Instant) -> bool {
+        let is_new = self.closing_until.is_none_or(|until| now >= until);
+        if !is_new {
+            self.closed_by_esc(now);
+        }
+        is_new
     }
 
     /// A key at `now` shows that the user sees `question` and holds down no other key.
