@@ -252,3 +252,164 @@ fn huge_texts_are_cut_and_do_not_push_out_everything_else() {
     );
     assert!(history_note(&state).is_some());
 }
+
+/// All text of the transcript, in bytes.
+fn shown_bytes(state: &TuiAppState) -> usize {
+    state
+        .transcript
+        .iter()
+        .map(|entry| match entry {
+            TranscriptEntry::User { text } | TranscriptEntry::Assistant { text, .. } => text.len(),
+            TranscriptEntry::Tool(view) => view
+                .output_text
+                .iter()
+                .chain(&view.details_lines)
+                .chain(&view.artifacts)
+                .chain(&view.terminal_summary)
+                .map(String::len)
+                .sum(),
+            TranscriptEntry::Notice { message, .. } => message.len(),
+        })
+        .sum()
+}
+
+/// A little more than the 2 MiB for stored texts: the labels of the interface come on top.
+const MAX_SHOWN_BYTES: usize = 2_200_000;
+
+/// A server can put the bulk of its reply outside of the text for the model.
+#[test]
+fn details_are_cut_and_count_towards_the_limit() {
+    let mut nested = json!(vec!["x"; 200]);
+    for _ in 0..100 {
+        nested = json!([nested]);
+    }
+    for details in [
+        json!({ "raw": "ä".repeat(200_000) }),
+        json!({ "raw": vec!["x".repeat(200); 2_000] }),
+        json!({ "raw": vec![nested; 200] }),
+    ] {
+        let mut messages = Vec::new();
+        for id in 1..=60 {
+            messages.push(message(id, MessageRole::User, vec![text("go on")]));
+            let outcome = ToolOutcome::Completed {
+                output: ToolOutput {
+                    details_json: details.clone(),
+                    ..ToolOutput::text("ok")
+                },
+            };
+            messages.push(message(id, MessageRole::Tool, vec![result(id, outcome)]));
+        }
+        let mut state = TuiAppState::oh_my_soup();
+        state.hydrate_transcript(&messages, 0);
+
+        let shown = shown_bytes(&state);
+        assert!(shown < MAX_SHOWN_BYTES, "{shown}");
+        assert!(history_note(&state).is_some());
+        let last = tool(&state, 60);
+        assert!(last.details_lines.len() <= 1_000);
+        assert_eq!(
+            last.details_lines.last().map(String::as_str),
+            Some("… more details are stored but not shown.")
+        );
+    }
+}
+
+#[test]
+fn small_details_are_shown_in_full() {
+    let mut state = TuiAppState::oh_my_soup();
+    let outcome = ToolOutcome::Completed {
+        output: ToolOutput {
+            details_json: json!({ "a": [1, "b\u{1b}[31m"], "c": { "d": null } }),
+            ..ToolOutput::text("ok")
+        },
+    };
+    state.hydrate_transcript(
+        &[message(1, MessageRole::Tool, vec![result(1, outcome)])],
+        0,
+    );
+    assert_eq!(
+        tool(&state, 1).details_lines,
+        ["a:", "  - 1", "  - b", "c:", "  d: null"]
+    );
+}
+
+/// All results of a batch of calls are one message.
+#[test]
+fn the_last_message_is_shown_whatever_its_size() {
+    let huge = "x".repeat(100_000);
+    let failed = ToolOutcome::Failed {
+        error_code: "BROKEN".to_owned(),
+        message: huge.clone(),
+        retryable: false,
+    };
+    for outcome in [completed(&huge), failed] {
+        let results = (1..=80).map(|id| result(id, outcome.clone())).collect();
+        let mut state = TuiAppState::oh_my_soup();
+        state.hydrate_transcript(
+            &[
+                message(1, MessageRole::User, vec![text("start")]),
+                message(2, MessageRole::Tool, results),
+            ],
+            0,
+        );
+        for id in [1, 80] {
+            let view = tool(&state, id);
+            let shown = match view.output_text.first() {
+                Some(output) => output,
+                None => view.terminal_summary.as_ref().unwrap(),
+            };
+            assert!(shown.contains("xxx"), "{id}");
+            assert!(
+                shown.contains("more bytes are stored but not shown"),
+                "{id}"
+            );
+        }
+        let shown = shown_bytes(&state);
+        assert!(shown < MAX_SHOWN_BYTES, "{shown}");
+    }
+}
+
+#[test]
+fn an_escape_sequence_without_an_end_hides_only_its_own_block() {
+    let open_end = format!("a\x1b]{}", "x".repeat(100_000));
+    let mut state = TuiAppState::oh_my_soup();
+    state.hydrate_transcript(
+        &[
+            message(1, MessageRole::User, vec![text("a\x1b]"), text("b")]),
+            message(
+                2,
+                MessageRole::Assistant,
+                vec![
+                    ContentBlock::Reasoning {
+                        text: "one\x1b]".to_owned(),
+                        signature: None,
+                    },
+                    ContentBlock::Reasoning {
+                        text: " two".to_owned(),
+                        signature: None,
+                    },
+                    text(&open_end),
+                    text("b"),
+                ],
+            ),
+        ],
+        0,
+    );
+    let [
+        TranscriptEntry::User { text: question },
+        TranscriptEntry::Assistant { text: answer, .. },
+    ] = state.transcript.as_slice()
+    else {
+        panic!("{:?}", state.transcript);
+    };
+    assert_eq!(question, "a\n\nb");
+    assert!(answer.starts_with("a\n… "), "{answer}");
+    assert!(
+        answer.ends_with("more bytes are stored but not shown.\n\nb"),
+        "{answer}"
+    );
+    assert_eq!(
+        state.assistant_thinking_text(TurnId::new(2)),
+        Some("one two")
+    );
+}
