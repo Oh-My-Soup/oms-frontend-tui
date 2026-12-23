@@ -1,204 +1,70 @@
-//! The catalog of built-in `/` slash commands and the entries of their completion popup.
+//! The built-in `/` slash commands and the entries of their completion popup.
 
-use crate::{composer::ComposerShapeId, theme::BUILTIN_THEMES};
+mod catalog;
+mod help;
+
+pub use self::catalog::BUILTIN_SLASH_COMMANDS;
+pub(crate) use self::help::{HOTKEYS_TEXT, help_text};
+use crate::settings::{SettingChoice, SettingKey};
 
 /// Built-in slash command metadata displayed in the `/` completion popup.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SlashCommandSpec {
     pub command: &'static str,
-    /// Other names that run the same command. The popup does not list them.
+    /// Other names that run the same command. The popup finds the command by them.
     pub aliases: &'static [&'static str],
+    pub category: SlashCategory,
     pub unicode_glyph: &'static str,
     pub ascii_glyph: &'static str,
     pub description: &'static str,
-    pub takes_sub_arg: bool,
+    pub argument: SlashArgument,
     /// Whether a live runtime worker executes the command.
     pub runtime_handled: bool,
 }
 
-/// Canonical built-in `/` slash commands.
-pub const BUILTIN_SLASH_COMMANDS: &[SlashCommandSpec] = &[
-    SlashCommandSpec {
-        command: "/model",
-        aliases: &[],
-        unicode_glyph: "🎛",
-        ascii_glyph: "[M]",
-        description: "Switch model or reasoning effort",
-        takes_sub_arg: false,
-        runtime_handled: true,
-    },
-    SlashCommandSpec {
-        command: "/shape",
-        aliases: &[],
-        unicode_glyph: "🎛",
-        ascii_glyph: "[S]",
-        description: "Switch composer shape (box, band, claude, pi, borderless, rule, field, rail)",
-        takes_sub_arg: true,
-        runtime_handled: false,
-    },
-    SlashCommandSpec {
-        command: "/theme",
-        aliases: &[],
-        unicode_glyph: "🎨",
-        ascii_glyph: "[T]",
-        description: "Switch color theme (dark, light, alabaster, amethyst)",
-        takes_sub_arg: true,
-        runtime_handled: false,
-    },
-    SlashCommandSpec {
-        command: "/plan",
-        aliases: &[],
-        unicode_glyph: "🗺",
-        ascii_glyph: "[P]",
-        description: "Toggle structured planning mode",
-        takes_sub_arg: false,
-        runtime_handled: true,
-    },
-    SlashCommandSpec {
-        command: "/goal",
-        aliases: &[],
-        unicode_glyph: "🎯",
-        ascii_glyph: "[G]",
-        description: "Set or inspect the active session goal",
-        takes_sub_arg: false,
-        runtime_handled: true,
-    },
-    SlashCommandSpec {
-        command: "/compact",
-        aliases: &[],
-        unicode_glyph: "🗜",
-        ascii_glyph: "[C]",
-        description: "Compact conversation context window",
-        takes_sub_arg: false,
-        runtime_handled: true,
-    },
-    SlashCommandSpec {
-        command: "/clear",
-        aliases: &[],
-        unicode_glyph: "🧹",
-        ascii_glyph: "[X]",
-        description: "Clear transcript and restore welcome card",
-        takes_sub_arg: false,
-        runtime_handled: false,
-    },
-    SlashCommandSpec {
-        command: "/expand",
-        aliases: &[],
-        unicode_glyph: "⤢",
-        ascii_glyph: "[+]",
-        description: "Toggle expanded thinking and tool output (Ctrl+O)",
-        takes_sub_arg: false,
-        runtime_handled: false,
-    },
-    SlashCommandSpec {
-        command: "/tools",
-        aliases: &[],
-        unicode_glyph: "🛠",
-        ascii_glyph: "[#]",
-        description: "Inspect active tools and capabilities",
-        takes_sub_arg: false,
-        runtime_handled: true,
-    },
-    SlashCommandSpec {
-        command: "/provider",
-        aliases: &["/providers"],
-        unicode_glyph: "☁",
-        ascii_glyph: "[V]",
-        description: "List or switch active LLM provider (9 supported)",
-        takes_sub_arg: false,
-        runtime_handled: true,
-    },
-    SlashCommandSpec {
-        command: "/mode",
-        aliases: &[],
-        unicode_glyph: "⚙",
-        ascii_glyph: "[O]",
-        description: "Switch agent mode (normal, plan, explore)",
-        takes_sub_arg: false,
-        runtime_handled: true,
-    },
-    SlashCommandSpec {
-        command: "/memory",
-        aliases: &[],
-        unicode_glyph: "🧠",
-        ascii_glyph: "[E]",
-        description: "Inspect or recall Mnemopi cognitive memory",
-        takes_sub_arg: false,
-        runtime_handled: true,
-    },
-    SlashCommandSpec {
-        command: "/beads",
-        aliases: &[],
-        unicode_glyph: "📿",
-        ascii_glyph: "[B]",
-        description: "Inspect Verus-verified Beads task DAG & ready frontier",
-        takes_sub_arg: false,
-        runtime_handled: true,
-    },
-    SlashCommandSpec {
-        command: "/board",
-        aliases: &[],
-        unicode_glyph: "📋",
-        ascii_glyph: "[D]",
-        description: "Inspect governed blackboard state and dibs turf",
-        takes_sub_arg: false,
-        runtime_handled: true,
-    },
-    SlashCommandSpec {
-        command: "/doctor",
-        aliases: &[],
-        unicode_glyph: "🩺",
-        ascii_glyph: "[!]",
-        description: "Run Verus kernel, confinement, provider, and tool health check",
-        takes_sub_arg: false,
-        runtime_handled: true,
-    },
-    SlashCommandSpec {
-        command: "/session",
-        aliases: &[],
-        unicode_glyph: "🆔",
-        ascii_glyph: "[I]",
-        description: "Show session, branch, and lease epoch info",
-        takes_sub_arg: false,
-        runtime_handled: true,
-    },
-    SlashCommandSpec {
-        command: "/status",
-        aliases: &[],
-        unicode_glyph: "📊",
-        ascii_glyph: "[%]",
-        description: "Show runtime status and token throughput",
-        takes_sub_arg: false,
-        runtime_handled: true,
-    },
-    SlashCommandSpec {
-        command: "/btw",
-        aliases: &[],
-        unicode_glyph: "✎",
-        ascii_glyph: "[?]",
-        description: "Ask a side question without adding to context",
-        takes_sub_arg: false,
-        runtime_handled: true,
-    },
-    SlashCommandSpec {
-        command: "/help",
-        aliases: &[],
-        unicode_glyph: "❓",
-        ascii_glyph: "[H]",
-        description: "Show available slash commands and keybindings",
-        takes_sub_arg: false,
-        runtime_handled: false,
-    },
-    SlashCommandSpec {
-        command: "/quit",
-        aliases: &["/exit"],
-        unicode_glyph: "⏻",
-        ascii_glyph: "[Q]",
-        description: "Exit interactive session",
-        takes_sub_arg: false,
-        runtime_handled: false,
-    },
-];
+/// What follows the name of a slash command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlashArgument {
+    None,
+    /// `Enter` in the popup runs the command without an argument. `Tab` makes room for one.
+    Optional,
+    /// `Enter` in the popup only completes the name.
+    Required,
+}
+
+/// The parts of `/help`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlashCategory {
+    Session,
+    Agent,
+    Context,
+    Workspace,
+    System,
+    Display,
+}
+
+impl SlashCategory {
+    /// All categories in the order of `/help`.
+    pub const ALL: [Self; 6] = [
+        Self::Session,
+        Self::Agent,
+        Self::Context,
+        Self::Workspace,
+        Self::System,
+        Self::Display,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Session => "Session",
+            Self::Agent => "Agent",
+            Self::Context => "Context",
+            Self::Workspace => "Workspace",
+            Self::System => "System",
+            Self::Display => "Display",
+        }
+    }
+}
 
 /// Find a built-in command by its name or an alias, in any letter case.
 pub(crate) fn find_slash_command(name: &str) -> Option<&'static SlashCommandSpec> {
@@ -219,63 +85,200 @@ pub struct PopupEntry {
     pub unicode_glyph: &'static str,
     pub ascii_glyph: &'static str,
     pub description: String,
+    /// Whether `Enter` only completes the entry, because something has to follow.
     pub opens_sub_options: bool,
 }
 
 /// Popup entries for the draft `text`, which starts with `/` and has one line.
 pub(crate) fn slash_popup_entries(text: &str) -> Vec<PopupEntry> {
     let lower = text.to_ascii_lowercase();
-
-    if let Some(arg) = lower.strip_prefix("/theme ") {
-        let arg_trim = arg.trim();
-        return BUILTIN_THEMES
-            .into_iter()
-            .filter(|(name, _)| name.starts_with(arg_trim))
-            .map(|(name, desc)| PopupEntry {
-                label: format!("/theme {name}"),
-                completion: format!("/theme {name}"),
-                unicode_glyph: "🎨",
-                ascii_glyph: "[T]",
-                description: desc.to_owned(),
-                opens_sub_options: false,
-            })
-            .collect();
-    }
-
-    if let Some(arg) = lower.strip_prefix("/shape ") {
-        let arg_trim = arg.trim();
-        return ComposerShapeId::ALL
-            .into_iter()
-            .filter(|shape| shape.as_str().starts_with(arg_trim))
-            .map(|shape| PopupEntry {
-                label: format!("/shape {}", shape.as_str()),
-                completion: format!("/shape {}", shape.as_str()),
-                unicode_glyph: "🎛",
-                ascii_glyph: "[S]",
-                description: shape.description().to_owned(),
-                opens_sub_options: false,
-            })
-            .collect();
-    }
-
-    if lower.contains(' ') {
-        return Vec::new();
+    if let Some((name, argument)) = lower.split_once(' ') {
+        return find_slash_command(name)
+            .map_or_default(|spec| argument_entries(spec, argument.trim_start()));
     }
 
     BUILTIN_SLASH_COMMANDS
         .iter()
-        .filter(|spec| spec.command.starts_with(&lower))
+        .filter(|spec| {
+            spec.command.starts_with(&lower)
+                || spec.aliases.iter().any(|alias| alias.starts_with(&lower))
+        })
         .map(|spec| PopupEntry {
             label: spec.command.to_owned(),
-            completion: if spec.takes_sub_arg {
-                format!("{} ", spec.command)
-            } else {
-                spec.command.to_owned()
+            completion: match spec.argument {
+                SlashArgument::None => spec.command.to_owned(),
+                SlashArgument::Optional | SlashArgument::Required => format!("{} ", spec.command),
             },
             unicode_glyph: spec.unicode_glyph,
             ascii_glyph: spec.ascii_glyph,
             description: spec.description.to_owned(),
-            opens_sub_options: spec.takes_sub_arg,
+            opens_sub_options: spec.argument == SlashArgument::Required,
         })
         .collect()
+}
+
+/// Entries for the argument of a command, as far as its values are known here.
+fn argument_entries(spec: &SlashCommandSpec, argument: &str) -> Vec<PopupEntry> {
+    let command = spec.command;
+    let choices = match command {
+        "/settings" => return settings_entries(spec, argument),
+        "/theme" => SettingKey::Theme.choices(),
+        "/shape" => SettingKey::ComposerShape.choices(),
+        "/mode" => SettingKey::ExecutionMode.choices(),
+        "/effort" => {
+            if let Some((level, rest)) = argument.split_once(' ') {
+                return match SettingKey::ThinkingEffort.parse_value(level) {
+                    Some(level) => value_entries(
+                        spec,
+                        &format!("{command} {level}"),
+                        &[SettingChoice {
+                            value: "save",
+                            description: "Also use it for later sessions",
+                        }],
+                        rest.trim_start(),
+                    ),
+                    None => Vec::new(),
+                };
+            }
+            SettingKey::ThinkingEffort.choices()
+        }
+        "/branch" => vec![SettingChoice {
+            value: "new",
+            description: "Copy the conversation into a new branch and go on there",
+        }],
+        "/resume" => vec![SettingChoice {
+            value: "last",
+            description: "The session that was used before this one",
+        }],
+        _ => Vec::new(),
+    };
+    value_entries(spec, command, &choices, argument)
+}
+
+fn settings_entries(spec: &SlashCommandSpec, argument: &str) -> Vec<PopupEntry> {
+    if let Some((name, value)) = argument.split_once(' ') {
+        return SettingKey::parse(name).map_or_default(|key| {
+            value_entries(
+                spec,
+                &format!("{} {}", spec.command, key.name()),
+                &key.choices(),
+                value.trim_start(),
+            )
+        });
+    }
+    let list = SettingChoice {
+        value: "list",
+        description: "Print all settings",
+    };
+    let mut entries = value_entries(spec, spec.command, &[list], argument);
+    let editable = SettingKey::ALL
+        .into_iter()
+        .filter(|key| key.name().starts_with(argument) && !key.choices().is_empty());
+    entries.extend(editable.map(|key| {
+        let label = format!("{} {}", spec.command, key.name());
+        PopupEntry {
+            completion: format!("{label} "),
+            label,
+            unicode_glyph: spec.unicode_glyph,
+            ascii_glyph: spec.ascii_glyph,
+            description: key.description().to_owned(),
+            opens_sub_options: true,
+        }
+    }));
+    entries
+}
+
+/// Entries for the values that begin with `typed`, behind the text `before`.
+fn value_entries(
+    spec: &SlashCommandSpec,
+    before: &str,
+    choices: &[SettingChoice],
+    typed: &str,
+) -> Vec<PopupEntry> {
+    choices
+        .iter()
+        .filter(|choice| choice.value.starts_with(typed.trim_end()))
+        .map(|choice| {
+            let text = format!("{before} {}", choice.value);
+            PopupEntry {
+                label: text.clone(),
+                completion: text,
+                unicode_glyph: spec.unicode_glyph,
+                ascii_glyph: spec.ascii_glyph,
+                description: choice.description.to_owned(),
+                opens_sub_options: false,
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::*;
+
+    fn labels(text: &str) -> Vec<String> {
+        slash_popup_entries(text)
+            .into_iter()
+            .map(|entry| entry.label)
+            .collect()
+    }
+
+    #[test]
+    fn no_two_commands_share_a_name() {
+        let mut names = BTreeSet::new();
+        for spec in BUILTIN_SLASH_COMMANDS {
+            for name in std::iter::once(&spec.command).chain(spec.aliases) {
+                assert!(names.insert(*name), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn arguments_with_known_values_are_completed() {
+        for (text, expected) in [
+            ("/effort h", vec!["/effort high"]),
+            (
+                "/think m",
+                vec!["/effort minimal", "/effort medium", "/effort max"],
+            ),
+            ("/effort high ", vec!["/effort high save"]),
+            ("/effort typo ", vec![]),
+            ("/mode p", vec!["/mode plan"]),
+            ("/theme l", vec!["/theme light"]),
+            ("/shape cl", vec!["/shape claude"]),
+            ("/branch ", vec!["/branch new"]),
+            ("/resume l", vec!["/resume last"]),
+            ("/settings l", vec!["/settings list"]),
+            ("/settings app", vec!["/settings approval"]),
+            (
+                "/settings approval ",
+                vec![
+                    "/settings approval default",
+                    "/settings approval prompt-all",
+                    "/settings approval yolo",
+                ],
+            ),
+            ("/settings shell_sandbox o", vec!["/settings sandbox off"]),
+            ("/settings denied-tools ", vec![]),
+            ("/rename l", vec![]),
+            ("/nonsense ", vec![]),
+        ] {
+            assert_eq!(labels(text), expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_command_is_found_by_its_other_names() {
+        for (alias, command) in [
+            ("/fresh", "/new"),
+            ("/stats", "/usage"),
+            ("/permissions", "/security"),
+            ("/think", "/effort"),
+            ("/exit", "/quit"),
+        ] {
+            assert_eq!(labels(alias), [command], "{alias}");
+        }
+    }
 }

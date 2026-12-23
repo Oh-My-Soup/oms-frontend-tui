@@ -1,16 +1,22 @@
 //! What the interactive session exchanges with the terminal and with the runtime worker.
 
 use crossterm::event::KeyEvent;
-use oms_contracts::{EngineEvent, TurnId};
+use oms_contracts::{CanonicalMessage, EngineEvent, TurnId};
 
-use crate::{app::NoticeLevel, theme::ThinkingEffort};
+use crate::{
+    app::NoticeLevel,
+    composer::ComposerShapeId,
+    overlay::{SessionEntry, SettingChange},
+    settings::{SettingKey, SettingsSnapshot},
+    theme::ThinkingEffort,
+};
 
 /// Host terminal input event pumped into [`InteractiveTuiSession`](super::InteractiveTuiSession).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TerminalInputEvent {
     Key(KeyEvent),
     /// One key that arrived the way pasted text does. It counts as typed, but answers no approval
-    /// prompt.
+    /// prompt, resumes no session and changes no setting.
     PastedKey(KeyEvent),
     Paste(String),
     Resize(u16, u16),
@@ -21,9 +27,18 @@ pub enum TerminalInputEvent {
 pub enum WorkerRequest {
     Prompt(String),
     Command(String),
+    /// The user chose another value for a setting. The runtime applies and saves it, and answers
+    /// with an [`InteractiveRuntimeUpdate::Settings`] that names the number of the change. The
+    /// interface has already applied its own settings, so those are only saved.
+    ChangeSetting {
+        key: SettingKey,
+        change: SettingChange,
+    },
 }
 
 /// Live background runtime event streamed into [`InteractiveTuiSession`](super::InteractiveTuiSession).
+///
+/// No update opens a panel or answers a prompt, whatever a tool or a model has written into it.
 #[derive(Debug, Clone)]
 pub enum InteractiveRuntimeUpdate {
     /// Canonical `oms_contracts::EngineEvent` from `oms-runtime::SessionCoordinator`.
@@ -52,4 +67,26 @@ pub enum InteractiveRuntimeUpdate {
         code: String,
         message: String,
     },
+    /// Another session or branch is open now. Its stored messages replace the transcript, see
+    /// [`TuiAppState::hydrate_transcript`](crate::TuiAppState::hydrate_transcript).
+    HydrateTranscript {
+        messages: Vec<CanonicalMessage>,
+        /// How many messages in front of these were left out.
+        omitted: usize,
+    },
+    /// The stored sessions for the picker, newest first. Dropped if the picker is not open.
+    Sessions {
+        sessions: Vec<SessionEntry>,
+        /// Whether there are older ones.
+        has_more: bool,
+    },
+    /// The settings that are in effect.
+    Settings(SettingsSnapshot),
+    /// The theme and the composer shape of the config, for example after `/reload`.
+    Appearance {
+        theme_name: Option<String>,
+        composer_shape: Option<ComposerShapeId>,
+    },
+    /// No program took this text for the clipboard, so the terminal has to.
+    CopyViaTerminal(String),
 }

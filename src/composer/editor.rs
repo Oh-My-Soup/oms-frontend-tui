@@ -372,8 +372,8 @@ impl ComposerEditor {
     }
 
     /// Accept the highlighted `/` popup entry on `Enter`:
-    /// - If the highlighted entry opens sub-options (`/theme` or `/shape` without an argument),
-    ///   expands into `"/theme "` / `"/shape "` and returns `None` so the sub-option picker opens.
+    /// - If something has to follow the entry (`/theme` or `/shape` without an argument), expands
+    ///   into `"/theme "` / `"/shape "` and returns `None` so the sub-option picker opens.
     /// - Otherwise returns `Some(resolved_command)` and clears the composer!
     pub fn popup_enter_accept(&mut self) -> Option<String> {
         let items = self.matching_popup_items();
@@ -392,7 +392,8 @@ impl ComposerEditor {
             self.detach_history();
             None
         } else {
-            let cmd = entry.completion.clone();
+            // `Tab` leaves room for an argument that can be left out.
+            let cmd = entry.completion.trim_end().to_owned();
             self.history.push(cmd.clone());
             self.clear();
             Some(cmd)

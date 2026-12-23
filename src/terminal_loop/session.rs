@@ -19,18 +19,23 @@ use tokio::{
 };
 
 use super::{
-    answer_guard::{AnswerGuard, SETTLE_TIME},
+    answer_guard::{AnswerGuard, Question, SETTLE_TIME},
+    clipboard,
     guard::{TerminalGuard, env_lacks_true_color},
     input_pump::pump_terminal_input,
     keys::{KeyDispatchOutcome, dispatch_terminal_key_inner, ends_session},
     messages::{InteractiveRuntimeUpdate, TerminalInputEvent, WorkerRequest},
+    overlay_keys::{PanelEffect, effect_on_overlay, type_into_filter},
 };
 use crate::{
     app::{NoticeLevel, TuiAppState, UiChromeConfig},
     approval::{
         ApprovalChannelError, ApprovalDismissReason, ApprovalLifecycleEvent, TrustedApprovalDriver,
     },
+    composer::ComposerEditor,
+    overlay::{Overlay, SettingChange},
     render::{reduce_to_256_colors, render_oh_my_soup_frame},
+    settings::SettingKey,
     tsp::sanitize_terminal_text,
 };
 
@@ -66,10 +71,21 @@ pub struct InteractiveTuiSession {
     prompt_tx: mpsc::Sender<String>,
     worker_request_tx: Option<mpsc::Sender<WorkerRequest>>,
     turn_cancel_tx: Option<watch::Sender<Option<RunId>>>,
+    clipboard_tx: Option<mpsc::Sender<String>>,
+    /// Copies through the terminal, if the session has one.
+    terminal_clipboard: Option<fn(&str) -> io::Result<()>>,
     frame_interval: Duration,
     /// Whether the terminal knows only 256 colors.
     reduced_colors: bool,
     answer_guard: AnswerGuard,
+}
+
+/// What a key can change before it turns out that its request cannot be delivered.
+struct BeforeKey {
+    composer: ComposerEditor,
+    transcript_len: usize,
+    scroll_offset: usize,
+    overlay: Option<Overlay>,
 }
 
 impl InteractiveTuiSession {
@@ -96,6 +112,8 @@ impl InteractiveTuiSession {
             prompt_tx,
             worker_request_tx: None,
             turn_cancel_tx: None,
+            clipboard_tx: None,
+            terminal_clipboard: None,
             frame_interval: Duration::from_millis(16), // ~60 FPS
             reduced_colors: false,
             answer_guard: AnswerGuard::new(SETTLE_TIME),
@@ -116,6 +134,23 @@ impl InteractiveTuiSession {
     pub fn with_turn_cancel_tx(mut self, tx: watch::Sender<Option<RunId>>) -> Self {
         self.turn_cancel_tx = Some(tx);
         self.state.turn_cancel_connected = true;
+        self
+    }
+
+    /// Let `/copy` use a program of the system. `tx` gets the text, also while a turn runs.
+    ///
+    /// The receiver reports the result as a notice. If there is no such program, it returns the
+    /// text as an [`InteractiveRuntimeUpdate::CopyViaTerminal`]. Without this channel the terminal
+    /// is asked at once.
+    pub fn with_clipboard_tx(mut self, tx: mpsc::Sender<String>) -> Self {
+        self.clipboard_tx = Some(tx);
+        self
+    }
+
+    /// Start with the list of stored sessions, before any session is open. Closing the list sends
+    /// `/new` to the worker.
+    pub fn with_session_picker(mut self) -> Self {
+        self.state.open_session_picker(true);
         self
     }
 
@@ -206,19 +241,69 @@ impl InteractiveTuiSession {
                 } => {
                     self.state.push_notice(level, code, message);
                 }
+                InteractiveRuntimeUpdate::HydrateTranscript { messages, omitted } => {
+                    self.state.hydrate_transcript(&messages, omitted);
+                }
+                InteractiveRuntimeUpdate::Sessions { sessions, has_more } => {
+                    self.state.fill_session_picker(sessions, has_more);
+                }
+                InteractiveRuntimeUpdate::Settings(snapshot) => {
+                    self.state.apply_settings(snapshot);
+                }
+                InteractiveRuntimeUpdate::Appearance {
+                    theme_name,
+                    composer_shape,
+                } => {
+                    if let Some(name) = theme_name {
+                        self.state.apply_own_setting(SettingKey::Theme, &name);
+                    }
+                    if let Some(shape) = composer_shape {
+                        self.state.chrome.composer_shape = shape;
+                    }
+                }
+                InteractiveRuntimeUpdate::CopyViaTerminal(text) => {
+                    self.copy_via_terminal(&text);
+                }
             }
         }
     }
 
+    fn copy_via_terminal(&mut self, text: &str) {
+        let written = self
+            .terminal_clipboard
+            .filter(|_| text.len() <= clipboard::MAX_TEXT_BYTES)
+            .map(|write| write(text));
+        let (level, message) = match written {
+            Some(Ok(())) => (
+                NoticeLevel::Info,
+                "The terminal got the last answer for the clipboard. If it is not there, your terminal does not allow that (OSC 52): install `wl-copy`, `xclip` or `xsel`."
+                    .to_owned(),
+            ),
+            Some(Err(error)) => (
+                NoticeLevel::Error,
+                format!("The last answer was not copied: {error}"),
+            ),
+            None => (
+                NoticeLevel::Warning,
+                "The last answer was not copied: there is no clipboard program, and the terminal cannot take a text of this size. Install `wl-copy`, `xclip` or `xsel`, or use `/export`."
+                    .to_owned(),
+            ),
+        };
+        self.state.push_notice(level, "COPY", message);
+    }
+
     /// Handle bracketed paste input, inserting normalized/sanitized text atomically into
     /// the composer without ever submitting on newlines or driving an active approval modal.
+    /// While a panel is open, the text goes into its filter.
     pub fn handle_paste(&mut self, text: &str) {
         if self.state.approval_modal.is_some() {
             return;
         }
         self.state.enable_oh_my_soup();
         let clean = sanitize_pasted_text(text);
-        if !clean.is_empty() {
+        if self.state.overlay().is_some() {
+            type_into_filter(&mut self.state, &clean);
+        } else if !clean.is_empty() {
             self.state.composer.insert_str(&clean);
         }
     }
@@ -232,7 +317,8 @@ impl InteractiveTuiSession {
         match event {
             TerminalInputEvent::Key(key) => self.handle_key_event(key).await,
             TerminalInputEvent::PastedKey(key) => {
-                if self.state.approval_modal.is_some() {
+                let acts = effect_on_overlay(&self.state, key) == PanelEffect::Act;
+                if self.state.approval_modal.is_some() || acts {
                     return Ok(false);
                 }
                 self.handle_key_event(key).await
@@ -264,17 +350,14 @@ impl InteractiveTuiSession {
 
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
-        let may_submit = matches!(key.code, KeyCode::Enter | KeyCode::BackTab)
+        let may_submit = matches!(key.code, KeyCode::Enter | KeyCode::BackTab | KeyCode::Esc)
             || (ctrl && !alt && matches!(key.code, KeyCode::Char('m' | 'M')));
-        let snapshot = if may_submit {
-            Some((
-                self.state.composer.clone(),
-                self.state.transcript.len(),
-                self.state.scroll_offset,
-            ))
-        } else {
-            None
-        };
+        let before = may_submit.then(|| BeforeKey {
+            composer: self.state.composer.clone(),
+            transcript_len: self.state.transcript.len(),
+            scroll_offset: self.state.scroll_offset,
+            overlay: self.state.overlay().cloned(),
+        });
 
         let open_prompt = self.state.approval_modal.clone();
 
@@ -303,11 +386,7 @@ impl InteractiveTuiSession {
                 match send_res {
                     Ok(()) => Ok(false),
                     Err(true) => {
-                        if let Some((prev_composer, prev_len, prev_scroll)) = snapshot {
-                            self.state.composer = prev_composer;
-                            self.state.transcript.truncate(prev_len);
-                            self.state.scroll_offset = prev_scroll;
-                        }
+                        self.undo_key(before);
                         self.state.push_notice(
                             NoticeLevel::Warning,
                             "QUEUE_FULL",
@@ -316,17 +395,12 @@ impl InteractiveTuiSession {
                         Ok(false)
                     }
                     Err(false) => {
-                        if let Some((prev_composer, prev_len, prev_scroll)) = snapshot {
-                            self.state.composer = prev_composer;
-                            self.state.transcript.truncate(prev_len);
-                            self.state.scroll_offset = prev_scroll;
-                        }
+                        self.undo_key(before);
                         Err(InteractiveSessionError::PromptChannelClosed)
                     }
                 }
             }
             KeyDispatchOutcome::RuntimeCommand(cmd) => {
-                let is_pref_sync = cmd.starts_with("__pref:");
                 let send_res = if let Some(tx) = &self.worker_request_tx {
                     tx.try_send(WorkerRequest::Command(cmd))
                         .map_err(|err| match err {
@@ -339,31 +413,40 @@ impl InteractiveTuiSession {
                 match send_res {
                     Ok(()) => Ok(false),
                     Err(true) => {
-                        if !is_pref_sync {
-                            if let Some((prev_composer, prev_len, prev_scroll)) = snapshot {
-                                self.state.composer = prev_composer;
-                                self.state.transcript.truncate(prev_len);
-                                self.state.scroll_offset = prev_scroll;
-                            }
-                            self.state.push_notice(
-                                NoticeLevel::Warning,
-                                "QUEUE_FULL",
-                                "Worker request queue is full; command retained. Wait for the active turn to finish and retry.",
-                            );
-                        }
+                        self.undo_key(before);
+                        self.state.push_notice(
+                            NoticeLevel::Warning,
+                            "QUEUE_FULL",
+                            "Worker request queue is full; command retained. Wait for the active turn to finish and retry.",
+                        );
                         Ok(false)
                     }
                     Err(false) => {
-                        if !is_pref_sync {
-                            self.state.push_notice(
-                                NoticeLevel::Warning,
-                                "WORKER_CLOSED",
-                                "Runtime worker channel is closed; command could not be delivered.",
-                            );
-                        }
+                        self.state.close_overlay();
+                        self.state.push_notice(
+                            NoticeLevel::Warning,
+                            "WORKER_CLOSED",
+                            "Runtime worker channel is closed; command could not be delivered.",
+                        );
                         Ok(false)
                     }
                 }
+            }
+            KeyDispatchOutcome::ChangeSetting { key, change } => {
+                self.send_setting_change(key, change);
+                Ok(false)
+            }
+            KeyDispatchOutcome::Copy(text) => {
+                let undelivered = match &self.clipboard_tx {
+                    Some(tx) => tx.try_send(text).err().map(|error| match error {
+                        TrySendError::Full(text) | TrySendError::Closed(text) => text,
+                    }),
+                    None => Some(text),
+                };
+                if let Some(text) = undelivered {
+                    self.copy_via_terminal(&text);
+                }
+                Ok(false)
             }
             KeyDispatchOutcome::TrustedApproval {
                 approval_id,
@@ -385,10 +468,51 @@ impl InteractiveTuiSession {
         }
     }
 
+    /// Bring back what a key has changed, because its request was not delivered.
+    fn undo_key(&mut self, before: Option<BeforeKey>) {
+        if let Some(before) = before {
+            self.state.composer = before.composer;
+            self.state.transcript.truncate(before.transcript_len);
+            self.state.scroll_offset = before.scroll_offset;
+            self.state.restore_overlay(before.overlay);
+        }
+    }
+
+    fn send_setting_change(&mut self, key: SettingKey, change: SettingChange) {
+        let Some(tx) = &self.worker_request_tx else {
+            return;
+        };
+        let number = change.number;
+        if tx
+            .try_send(WorkerRequest::ChangeSetting { key, change })
+            .is_ok()
+        {
+            return;
+        }
+        if let Some(Overlay::Settings(panel)) = self.state.overlay_mut() {
+            panel.forget_change(number);
+        }
+        let is_applied = key.own_value(&self.state.chrome).is_some();
+        let result = if is_applied {
+            "was changed only for now, not saved"
+        } else {
+            "was not changed"
+        };
+        self.state.push_notice(
+            NoticeLevel::Warning,
+            "SETTINGS",
+            format!(
+                "{} {result}: the runtime takes no more requests. Wait for the active turn to finish and retry.",
+                key.label()
+            ),
+        );
+    }
+
     /// Run the interactive terminal session on the host TTY until `/quit` or `Ctrl+C`,
     /// restoring raw mode and alternate screen automatically via [`TerminalGuard`].
     pub async fn run_terminal(&mut self) -> Result<(), InteractiveSessionError> {
         self.reduced_colors = env_lacks_true_color();
+        self.terminal_clipboard = Some(clipboard::write_to_terminal);
         let mut guard = TerminalGuard::enter()?;
         let backend = CrosstermBackend::new(io::stdout());
         let mut terminal: Terminal<CrosstermBackend<Stdout>> = Terminal::new(backend)?;
@@ -421,7 +545,7 @@ impl InteractiveTuiSession {
     /// [`TerminalInputEvent`] stream (`Key`, `Paste`, `Resize`).
     ///
     /// An approval prompt takes no answer until it was visible for a moment without any key, so that
-    /// nobody approves a request by typing on.
+    /// nobody approves a request by typing on. A panel does not take the key that opened it either.
     pub async fn run_with_input_channel<B: ratatui::backend::Backend>(
         &mut self,
         terminal: &mut Terminal<B>,
@@ -448,7 +572,7 @@ impl InteractiveTuiSession {
             terminal.draw(|frame| self.render_frame(frame))?;
             self.state.clamp_scroll_to_last_layout();
             self.answer_guard
-                .frame_drawn(self.state.open_approval_prompt(), Instant::now());
+                .frame_drawn(self.open_question(), Instant::now());
 
             let mut next = tokio::select! {
                 _ = ticker.tick() => input_rx.try_recv().ok(),
@@ -467,16 +591,34 @@ impl InteractiveTuiSession {
         }
     }
 
-    /// Whether `event` is a key for an approval prompt that the user may not have seen yet.
+    /// What a key would answer now. An approval prompt comes before a panel.
+    fn open_question(&self) -> Option<Question> {
+        self.state
+            .open_approval_prompt()
+            .map(Question::Approval)
+            .or_else(|| self.state.open_overlay_number().map(Question::Panel))
+    }
+
+    /// Whether `event` is a key for something that the user may not have seen yet.
     fn is_early_answer(&mut self, event: &TerminalInputEvent) -> bool {
-        let (Some(prompt), TerminalInputEvent::Key(key)) =
-            (self.state.open_approval_prompt(), event)
-        else {
+        let (Some(question), TerminalInputEvent::Key(key)) = (self.open_question(), event) else {
             return false;
         };
-        key.kind != KeyEventKind::Release
-            && !ends_session(*key)
-            && !self.answer_guard.accepts_key(prompt, Instant::now())
+        if key.kind == KeyEventKind::Release || ends_session(*key) {
+            return false;
+        }
+        let now = Instant::now();
+        if let Question::Panel(_) = question {
+            match effect_on_overlay(&self.state, *key) {
+                PanelEffect::Act => {}
+                PanelEffect::Look => {
+                    self.answer_guard.settle(question, now);
+                    return false;
+                }
+                PanelEffect::Harmless => return false,
+            }
+        }
+        !self.answer_guard.accepts_key(question, now)
     }
 
     fn render_frame(&self, frame: &mut Frame<'_>) {
@@ -542,7 +684,10 @@ mod tests {
     use ratatui::backend::TestBackend;
 
     use super::*;
-    use crate::TrustedTuiApprovalChannel;
+    use crate::{
+        TrustedTuiApprovalChannel,
+        settings::{SettingRow, SettingsSnapshot},
+    };
 
     fn approval_request() -> ApprovalRequest {
         ApprovalRequest {
@@ -576,10 +721,26 @@ mod tests {
         (session, channel)
     }
 
-    /// The decision on a request whose prompt opens while `keys` wait to be read.
-    async fn decision_after(settle_time: Duration, keys: &[KeyCode]) -> ApprovalDecision {
-        let (mut session, channel) = new_session(4);
+    /// What the worker gets if the settings are open while `keys` wait to be read.
+    async fn requests_with_open_settings(
+        settle_time: Duration,
+        keys: &[KeyCode],
+    ) -> Vec<WorkerRequest> {
+        let (session, _channel) = new_session(4);
+        let (request_tx, mut requests) = mpsc::channel(8);
+        let mut session = session.with_worker_request_tx(request_tx);
         session.answer_guard = AnswerGuard::new(settle_time);
+        session.state.apply_settings(SettingsSnapshot {
+            rows: vec![SettingRow::editable(SettingKey::ApprovalMode, "default")],
+            ..SettingsSnapshot::default()
+        });
+        session.state.open_settings();
+        run_with_keys(&mut session, keys).await;
+        std::iter::from_fn(|| requests.try_recv().ok()).collect()
+    }
+
+    /// Run the session until it has read `keys`.
+    async fn run_with_keys(session: &mut InteractiveTuiSession, keys: &[KeyCode]) {
         let (key_tx, mut key_rx) = mpsc::channel(8);
         for &code in keys {
             let key = KeyEvent::new(code, KeyModifiers::NONE);
@@ -587,14 +748,55 @@ mod tests {
         }
         let quit = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
         key_tx.try_send(Ok(quit)).unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        session
+            .run_with_key_channel(&mut terminal, &mut key_rx)
+            .await
+            .unwrap();
+    }
 
-        let run_session = async move {
-            let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
-            session
-                .run_with_key_channel(&mut terminal, &mut key_rx)
-                .await
-                .unwrap();
-        };
+    #[tokio::test]
+    async fn the_key_that_opened_the_settings_changes_none_of_them() {
+        let long = Duration::from_secs(3_600);
+        let held = [KeyCode::Enter, KeyCode::Enter, KeyCode::Right];
+        assert_eq!(requests_with_open_settings(long, &held).await, []);
+        // Typing ahead does not show that somebody has seen the panel.
+        let typed_ahead = [KeyCode::Char('a'), KeyCode::Enter];
+        assert_eq!(requests_with_open_settings(long, &typed_ahead).await, []);
+
+        for keys in [
+            &[KeyCode::Up, KeyCode::Down, KeyCode::Enter][..],
+            &[KeyCode::Down, KeyCode::Up, KeyCode::Right],
+        ] {
+            let requests = requests_with_open_settings(long, keys).await;
+            assert_eq!(requests.len(), 1, "{keys:?}: {requests:?}");
+        }
+        let after_a_pause = requests_with_open_settings(Duration::ZERO, &[KeyCode::Enter]).await;
+        assert_eq!(after_a_pause.len(), 1, "{after_a_pause:?}");
+    }
+
+    /// The `Enter` that approves can be held down while the settings come back.
+    #[tokio::test]
+    async fn the_key_that_answers_an_approval_does_not_change_the_settings_behind_it() {
+        let (session, _channel) = new_session(4);
+        let (request_tx, mut requests) = mpsc::channel(8);
+        let mut session = session.with_worker_request_tx(request_tx);
+        session.answer_guard = AnswerGuard::new(Duration::ZERO);
+        session.state.open_settings();
+        session.state.show_approval_modal(approval_request());
+        run_with_keys(&mut session, &[KeyCode::Enter, KeyCode::Enter]).await;
+        assert!(session.state.approval_modal.is_none(), "answered");
+        assert!(session.state.overlay().is_some());
+        assert_eq!(requests.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+    }
+
+    /// The decision on a request whose prompt opens while `keys` wait to be read.
+    async fn decision_after(settle_time: Duration, keys: &[KeyCode]) -> ApprovalDecision {
+        let (mut session, channel) = new_session(4);
+        session.answer_guard = AnswerGuard::new(settle_time);
+        // A panel behind the prompt makes no difference.
+        session.state.open_settings();
+        let run_session = async move { run_with_keys(&mut session, keys).await };
         // The request is polled first, so its prompt is in the first frame.
         let (decision, ()) = tokio::join!(
             biased;

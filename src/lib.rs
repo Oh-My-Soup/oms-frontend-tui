@@ -9,6 +9,7 @@
 //! - [`status_bar`], [`composer`] & [`slash`]: Powerline top-border status bar, embedded context gauge,
 //!   all 8 built-in composer shapes (`box`, `band`, `claude`, `pi`, `borderless`, `rule`, `field`, `rail`),
 //!   dynamic `!`/`$`/`/btw` mode border coloring, and `/` slash-command completion popup.
+//! - [`overlay`] & [`settings`]: The session picker and the settings panel, which only a key can open.
 //! - [`app`] & [`render`]: Reactive [`TuiAppState`] + `ratatui` `AppFrame` renderer (`#221d1a` user bubbles,
 //!   assistant thinking pulse & Markdown, rounded tool execution cards with diffs, dock `Working…` shimmer,
 //!   and rounded dock `ApprovalDialog`).
@@ -21,7 +22,9 @@
 pub mod app;
 pub mod approval;
 pub mod composer;
+pub mod overlay;
 pub mod render;
+pub mod settings;
 pub mod slash;
 pub mod status_bar;
 pub mod terminal_loop;
@@ -33,7 +36,7 @@ pub mod welcome;
 pub use app::{
     ApprovalModalSelection, ApprovalModalState, DockStatus, NoticeLevel, SlashCommandEffect,
     ThinkingTrace, ToolExecutionView, TranscriptEntry, TuiAppState, TuiLayoutMode, UiChromeConfig,
-    format_structured_details,
+    format_structured_details, history_tail,
 };
 pub use approval::{
     ApprovalChannelError, ApprovalChoice, ApprovalDismissReason, ApprovalLifecycleEvent,
@@ -44,11 +47,19 @@ pub use composer::{
     ComposerEditor, ComposerInputMode, ComposerShapeId, RenderedComposer, composer_border_color,
     render_composer, render_composer_in_height, render_slash_popup,
 };
+pub use overlay::{
+    FilterInput, Overlay, SelectionStep, SessionEntry, SessionPicker, SettingChange, SettingsPanel,
+};
 pub use render::{
-    COLLAPSED_TOOL_BODY_LIMIT, buffer_to_string, render_frame, render_oh_my_soup_frame,
+    COLLAPSED_TOOL_BODY_LIMIT, buffer_to_string, format_age, render_frame, render_oh_my_soup_frame,
     render_oh_my_soup_to_test_buffer, render_to_test_buffer,
 };
-pub use slash::{BUILTIN_SLASH_COMMANDS, PopupEntry, SlashCommandSpec};
+pub use settings::{
+    ApprovalIndicator, SettingChoice, SettingGroup, SettingKey, SettingRow, SettingsSnapshot,
+};
+pub use slash::{
+    BUILTIN_SLASH_COMMANDS, PopupEntry, SlashArgument, SlashCategory, SlashCommandSpec,
+};
 pub use status_bar::{
     RenderedStatus, StatusAttachment, StatusBarInput, format_context_window, format_workspace_cwd,
     render_context_gauge_spans, render_status_bar,

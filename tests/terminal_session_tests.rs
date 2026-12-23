@@ -12,13 +12,13 @@ use oms_contracts::{
     ResourceHandleId, RunId, SessionId, SpeculationClass, TurnId,
 };
 use oms_frontend_tui::{
-    ApprovalChoice, ApprovalDismissReason, ApprovalLifecycleEvent, ComposerEditor, ComposerShapeId,
-    InteractiveRuntimeUpdate, InteractiveTuiSession, KeyDispatchOutcome, NoticeLevel, OmsTheme,
-    RenderedComposer, SlashCommandEffect, StatusBarInput, TerminalInputEvent, ThinkingEffort,
-    TranscriptEntry, TrustedTuiApprovalChannel, TuiAppState, UiChromeConfig, WorkerRequest,
-    buffer_to_string, dispatch_terminal_key, render_composer, render_composer_in_height,
-    render_oh_my_soup_frame, render_oh_my_soup_to_test_buffer, render_to_test_buffer,
-    sanitize_pasted_text,
+    ApprovalChoice, ApprovalDismissReason, ApprovalIndicator, ApprovalLifecycleEvent,
+    ComposerEditor, ComposerShapeId, InteractiveRuntimeUpdate, InteractiveTuiSession,
+    KeyDispatchOutcome, NoticeLevel, OmsTheme, RenderedComposer, SlashCommandEffect,
+    StatusBarInput, TerminalInputEvent, ThinkingEffort, TranscriptEntry, TrustedTuiApprovalChannel,
+    TuiAppState, UiChromeConfig, WorkerRequest, buffer_to_string, dispatch_terminal_key,
+    render_composer, render_composer_in_height, render_oh_my_soup_frame,
+    render_oh_my_soup_to_test_buffer, render_to_test_buffer, sanitize_pasted_text,
 };
 use oms_sdk::TrustedApprovalChannel;
 use ratatui::{Terminal, backend::TestBackend};
@@ -89,6 +89,7 @@ fn sample_status<'a>(theme: &OmsTheme) -> StatusBarInput<'a> {
         context_window_tokens: 131_072,
         turn_running: false,
         awaiting_approval: false,
+        approval: ApprovalIndicator::Default,
         elapsed_secs: 0,
         now_ms: 0,
         unused_gauge_color: theme.border,
@@ -907,7 +908,8 @@ fn help_notice_and_long_fenced_code_lines_soft_wrap_without_right_edge_clipping(
     // 1. `/help` notice wraps cleanly inside an 80-col viewport so tail commands & key hints stay visible!
     state.execute_slash_command("/help");
     let help_snap = buffer_to_string(&render_to_test_buffer(&state, 80, 24));
-    assert!(help_snap.contains("Warning [HELP]:"), "{help_snap}");
+    assert!(help_snap.contains("ℹ HELP"), "{help_snap}");
+    assert!(!help_snap.contains("Warning"), "{help_snap}");
     assert!(
         help_snap.contains("/doctor"),
         "wrapped /help lost /doctor:\n{help_snap}"

@@ -3,9 +3,13 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use oms_contracts::{ExecutionContextScope, RunId};
 
+use super::overlay_keys::dispatch_overlay_key;
 use crate::{
     app::{ApprovalModalSelection, SlashCommandEffect, TuiAppState},
     approval::ApprovalChoice,
+    overlay::SettingChange,
+    settings::SettingKey,
+    slash::find_slash_command,
 };
 
 /// Action produced by translating a physical terminal [`KeyEvent`].
@@ -24,6 +28,14 @@ pub enum KeyDispatchOutcome {
     },
     /// Operator pressed `Esc` to cancel this run.
     CancelTurn(RunId),
+    /// Operator chose another value for a setting. One of the interface itself is applied already,
+    /// and the host only saves it.
+    ChangeSetting {
+        key: SettingKey,
+        change: SettingChange,
+    },
+    /// Operator wants this text in the clipboard.
+    Copy(String),
     /// Operator requested session exit (`Ctrl+C`, `Ctrl+Q`, or `/quit`).
     Quit,
 }
@@ -140,7 +152,12 @@ pub(super) fn dispatch_terminal_key_inner(
         }
     }
 
-    // 3. Global effort cycling & transcript scrolling
+    // 3. The open panel takes every key that is left, so it never competes with an approval.
+    if let Some(outcome) = dispatch_overlay_key(state, key) {
+        return outcome;
+    }
+
+    // 4. Global effort cycling & transcript scrolling
     if key.code == KeyCode::BackTab {
         let next = state.chrome.thinking_effort.cycle_next();
         if delegate_runtime_slash {
@@ -158,7 +175,7 @@ pub(super) fn dispatch_terminal_key_inner(
         return KeyDispatchOutcome::None;
     }
 
-    // 4. Active `/` Slash-Command Completion Popup navigation
+    // 5. Active `/` Slash-Command Completion Popup navigation
     if state.composer.is_slash_popup_open() {
         match key.code {
             KeyCode::Up => {
@@ -193,7 +210,7 @@ pub(super) fn dispatch_terminal_key_inner(
         }
     }
 
-    // 5. Multi-line Composer editing & submission
+    // 6. Multi-line Composer editing & submission
     match key.code {
         KeyCode::Enter if shift || alt => {
             state.composer.insert_newline();
@@ -290,9 +307,7 @@ pub(super) fn dispatch_terminal_key_inner(
             state.composer.history_next();
             KeyDispatchOutcome::None
         }
-        KeyCode::Char(ch)
-            if (!ctrl && !alt) || (ALTGR_IS_CTRL_ALT && is_altgr_character(ch, key.modifiers)) =>
-        {
+        KeyCode::Char(ch) if (!ctrl && !alt) || is_altgr_text(ch, key.modifiers) => {
             if !ch.is_control() {
                 state.composer.insert_char(ch);
             }
@@ -300,6 +315,11 @@ pub(super) fn dispatch_terminal_key_inner(
         }
         _ => KeyDispatchOutcome::None,
     }
+}
+
+/// Whether `ch` is text although `Ctrl` or `Alt` is held, because `AltGr` types it here.
+pub(super) fn is_altgr_text(ch: char, modifiers: KeyModifiers) -> bool {
+    ALTGR_IS_CTRL_ALT && is_altgr_character(ch, modifiers)
 }
 
 /// Whether `ch` was typed with `AltGr`, if that is reported as `Ctrl` and `Alt` together.
@@ -317,48 +337,39 @@ fn apply_submitted_text(
 ) -> KeyDispatchOutcome {
     let trimmed = raw.trim();
     if trimmed.starts_with('/') {
-        if delegate_runtime_slash {
-            if TuiAppState::is_runtime_handled_slash_command(trimmed) {
-                state.scroll_offset = 0;
-                return KeyDispatchOutcome::RuntimeCommand(trimmed.to_owned());
-            }
-            // Also notify runtime on `/theme` and `/shape` after applying locally so user
-            // preferences can be persisted cleanly.
-            let cmd = trimmed
-                .split_whitespace()
-                .next()
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            let effect = state.execute_slash_command(&raw);
-            return match effect {
-                SlashCommandEffect::Quit => KeyDispatchOutcome::Quit,
-                SlashCommandEffect::Handled => {
-                    if matches!(cmd.as_str(), "/theme" | "/shape") {
-                        KeyDispatchOutcome::RuntimeCommand(format!(
-                            "__pref:{}:{}",
-                            state.chrome.theme_name,
-                            state.chrome.composer_shape.as_str()
-                        ))
-                    } else {
-                        KeyDispatchOutcome::None
-                    }
-                }
-                SlashCommandEffect::NotASlashCommand => {
-                    state.push_user_message(&raw);
-                    state.scroll_offset = 0;
-                    KeyDispatchOutcome::PromptSubmit(raw)
-                }
-            };
+        if delegate_runtime_slash && TuiAppState::is_runtime_handled_slash_command(trimmed) {
+            return delegate_command(state, trimmed);
         }
         match state.execute_slash_command(&raw) {
             SlashCommandEffect::Quit => return KeyDispatchOutcome::Quit,
-            SlashCommandEffect::Handled => return KeyDispatchOutcome::None,
+            SlashCommandEffect::Copy(text) => return KeyDispatchOutcome::Copy(text),
+            SlashCommandEffect::SettingChanged { key, value } if delegate_runtime_slash => {
+                let change = state.new_setting_change(&value);
+                return KeyDispatchOutcome::ChangeSetting { key, change };
+            }
+            SlashCommandEffect::Handled | SlashCommandEffect::SettingChanged { .. } => {
+                return KeyDispatchOutcome::None;
+            }
             SlashCommandEffect::NotASlashCommand => {}
         }
     }
     state.push_user_message(&raw);
     state.scroll_offset = 0;
     KeyDispatchOutcome::PromptSubmit(raw)
+}
+
+/// Pass a command on to the runtime worker. The session picker opens at once and gets its content
+/// later, because the worker is busy while a turn runs.
+fn delegate_command(state: &mut TuiAppState, command: &str) -> KeyDispatchOutcome {
+    state.scroll_offset = 0;
+    let (name, argument) = command
+        .split_once(char::is_whitespace)
+        .unwrap_or((command, ""));
+    let is_resume = find_slash_command(name).is_some_and(|spec| spec.command == "/resume");
+    if is_resume && argument.trim().is_empty() {
+        state.open_session_picker(false);
+    }
+    KeyDispatchOutcome::RuntimeCommand(command.to_owned())
 }
 
 #[cfg(test)]

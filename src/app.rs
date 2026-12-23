@@ -1,6 +1,9 @@
 //! Reactive TUI application state (`TuiAppState`) consuming `oms_contracts::EngineEvent`s
 //! and rendering structured tool details without raw ANSI from tools (RFC-0001 §4.4 Slot 6).
 
+mod hydration;
+mod overlays;
+mod settings_command;
 mod slash_execution;
 mod tool_output;
 mod tsp_projection;
@@ -20,9 +23,14 @@ use oms_contracts::{
 use ratatui::text::Line;
 
 use self::tool_output::apply_tool_outcome;
-pub use self::{slash_execution::SlashCommandEffect, tool_output::format_structured_details};
+pub use self::{
+    hydration::history_tail, slash_execution::SlashCommandEffect,
+    tool_output::format_structured_details,
+};
 use crate::{
     composer::{ComposerEditor, ComposerShapeId},
+    overlay::Overlay,
+    settings::{ApprovalIndicator, SettingsSnapshot},
     theme::{OmsTheme, SymbolPreset, ThinkingEffort},
     tsp::sanitize_terminal_text,
 };
@@ -213,6 +221,8 @@ pub struct UiChromeConfig {
     pub theme_name: String,
     pub custom_theme: Option<OmsTheme>,
     pub symbol_preset: SymbolPreset,
+    /// How permission requests are answered. The status bar shows it unless it is the default.
+    pub approval: ApprovalIndicator,
     pub show_welcome: bool,
     pub expanded: bool,
     pub show_thinking: bool,
@@ -240,6 +250,7 @@ impl Default for UiChromeConfig {
             theme_name: "dark".to_owned(),
             custom_theme: None,
             symbol_preset: SymbolPreset::Unicode,
+            approval: ApprovalIndicator::Default,
             show_welcome: true,
             expanded: false,
             show_thinking: false,
@@ -362,6 +373,14 @@ pub struct TuiAppState {
     approval_viewport: ApprovalViewport,
     /// How many approval prompts were shown. Tells apart prompts with the same ID.
     approval_prompts: u64,
+    /// The panel that a key has opened. While an approval prompt is open, it is hidden and gets no
+    /// keys.
+    overlay: Option<Overlay>,
+    /// How many panels were opened.
+    overlays_opened: u64,
+    settings: SettingsSnapshot,
+    /// How many setting changes were sent to the host.
+    setting_changes: u64,
     pub(crate) render_cache: TranscriptRenderCache,
 }
 
@@ -409,12 +428,13 @@ impl TuiAppState {
 
     /// The run that `Esc` cancels now, if any.
     ///
-    /// An approval prompt and the command list have their own use of `Esc`, and a draft in the
-    /// composer protects the turn from an accidental key press.
+    /// An approval prompt, an open panel and the command list have their own use of `Esc`, and a
+    /// draft in the composer protects the turn from an accidental key press.
     pub fn run_cancelled_by_esc(&self) -> Option<RunId> {
         let is_free = self.turn_cancel_connected
             && self.dock.active_turn_id.is_some()
             && self.approval_modal.is_none()
+            && self.overlay.is_none()
             && self.composer.is_empty();
         self.dock.active_run_id.filter(|_| is_free)
     }

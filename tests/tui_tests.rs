@@ -11,12 +11,12 @@ use oms_contracts::{
     ToolResultBlock, TurnId,
 };
 use oms_frontend_tui::{
-    ApprovalChannelError, ApprovalChoice, ComposerEditor, ComposerShapeId, CreditGate,
-    InteractiveTuiSession, OmsTheme, RgbColor, StatusBarInput, SurfaceRegion, TSP_APC_PREFIX,
-    TSP_ST_SUFFIX, ThinkingEffort, TrustedTuiApprovalChannel, TspError, TspFrame, TspFrameDecoder,
-    TspVerb, TuiAppState, UiChromeConfig, UntrustedUiEvent, buffer_to_string, decode_tsp_frame,
-    encode_tsp_frame, render_composer, render_oh_my_soup_to_test_buffer, render_to_test_buffer,
-    sanitize_terminal_text,
+    ApprovalChannelError, ApprovalChoice, ApprovalIndicator, ComposerEditor, ComposerShapeId,
+    CreditGate, InteractiveTuiSession, OmsTheme, RgbColor, StatusBarInput, SurfaceRegion,
+    TSP_APC_PREFIX, TSP_ST_SUFFIX, ThinkingEffort, TrustedTuiApprovalChannel, TspError, TspFrame,
+    TspFrameDecoder, TspVerb, TuiAppState, UiChromeConfig, UntrustedUiEvent, buffer_to_string,
+    decode_tsp_frame, encode_tsp_frame, render_composer, render_oh_my_soup_to_test_buffer,
+    render_to_test_buffer, sanitize_terminal_text,
 };
 use oms_sdk::TrustedApprovalChannel;
 use serde_json::json;
@@ -685,6 +685,7 @@ fn combining_marks_do_not_drift_composer_caret_column() {
         context_window_tokens: 131_072,
         turn_running: false,
         awaiting_approval: false,
+        approval: ApprovalIndicator::Default,
         elapsed_secs: 0,
         now_ms: 0,
         unused_gauge_color: theme.border,

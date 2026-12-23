@@ -3,10 +3,12 @@
 //! prompt submission, and `R16`-isolated physical keyboard approval resolution.
 
 mod answer_guard;
+mod clipboard;
 mod guard;
 mod input_pump;
 mod keys;
 mod messages;
+mod overlay_keys;
 mod panic_report;
 mod paste_detection;
 mod session;
