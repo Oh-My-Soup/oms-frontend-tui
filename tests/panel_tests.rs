@@ -645,6 +645,56 @@ async fn a_problem_that_was_seen_does_not_come_back() {
     assert!(is_shown(&harness));
 }
 
+#[tokio::test]
+async fn a_problem_that_arrived_while_closed_is_shown_when_settings_open() {
+    let mut harness = Harness::new(8);
+    let failed = |number| SettingsSnapshot {
+        problem: Some("the database is locked".to_owned()),
+        ..snapshot("default", "off", number)
+    };
+    let is_shown = |harness: &Harness| screen(&harness.session.state, 100, 36).contains("locked");
+
+    // 1. Queued change fails after the user closed the settings panel with Esc.
+    harness.update(InteractiveRuntimeUpdate::Settings(snapshot(
+        "default", "off", 0,
+    )));
+    harness.run("/settings").await;
+    harness.type_text("memory").await;
+    harness
+        .press([press(KeyCode::Enter), press(KeyCode::Esc)])
+        .await;
+    assert!(harness.session.state.overlay().is_none());
+
+    harness.update(InteractiveRuntimeUpdate::Settings(failed(1)));
+
+    // Opening and closing another overlay does not mark an unseen settings problem as seen.
+    harness.session.state.open_session_picker(false);
+    harness.press([press(KeyCode::Esc)]).await;
+
+    harness.run("/settings").await;
+    assert!(
+        is_shown(&harness),
+        "unseen problem arriving while closed must be shown when /settings opens"
+    );
+
+    // Closing the settings panel after viewing marks the problem as seen and suppresses repeats.
+    harness.press([press(KeyCode::Esc)]).await;
+    harness.run("/settings").await;
+    assert!(!is_shown(&harness), "seen problem must not come back");
+    harness.update(InteractiveRuntimeUpdate::Settings(failed(1)));
+    assert!(
+        !is_shown(&harness),
+        "repeated snapshot for the same failed change stays suppressed"
+    );
+
+    // 2. A later failure arriving while closed (e.g. via `/settings <k> <v>`) is shown on open.
+    harness.press([press(KeyCode::Esc)]).await;
+    harness.run("/settings memory mnemopi").await;
+    harness.update(InteractiveRuntimeUpdate::Settings(failed(2)));
+    harness.run("/settings").await;
+    assert!(is_shown(&harness));
+}
+
 /// The first pack on the list has the shell, and no key could bring the list of tools back.
 #[tokio::test]
 async fn a_key_does_not_replace_a_list_of_tools() {

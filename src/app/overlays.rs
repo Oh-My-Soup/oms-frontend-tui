@@ -29,9 +29,6 @@ impl TuiAppState {
 
     /// Open the settings with what the host has reported last.
     pub fn open_settings(&mut self) {
-        if let Some(problem) = self.settings.problem.take() {
-            self.seen_problem = Some((self.settings.applied_change, problem));
-        }
         self.show_overlay(Overlay::Settings(SettingsPanel::default()));
     }
 
@@ -43,13 +40,24 @@ impl TuiAppState {
     }
 
     fn show_overlay(&mut self, overlay: Overlay) {
+        self.mark_settings_problem_seen();
         self.enable_oh_my_soup();
         self.overlay = Some(overlay);
         self.overlays_opened = self.overlays_opened.saturating_add(1);
     }
 
     pub fn close_overlay(&mut self) {
+        self.mark_settings_problem_seen();
         self.overlay = None;
+    }
+
+    /// Record any displayed settings problem as seen once an open settings panel is dismissed.
+    fn mark_settings_problem_seen(&mut self) {
+        if matches!(self.overlay, Some(Overlay::Settings(_))) {
+            if let Some(problem) = self.settings.problem.take() {
+                self.seen_problem = Some((self.settings.applied_change, problem));
+            }
+        }
     }
 
     /// Go back to the panel, or to none, that was open before a key.
