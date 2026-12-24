@@ -87,6 +87,12 @@ impl TuiAppState {
         if is_seen {
             self.settings.problem = None;
         }
+        if matches!(self.overlay, Some(Overlay::Settings(_))) {
+            let rows = self.settings_rows();
+            if let Some(Overlay::Settings(panel)) = &mut self.overlay {
+                panel.clamp_selection(&rows);
+            }
+        }
     }
 
     /// The changes that the host has not dealt with yet.

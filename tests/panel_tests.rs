@@ -762,6 +762,71 @@ async fn modified_enter_does_not_accept_in_open_panel() {
     );
 }
 
+#[tokio::test]
+async fn shrinking_settings_snapshot_keeps_selection_keys_and_projection_in_sync() {
+    // 1. Active filter matches a read-only row whose value changes, shrinking visible rows.
+    let mut harness = Harness::new(8);
+    harness.update(InteractiveRuntimeUpdate::Settings(SettingsSnapshot {
+        rows: vec![
+            SettingRow::editable(SettingKey::ToolPack, "standard"),
+            SettingRow::read_only(SettingKey::DeniedTools, "none"),
+            SettingRow::read_only(SettingKey::RestrictedPaths, "none"),
+        ],
+        ..SettingsSnapshot::default()
+    }));
+    harness.run("/settings").await;
+    harness.type_text("none").await;
+    harness.press([press(KeyCode::End)]).await;
+    assert_eq!(
+        harness.selected_setting(),
+        Some(SettingKey::RestrictedPaths)
+    );
+
+    harness.update(InteractiveRuntimeUpdate::Settings(SettingsSnapshot {
+        rows: vec![
+            SettingRow::editable(SettingKey::ToolPack, "standard"),
+            SettingRow::read_only(SettingKey::DeniedTools, "1: shell"),
+            SettingRow::read_only(SettingKey::RestrictedPaths, "1: /etc"),
+        ],
+        ..SettingsSnapshot::default()
+    }));
+    let snap = screen(&harness.session.state, 100, 36);
+    assert!(snap.contains("❯ Tool pack"), "{snap}");
+    assert!(snap.contains("‹ standard ›"), "{snap}");
+    assert_eq!(harness.selected_setting(), Some(SettingKey::ToolPack));
+    let layer = &harness.session.state.project_tsp_frames("surf")[2].body;
+    assert_eq!(layer["settings"].as_array().map(Vec::len), Some(1));
+    assert_eq!(layer["selected"], 0);
+
+    harness.press([press(KeyCode::Enter)]).await;
+    assert_eq!(
+        harness.requests(),
+        [change(SettingKey::ToolPack, 1, "safe")]
+    );
+
+    // 2. Unfiltered snapshot with fewer rows clamps selection onto the last remaining editable row.
+    let mut unfiltered = Harness::new(8);
+    unfiltered.update(InteractiveRuntimeUpdate::Settings(snapshot(
+        "default", "off", 0,
+    )));
+    unfiltered.run("/settings").await;
+    unfiltered.press([press(KeyCode::End)]).await;
+    assert_eq!(unfiltered.selected_setting(), Some(SettingKey::ConfigPath));
+
+    unfiltered.update(InteractiveRuntimeUpdate::Settings(
+        SettingsSnapshot::default(),
+    ));
+    assert_eq!(
+        unfiltered.selected_setting(),
+        Some(SettingKey::ExpandedOutput)
+    );
+    let layer = &unfiltered.session.state.project_tsp_frames("surf")[2].body;
+    assert_eq!(layer["settings"].as_array().map(Vec::len), Some(3));
+    assert_eq!(layer["selected"], 2);
+    unfiltered.press([press(KeyCode::Enter)]).await;
+    assert!(unfiltered.session.state.chrome.expanded);
+}
+
 // ============================================================================
 // Session picker
 // ============================================================================

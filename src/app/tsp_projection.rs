@@ -146,7 +146,7 @@ impl TuiAppState {
                     "surface_id": surface_id,
                     "modal": "settings",
                     "filter": panel.filter().text(),
-                    "selected": panel.selected_index(),
+                    "selected": panel.clamped_selected_index(settings.len()),
                     "settings": settings,
                 })
             }
