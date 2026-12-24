@@ -8,6 +8,7 @@ use ratatui::{
 use unicode_width::UnicodeWidthStr;
 
 use crate::{
+    actions::ToolOutputVisibility,
     app::ToolExecutionView,
     text_layout::{clip_to_cols, display_width, expand_tabs, wrap_soft_words},
     theme::OmsTheme,
@@ -23,6 +24,7 @@ pub(super) fn render_tool_card(
     theme: &OmsTheme,
     tool: &ToolExecutionView,
     expanded: bool,
+    visibility: ToolOutputVisibility,
     now_ms: u64,
     width: usize,
 ) -> Vec<Line<'static>> {
@@ -113,10 +115,16 @@ pub(super) fn render_tool_card(
     let mut rows = vec![Line::from(top_spans)];
 
     let inner = width.saturating_sub(4).max(1);
-    let row_limit = if expanded {
-        usize::MAX
-    } else {
-        COLLAPSED_TOOL_BODY_LIMIT
+    let row_limit = match visibility {
+        ToolOutputVisibility::Hidden => 0,
+        ToolOutputVisibility::Expanded => usize::MAX,
+        ToolOutputVisibility::Collapsed => {
+            if expanded {
+                usize::MAX
+            } else {
+                COLLAPSED_TOOL_BODY_LIMIT
+            }
+        }
     };
     let mut body = BodyRows {
         shown: Vec::new(),

@@ -115,6 +115,21 @@ impl UntrustedFrontendUiHandle {
             }
         }
     }
+
+    /// Non-blocking submission of an ordinary non-security [`HostUiResponse`] (`R16`).
+    ///
+    /// Returns `Ok(true)` if enqueued, `Ok(false)` if the bounded host UI buffer is full,
+    /// or `Err(ApprovalChannelError::ChannelClosed)` if closed.
+    pub fn try_submit_host_ui_response(
+        &self,
+        response: HostUiResponse,
+    ) -> Result<bool, ApprovalChannelError> {
+        match self.host_ui_tx.try_send(response) {
+            Ok(()) => Ok(true),
+            Err(mpsc::error::TrySendError::Full(_)) => Ok(false),
+            Err(mpsc::error::TrySendError::Closed(_)) => Err(ApprovalChannelError::ChannelClosed),
+        }
+    }
 }
 
 /// Host-owned privileged TTY input driver paired 1:1 with [`TrustedTuiApprovalChannel`].

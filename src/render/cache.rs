@@ -56,6 +56,8 @@ pub(super) fn fingerprint_theme(theme: &OmsTheme) -> u64 {
     theme.tool_diff_added.hash(&mut hasher);
     theme.tool_diff_removed.hash(&mut hasher);
     theme.md_heading.hash(&mut hasher);
+    theme.md_link.hash(&mut hasher);
+    theme.md_link_url.hash(&mut hasher);
     theme.md_code.hash(&mut hasher);
     theme.md_code_block.hash(&mut hasher);
     theme.md_code_block_border.hash(&mut hasher);
@@ -65,7 +67,11 @@ pub(super) fn fingerprint_theme(theme: &OmsTheme) -> u64 {
     theme.md_list_bullet.hash(&mut hasher);
     theme.syntax_comment.hash(&mut hasher);
     theme.syntax_keyword.hash(&mut hasher);
+    theme.syntax_function.hash(&mut hasher);
+    theme.syntax_variable.hash(&mut hasher);
     theme.syntax_string.hash(&mut hasher);
+    theme.syntax_number.hash(&mut hasher);
+    theme.syntax_type.hash(&mut hasher);
     hasher.finish()
 }
 

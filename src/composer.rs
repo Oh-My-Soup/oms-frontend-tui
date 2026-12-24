@@ -2,16 +2,33 @@
 //! Multi-line Cursor-Aware `ComposerEditor`, and `/` Slash-Command Completion Popup
 //! (`styles/composer/shapes.ts`, `modes/interactive/border-color.ts`, `styles/composer/popup.ts`).
 
+mod atom_doc;
+mod attachments;
 mod editor;
+mod editor_motion;
 mod input_mode;
+mod kill_ring;
 mod popup;
+mod secret_scan;
 mod shape;
+mod undo;
 mod view;
 
 pub use self::{
+    atom_doc::{
+        AtomDocument, AtomKind, LARGE_PASTE_MAX_CHARS, LARGE_PASTE_MAX_LINES,
+        MAX_ATOMS_PER_DOCUMENT, PositionedAtom,
+    },
+    attachments::{AttachmentKind, ComposerAttachment, MAX_COMPOSER_ATTACHMENTS, format_byte_size},
     editor::ComposerEditor,
+    editor_motion::CharJumpDirection,
     input_mode::{ComposerInputMode, composer_border_color},
+    kill_ring::{KillDirection, KillRing, MAX_KILL_ENTRY_BYTES, MAX_KILL_RING_ENTRIES},
     popup::render_slash_popup,
+    secret_scan::{
+        PastedSecretMatch, PendingSecretPaste, redact_detected_secrets, scan_pasted_secrets,
+    },
     shape::ComposerShapeId,
+    undo::{MAX_UNDO_DEPTH, MAX_UNDO_TOTAL_BYTES},
     view::{RenderedComposer, render_composer, render_composer_in_height},
 };

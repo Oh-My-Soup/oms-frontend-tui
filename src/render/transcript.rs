@@ -93,7 +93,9 @@ fn keep_valid_rows(
     let is_same = cache.width == width
         && cache.theme_fingerprint == theme_fingerprint
         && cache.expanded == state.chrome.expanded
-        && cache.show_thinking == state.chrome.show_thinking;
+        && cache.show_thinking == state.chrome.show_thinking
+        && cache.tool_visibility == state.chrome.tool_visibility
+        && cache.show_link_hints == state.chrome.show_link_hints;
     if is_same {
         let len = state.transcript.len();
         cache.entries.retain(|&idx, _| idx < len);
@@ -102,6 +104,8 @@ fn keep_valid_rows(
         cache.theme_fingerprint = theme_fingerprint;
         cache.expanded = state.chrome.expanded;
         cache.show_thinking = state.chrome.show_thinking;
+        cache.tool_visibility = state.chrome.tool_visibility;
+        cache.show_link_hints = state.chrome.show_link_hints;
         cache.entries.clear();
     }
     is_same
@@ -187,15 +191,28 @@ fn lay_out_sections(
             }
             TranscriptEntry::Tool(tool) if tool.is_pending() => {
                 // The spinner depends on `now_ms`.
-                let mut card = render_tool_card(theme, tool, expanded, state.chrome.now_ms, width);
+                let mut card = render_tool_card(
+                    theme,
+                    tool,
+                    expanded,
+                    state.chrome.tool_visibility,
+                    state.chrome.now_ms,
+                    width,
+                );
                 card.push(Line::from(""));
                 sections.push(Section::Fresh(card));
                 continue;
             }
             TranscriptEntry::Tool(tool) => {
                 ensure_cached(cache, entry_index, fingerprint_tool(tool), || {
-                    let mut card =
-                        render_tool_card(theme, tool, expanded, state.chrome.now_ms, width);
+                    let mut card = render_tool_card(
+                        theme,
+                        tool,
+                        expanded,
+                        state.chrome.tool_visibility,
+                        state.chrome.now_ms,
+                        width,
+                    );
                     card.push(Line::from(""));
                     card
                 });

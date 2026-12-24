@@ -1,16 +1,21 @@
-//! Translation of physical keys into state changes and requests.
+//! Translation of physical keys into state changes and requests (`P0-21`, `P0-23`).
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use oms_contracts::{ExecutionContextScope, RunId};
 
 use super::overlay_keys::dispatch_overlay_key;
 use crate::{
+    actions::{ComposerSubmission, TuiAction, parse_composer_submission},
     app::{ApprovalModalSelection, NoticeLevel, SlashCommandEffect, TuiAppState},
     approval::ApprovalChoice,
+    composer::CharJumpDirection,
     overlay::{SelectionStep, SettingChange},
     settings::SettingKey,
     slash::find_slash_command,
 };
+
+/// Maximum interval (ms) between two idle `Esc` presses to trigger `/rewind`.
+const DOUBLE_ESC_REWIND_WINDOW_MS: u64 = 500;
 
 /// Action produced by translating a physical terminal [`KeyEvent`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -21,6 +26,8 @@ pub enum KeyDispatchOutcome {
     PromptSubmit(String),
     /// User invoked a slash command delegated to the live runtime worker.
     RuntimeCommand(String),
+    /// Typed TUI action (inline `!`/`$` execution, shorthand `.`/`->`, overlay actions, etc.).
+    Action(TuiAction),
     /// Operator answered the active approval dialog from the physical keyboard (`R16`).
     TrustedApproval {
         approval_id: String,
@@ -36,11 +43,12 @@ pub enum KeyDispatchOutcome {
     },
     /// Operator wants this text in the clipboard.
     Copy(String),
-    /// Operator requested session exit (`Ctrl+C`, `Ctrl+Q`, or `/quit`).
+    /// Operator requested session exit (`Ctrl+C` on empty draft, `Ctrl+D` on empty draft,
+    /// `Ctrl+Q`, or `/quit`).
     Quit,
 }
 
-/// Whether `key` ends the session wherever it is pressed.
+/// Whether `key` is a global interrupt/quit chord (`Ctrl+C` or `Ctrl+Q`).
 pub(super) fn ends_session(key: KeyEvent) -> bool {
     key.modifiers.contains(KeyModifiers::CONTROL)
         && matches!(key.code, KeyCode::Char('c' | 'C' | 'q' | 'Q'))
@@ -125,63 +133,29 @@ pub(super) fn dispatch_terminal_key_inner(
     let alt = key.modifiers.contains(KeyModifiers::ALT);
     let shift = key.modifiers.contains(KeyModifiers::SHIFT);
 
-    // 1. Global exit & expand toggles
-    if ends_session(key) {
+    if key.code != KeyCode::Esc {
+        state.last_idle_esc_ms = None;
+    }
+
+    // 1. Global exit / draft-clear (`Ctrl+Q`, `Ctrl+C`), suspend (`Ctrl+Z`), and expand toggles
+    if ctrl && matches!(key.code, KeyCode::Char('q' | 'Q')) {
         return KeyDispatchOutcome::Quit;
     }
-    if ctrl && matches!(key.code, KeyCode::Char('o' | 'O')) {
+    if ctrl && matches!(key.code, KeyCode::Char('c' | 'C')) {
+        return handle_ctrl_c(state);
+    }
+    if ctrl && shift && !alt && matches!(key.code, KeyCode::Char('o' | 'O')) {
+        let visibility = state.cycle_tool_visibility();
+        return KeyDispatchOutcome::Action(TuiAction::CycleToolVisibility { visibility });
+    }
+    if ctrl && !alt && matches!(key.code, KeyCode::Char('o' | 'O')) {
         state.toggle_expanded();
         return KeyDispatchOutcome::None;
     }
 
     // 2. Active Dock Approval Dialog intercepts physical keyboard input (`R16`)
     if let Some(modal) = state.approval_modal.clone() {
-        let Some(meaning) = prompt_key(key, !state.composer.is_empty()) else {
-            return KeyDispatchOutcome::None;
-        };
-        let scope = ExecutionContextScope::Session {
-            session_id: modal.request.binding.session_id,
-            branch_id: modal.request.binding.branch_id,
-        };
-        let choice = match meaning {
-            PromptKey::SelectPrevious => {
-                state.approval_select_prev();
-                return KeyDispatchOutcome::None;
-            }
-            PromptKey::SelectNext => {
-                state.approval_select_next();
-                return KeyDispatchOutcome::None;
-            }
-            PromptKey::PageUp => {
-                state.approval_page_up();
-                return KeyDispatchOutcome::None;
-            }
-            PromptKey::PageDown => {
-                state.approval_page_down();
-                return KeyDispatchOutcome::None;
-            }
-            PromptKey::ApproveOnce => ApprovalChoice::ApproveOnce,
-            PromptKey::ApproveForScope => ApprovalChoice::ApproveForScope { scope },
-            PromptKey::Deny => ApprovalChoice::Deny {
-                reason: "operator denied in interactive TUI".to_owned(),
-                hard_denial: false,
-            },
-            PromptKey::Accept => match modal.selected {
-                ApprovalModalSelection::ApproveOnce => ApprovalChoice::ApproveOnce,
-                ApprovalModalSelection::ApproveForScope => {
-                    ApprovalChoice::ApproveForScope { scope }
-                }
-                ApprovalModalSelection::Deny => ApprovalChoice::Deny {
-                    reason: "operator selected Deny in interactive TUI".to_owned(),
-                    hard_denial: false,
-                },
-            },
-        };
-        state.clear_approval_modal();
-        return KeyDispatchOutcome::TrustedApproval {
-            approval_id: modal.request.approval_id,
-            choice,
-        };
+        return dispatch_approval_key(state, modal, key);
     }
 
     // 3. The open panel takes every key that is left, so it never competes with an approval.
@@ -189,79 +163,272 @@ pub(super) fn dispatch_terminal_key_inner(
         return outcome;
     }
 
-    // 4. Global effort cycling & transcript scrolling
+    // 4. Armed `Ctrl+]` character jump consumes the next printable char (or `Esc` cancels it).
+    if state.composer.pending_char_jump().is_some() {
+        match key.code {
+            KeyCode::Esc => {
+                state.composer.cancel_char_jump();
+                return KeyDispatchOutcome::None;
+            }
+            KeyCode::Char(ch) if !ctrl && !alt && !ch.is_control() => {
+                state.composer.apply_char_jump(ch);
+                return KeyDispatchOutcome::None;
+            }
+            _ => {
+                state.composer.cancel_char_jump();
+            }
+        }
+    }
+
+    // 5. Global view, effort, hub, redraw, retry & scrolling shortcuts (`P0-21`)
+    if let Some(outcome) = dispatch_global_shortcut(state, key, delegate_runtime_slash) {
+        return outcome;
+    }
+
+    // 6. Active `/` Slash-Command Completion Popup navigation
+    if state.composer.is_slash_popup_open() {
+        if let Some(outcome) = dispatch_slash_popup_key(state, key, delegate_runtime_slash) {
+            return outcome;
+        }
+    }
+
+    // 7. Multi-line Composer editing, readline, kill ring, undo/redo & submission
+    dispatch_composer_key(state, key, delegate_runtime_slash)
+}
+
+fn handle_ctrl_c(state: &mut TuiAppState) -> KeyDispatchOutcome {
+    // While an approval modal is open, `Ctrl+C` exits immediately without altering the draft.
+    if state.approval_modal.is_some() {
+        return KeyDispatchOutcome::Quit;
+    }
+    // First `Ctrl+C` with a non-empty draft clears the draft instead of exiting (`P0-21`).
+    if !state.composer.is_empty() {
+        state.composer.clear();
+        state.ctrl_c_cancel_sent = false;
+        return KeyDispatchOutcome::None;
+    }
+    // Second `Ctrl+C` (or first on an empty draft): cancel active turn if running & not yet
+    // cancelling, otherwise exit the session cleanly.
+    if !state.ctrl_c_cancel_sent {
+        if let Some(run_id) = state.run_cancelled_by_esc() {
+            state.ctrl_c_cancel_sent = true;
+            "Cancelling".clone_into(&mut state.dock.status_label);
+            return KeyDispatchOutcome::CancelTurn(run_id);
+        }
+    }
+    KeyDispatchOutcome::Quit
+}
+
+fn dispatch_approval_key(
+    state: &mut TuiAppState,
+    modal: crate::app::ApprovalModalState,
+    key: KeyEvent,
+) -> KeyDispatchOutcome {
+    let Some(meaning) = prompt_key(key, !state.composer.is_empty()) else {
+        return KeyDispatchOutcome::None;
+    };
+    let scope = ExecutionContextScope::Session {
+        session_id: modal.request.binding.session_id,
+        branch_id: modal.request.binding.branch_id,
+    };
+    let choice = match meaning {
+        PromptKey::SelectPrevious => {
+            state.approval_select_prev();
+            return KeyDispatchOutcome::None;
+        }
+        PromptKey::SelectNext => {
+            state.approval_select_next();
+            return KeyDispatchOutcome::None;
+        }
+        PromptKey::PageUp => {
+            state.approval_page_up();
+            return KeyDispatchOutcome::None;
+        }
+        PromptKey::PageDown => {
+            state.approval_page_down();
+            return KeyDispatchOutcome::None;
+        }
+        PromptKey::ApproveOnce => ApprovalChoice::ApproveOnce,
+        PromptKey::ApproveForScope => ApprovalChoice::ApproveForScope { scope },
+        PromptKey::Deny => ApprovalChoice::Deny {
+            reason: "operator denied in interactive TUI".to_owned(),
+            hard_denial: false,
+        },
+        PromptKey::Accept => match modal.selected {
+            ApprovalModalSelection::ApproveOnce => ApprovalChoice::ApproveOnce,
+            ApprovalModalSelection::ApproveForScope => ApprovalChoice::ApproveForScope { scope },
+            ApprovalModalSelection::Deny => ApprovalChoice::Deny {
+                reason: "operator selected Deny in interactive TUI".to_owned(),
+                hard_denial: false,
+            },
+        },
+    };
+    state.clear_approval_modal();
+    KeyDispatchOutcome::TrustedApproval {
+        approval_id: modal.request.approval_id,
+        choice,
+    }
+}
+
+fn dispatch_global_shortcut(
+    state: &mut TuiAppState,
+    key: KeyEvent,
+    delegate_runtime_slash: bool,
+) -> Option<KeyDispatchOutcome> {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+
     if key.code == KeyCode::BackTab {
         let next = state.chrome.thinking_effort.cycle_next();
         if delegate_runtime_slash {
-            return KeyDispatchOutcome::RuntimeCommand(format!("/model {}", next.as_str()));
+            return Some(KeyDispatchOutcome::RuntimeCommand(format!(
+                "/model {}",
+                next.as_str()
+            )));
         }
         state.chrome.thinking_effort = next;
-        return KeyDispatchOutcome::None;
+        return Some(KeyDispatchOutcome::None);
     }
     if key.code == KeyCode::PageUp {
-        state.scroll_up(8);
-        return KeyDispatchOutcome::None;
+        state.scroll_up(if alt { 16 } else { 8 });
+        return Some(KeyDispatchOutcome::None);
     }
     if key.code == KeyCode::PageDown {
-        state.scroll_down(8);
-        return KeyDispatchOutcome::None;
+        state.scroll_down(if alt { 16 } else { 8 });
+        return Some(KeyDispatchOutcome::None);
     }
+    if key.code == KeyCode::F(5) || (alt && !ctrl && matches!(key.code, KeyCode::Char('r' | 'R'))) {
+        return Some(KeyDispatchOutcome::Action(TuiAction::RetryLastTurn));
+    }
+    if ctrl && !alt && matches!(key.code, KeyCode::Char('z' | 'Z')) {
+        return Some(KeyDispatchOutcome::Action(TuiAction::Suspend));
+    }
+    if ctrl && !alt && !shift && matches!(key.code, KeyCode::Char('t' | 'T')) {
+        let visible = state.toggle_thinking();
+        return Some(KeyDispatchOutcome::Action(TuiAction::ToggleThinking {
+            visible,
+        }));
+    }
+    if ctrl && !alt && matches!(key.code, KeyCode::Char('g' | 'G')) {
+        return Some(KeyDispatchOutcome::Action(TuiAction::OpenExternalEditor {
+            draft: state.composer.expanded_text(),
+        }));
+    }
+    if ctrl && shift && !alt && matches!(key.code, KeyCode::Char('v' | 'V')) {
+        state.composer.arm_raw_paste();
+        return Some(KeyDispatchOutcome::None);
+    }
+    if alt && !ctrl && matches!(key.code, KeyCode::Char('l' | 'L')) {
+        state.invalidate_render_cache();
+        return Some(KeyDispatchOutcome::Action(TuiAction::RedrawScreen));
+    }
+    if alt && !ctrl && matches!(key.code, KeyCode::Char('o' | 'O')) {
+        let enabled = state.toggle_link_hints();
+        return Some(KeyDispatchOutcome::Action(TuiAction::ToggleLinkHints {
+            enabled,
+        }));
+    }
+    if alt && !ctrl && matches!(key.code, KeyCode::Char('/')) {
+        return Some(KeyDispatchOutcome::Action(TuiAction::OpenTranscriptSearch));
+    }
+    if (alt && !ctrl && matches!(key.code, KeyCode::Char('a' | 'A')))
+        || (ctrl && !alt && matches!(key.code, KeyCode::Char('s' | 'S')))
+    {
+        return Some(KeyDispatchOutcome::Action(TuiAction::OpenAgentHub));
+    }
+    if alt && !ctrl && matches!(key.code, KeyCode::Char('p' | 'P')) {
+        return Some(KeyDispatchOutcome::Action(TuiAction::OpenModelPicker {
+            persistent: false,
+        }));
+    }
+    if alt && !ctrl && matches!(key.code, KeyCode::Char('m' | 'M')) {
+        return Some(KeyDispatchOutcome::Action(TuiAction::OpenModelPicker {
+            persistent: true,
+        }));
+    }
+    None
+}
 
-    // 5. Active `/` Slash-Command Completion Popup navigation
-    if state.composer.is_slash_popup_open() {
-        match key.code {
-            KeyCode::Up => {
-                state.step_slash_popup(SelectionStep::Previous);
-                return KeyDispatchOutcome::None;
-            }
-            KeyCode::Down => {
-                state.step_slash_popup(SelectionStep::Next);
-                return KeyDispatchOutcome::None;
-            }
-            KeyCode::Tab => {
-                state.composer.popup_tab_complete();
-                return KeyDispatchOutcome::None;
-            }
-            KeyCode::Esc => {
-                state.composer.dismiss_popup();
-                return KeyDispatchOutcome::None;
-            }
-            KeyCode::Enter if !shift && !alt => {
-                if let Some(resolved) = state.composer.popup_enter_accept() {
-                    return apply_submitted_text(state, resolved, delegate_runtime_slash);
-                }
-                return KeyDispatchOutcome::None;
-            }
-            KeyCode::Char('m' | 'M') if ctrl && !alt => {
-                if let Some(resolved) = state.composer.popup_enter_accept() {
-                    return apply_submitted_text(state, resolved, delegate_runtime_slash);
-                }
-                return KeyDispatchOutcome::None;
-            }
-            _ => {}
+fn dispatch_slash_popup_key(
+    state: &mut TuiAppState,
+    key: KeyEvent,
+    delegate_runtime_slash: bool,
+) -> Option<KeyDispatchOutcome> {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+
+    match key.code {
+        KeyCode::Up => {
+            state.step_slash_popup(SelectionStep::Previous);
+            Some(KeyDispatchOutcome::None)
         }
+        KeyCode::Down => {
+            state.step_slash_popup(SelectionStep::Next);
+            Some(KeyDispatchOutcome::None)
+        }
+        KeyCode::Tab => {
+            state.composer.popup_tab_complete();
+            Some(KeyDispatchOutcome::None)
+        }
+        KeyCode::Esc => {
+            state.composer.dismiss_popup();
+            Some(KeyDispatchOutcome::None)
+        }
+        KeyCode::Enter if !shift && !alt => {
+            if let Some(resolved) = state.composer.popup_enter_accept() {
+                return Some(apply_submitted_text(
+                    state,
+                    resolved,
+                    delegate_runtime_slash,
+                ));
+            }
+            Some(KeyDispatchOutcome::None)
+        }
+        KeyCode::Char('m' | 'M') if ctrl && !alt => {
+            if let Some(resolved) = state.composer.popup_enter_accept() {
+                return Some(apply_submitted_text(
+                    state,
+                    resolved,
+                    delegate_runtime_slash,
+                ));
+            }
+            Some(KeyDispatchOutcome::None)
+        }
+        _ => None,
     }
+}
 
-    // 6. Multi-line Composer editing & submission
+fn dispatch_composer_key(
+    state: &mut TuiAppState,
+    key: KeyEvent,
+    delegate_runtime_slash: bool,
+) -> KeyDispatchOutcome {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+
     match key.code {
         KeyCode::Enter if shift || alt => {
             state.composer.insert_newline();
             KeyDispatchOutcome::None
         }
-        KeyCode::Enter => {
-            let submitted = state.composer.take_submission();
-            if submitted.trim().is_empty() {
-                KeyDispatchOutcome::None
-            } else {
-                apply_submitted_text(state, submitted, delegate_runtime_slash)
-            }
-        }
+        KeyCode::Enter => submit_composer(state, delegate_runtime_slash),
         KeyCode::Backspace if ctrl || alt => {
             state.composer.delete_word_backward();
             KeyDispatchOutcome::None
         }
         KeyCode::Backspace | KeyCode::Char('\u{8}' | '\u{7f}') => {
             state.composer.backspace();
+            KeyDispatchOutcome::None
+        }
+        KeyCode::Delete if ctrl || alt => {
+            state.composer.delete_word_forward();
+            KeyDispatchOutcome::None
+        }
+        KeyCode::Delete => {
+            state.composer.delete_char();
             KeyDispatchOutcome::None
         }
         KeyCode::Char('h' | 'H') if ctrl && !alt => {
@@ -276,36 +443,74 @@ pub(super) fn dispatch_terminal_key_inner(
             state.composer.kill_to_end();
             KeyDispatchOutcome::None
         }
+        KeyCode::Char('u' | 'U') if ctrl && !alt => {
+            state.composer.kill_to_line_start();
+            KeyDispatchOutcome::None
+        }
+        KeyCode::Char('y' | 'Y') if ctrl && !alt => {
+            state.composer.yank();
+            KeyDispatchOutcome::None
+        }
+        KeyCode::Char('y' | 'Y') if alt && !ctrl => {
+            state.composer.yank_pop();
+            KeyDispatchOutcome::None
+        }
+        KeyCode::Char('-' | '_' | '\u{1f}') if ctrl && !alt => {
+            state.composer.undo();
+            KeyDispatchOutcome::None
+        }
+        KeyCode::Char('^' | '6' | '\u{1e}') if ctrl && !alt => {
+            state.composer.redo();
+            KeyDispatchOutcome::None
+        }
+        KeyCode::Char(']') if ctrl => {
+            let dir = if alt {
+                CharJumpDirection::Backward
+            } else {
+                CharJumpDirection::Forward
+            };
+            state.composer.arm_char_jump(dir);
+            KeyDispatchOutcome::None
+        }
         KeyCode::Char('j' | 'J') if ctrl && !alt => {
             state.composer.insert_newline();
             KeyDispatchOutcome::None
         }
-        KeyCode::Char('m' | 'M') if ctrl && !alt => {
-            let submitted = state.composer.take_submission();
-            if submitted.trim().is_empty() {
-                KeyDispatchOutcome::None
+        KeyCode::Char('m' | 'M') if ctrl && !alt => submit_composer(state, delegate_runtime_slash),
+        KeyCode::Char('d' | 'D') if ctrl && !alt => {
+            if state.composer.is_empty() {
+                KeyDispatchOutcome::Quit
             } else {
-                apply_submitted_text(state, submitted, delegate_runtime_slash)
+                state.composer.delete_char();
+                KeyDispatchOutcome::None
             }
         }
-        KeyCode::Delete => {
-            state.composer.delete_char();
+        KeyCode::Char('d' | 'D') if alt && !ctrl => {
+            state.composer.delete_word_forward();
             KeyDispatchOutcome::None
         }
-        KeyCode::Char('d' | 'D') if ctrl => {
-            state.composer.delete_char();
+        KeyCode::Char('b' | 'B') if alt && !ctrl => {
+            state.composer.move_word_left();
             KeyDispatchOutcome::None
         }
-        KeyCode::Char('a' | 'A') if ctrl => {
+        KeyCode::Char('f' | 'F') if alt && !ctrl => {
+            state.composer.move_word_right();
+            KeyDispatchOutcome::None
+        }
+        KeyCode::Char('a' | 'A') if ctrl && !alt => {
             state.composer.move_home();
             KeyDispatchOutcome::None
         }
-        KeyCode::Char('e' | 'E') if ctrl => {
+        KeyCode::Char('e' | 'E') if ctrl && !alt => {
             state.composer.move_end();
             KeyDispatchOutcome::None
         }
-        KeyCode::Char('u' | 'U') if ctrl => {
-            state.composer.clear();
+        KeyCode::Left if ctrl || alt => {
+            state.composer.move_word_left();
+            KeyDispatchOutcome::None
+        }
+        KeyCode::Right if ctrl || alt => {
+            state.composer.move_word_right();
             KeyDispatchOutcome::None
         }
         KeyCode::Left => {
@@ -316,6 +521,22 @@ pub(super) fn dispatch_terminal_key_inner(
             state.composer.move_right();
             KeyDispatchOutcome::None
         }
+        KeyCode::Home if ctrl => {
+            if state.composer.is_empty() {
+                state.scroll_to_top();
+            } else {
+                state.composer.move_doc_start();
+            }
+            KeyDispatchOutcome::None
+        }
+        KeyCode::End if ctrl => {
+            if state.composer.is_empty() {
+                state.scroll_to_bottom();
+            } else {
+                state.composer.move_doc_end();
+            }
+            KeyDispatchOutcome::None
+        }
         KeyCode::Home => {
             state.composer.move_home();
             KeyDispatchOutcome::None
@@ -324,19 +545,17 @@ pub(super) fn dispatch_terminal_key_inner(
             state.composer.move_end();
             KeyDispatchOutcome::None
         }
-        KeyCode::Esc => match state.run_cancelled_by_esc() {
-            Some(run_id) => {
-                "Cancelling".clone_into(&mut state.dock.status_label);
-                KeyDispatchOutcome::CancelTurn(run_id)
-            }
-            None => KeyDispatchOutcome::None,
-        },
+        KeyCode::Esc => handle_composer_esc(state),
         KeyCode::Up => {
-            state.composer.history_prev();
+            if !state.composer.move_up() {
+                state.composer.history_prev();
+            }
             KeyDispatchOutcome::None
         }
         KeyCode::Down => {
-            state.composer.history_next();
+            if !state.composer.move_down() {
+                state.composer.history_next();
+            }
             KeyDispatchOutcome::None
         }
         KeyCode::Char(ch) if (!ctrl && !alt) || is_altgr_text(ch, key.modifiers) => {
@@ -346,6 +565,35 @@ pub(super) fn dispatch_terminal_key_inner(
             KeyDispatchOutcome::None
         }
         _ => KeyDispatchOutcome::None,
+    }
+}
+
+fn handle_composer_esc(state: &mut TuiAppState) -> KeyDispatchOutcome {
+    if let Some(run_id) = state.run_cancelled_by_esc() {
+        state.last_idle_esc_ms = None;
+        "Cancelling".clone_into(&mut state.dock.status_label);
+        return KeyDispatchOutcome::CancelTurn(run_id);
+    }
+    if state.composer.is_empty() && state.dock.active_turn_id.is_none() {
+        let now = state.chrome.now_ms;
+        if state
+            .last_idle_esc_ms
+            .is_some_and(|prev| now.saturating_sub(prev) <= DOUBLE_ESC_REWIND_WINDOW_MS)
+        {
+            state.last_idle_esc_ms = None;
+            return KeyDispatchOutcome::Action(TuiAction::TriggerRewind);
+        }
+        state.last_idle_esc_ms = Some(now);
+    }
+    KeyDispatchOutcome::None
+}
+
+fn submit_composer(state: &mut TuiAppState, delegate_runtime_slash: bool) -> KeyDispatchOutcome {
+    let submitted = state.composer.take_submission();
+    if submitted.trim().is_empty() {
+        KeyDispatchOutcome::None
+    } else {
+        apply_submitted_text(state, submitted, delegate_runtime_slash)
     }
 }
 
@@ -367,27 +615,63 @@ fn apply_submitted_text(
     raw: String,
     delegate_runtime_slash: bool,
 ) -> KeyDispatchOutcome {
-    let trimmed = raw.trim();
-    if trimmed.starts_with('/') {
-        if delegate_runtime_slash && TuiAppState::is_runtime_handled_slash_command(trimmed) {
-            return delegate_command(state, trimmed);
+    match parse_composer_submission(&raw) {
+        ComposerSubmission::Empty => KeyDispatchOutcome::None,
+        ComposerSubmission::InlineShell {
+            command,
+            exclude_from_context,
+        } => {
+            state.scroll_offset = 0;
+            KeyDispatchOutcome::Action(TuiAction::SubmitInlineShell {
+                command,
+                exclude_from_context,
+            })
         }
-        match state.execute_slash_command(&raw) {
-            SlashCommandEffect::Quit => return KeyDispatchOutcome::Quit,
-            SlashCommandEffect::Copy(text) => return KeyDispatchOutcome::Copy(text),
-            SlashCommandEffect::SettingChanged { key, value } if delegate_runtime_slash => {
-                let change = state.new_setting_change(key, &value);
-                return KeyDispatchOutcome::ChangeSetting { key, change };
+        ComposerSubmission::InlineEval {
+            code,
+            exclude_from_context,
+        } => {
+            state.scroll_offset = 0;
+            KeyDispatchOutcome::Action(TuiAction::SubmitInlineEval {
+                code,
+                exclude_from_context,
+            })
+        }
+        ComposerSubmission::YieldQueue { text } => {
+            state.scroll_offset = 0;
+            KeyDispatchOutcome::Action(TuiAction::SubmitYieldQueue { text })
+        }
+        ComposerSubmission::Continue => {
+            state.scroll_offset = 0;
+            KeyDispatchOutcome::Action(TuiAction::SubmitContinue)
+        }
+        ComposerSubmission::SlashCommand(trimmed) => {
+            if delegate_runtime_slash && TuiAppState::is_runtime_handled_slash_command(&trimmed) {
+                return delegate_command(state, &trimmed);
             }
-            SlashCommandEffect::Handled | SlashCommandEffect::SettingChanged { .. } => {
-                return KeyDispatchOutcome::None;
+            match state.execute_slash_command(&raw) {
+                SlashCommandEffect::Quit => KeyDispatchOutcome::Quit,
+                SlashCommandEffect::Copy(text) => KeyDispatchOutcome::Copy(text),
+                SlashCommandEffect::SettingChanged { key, value } if delegate_runtime_slash => {
+                    let change = state.new_setting_change(key, &value);
+                    KeyDispatchOutcome::ChangeSetting { key, change }
+                }
+                SlashCommandEffect::Handled | SlashCommandEffect::SettingChanged { .. } => {
+                    KeyDispatchOutcome::None
+                }
+                SlashCommandEffect::NotASlashCommand => {
+                    state.push_user_message(&raw);
+                    state.scroll_offset = 0;
+                    KeyDispatchOutcome::PromptSubmit(raw)
+                }
             }
-            SlashCommandEffect::NotASlashCommand => {}
+        }
+        ComposerSubmission::Prompt(text) => {
+            state.push_user_message(&text);
+            state.scroll_offset = 0;
+            KeyDispatchOutcome::PromptSubmit(text)
         }
     }
-    state.push_user_message(&raw);
-    state.scroll_offset = 0;
-    KeyDispatchOutcome::PromptSubmit(raw)
 }
 
 /// Pass a command on to the runtime worker. The session picker opens at once and gets its content

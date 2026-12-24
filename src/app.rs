@@ -28,6 +28,7 @@ pub use self::{
     tool_output::format_structured_details,
 };
 use crate::{
+    actions::ToolOutputVisibility,
     composer::{ComposerEditor, ComposerShapeId},
     overlay::{Overlay, PendingChanges},
     settings::{ApprovalIndicator, SettingsSnapshot},
@@ -223,6 +224,12 @@ pub struct UiChromeConfig {
     pub show_welcome: bool,
     pub expanded: bool,
     pub show_thinking: bool,
+    /// Tool card body visibility mode cycled via `Ctrl+Shift+O`.
+    pub tool_visibility: ToolOutputVisibility,
+    /// Show inline numbered link hints (`[1]`, `[2]`, …) toggled via `Alt+O`.
+    pub show_link_hints: bool,
+    /// Enable terminal mouse capture in [`crate::TerminalGuard`] (wheel, selection, scrollbar).
+    pub mouse_capture: bool,
     pub tok_per_sec: Option<f64>,
     pub turn_started_at_ms: Option<u64>,
     pub intro_started_at_ms: Option<u64>,
@@ -251,6 +258,9 @@ impl Default for UiChromeConfig {
             show_welcome: true,
             expanded: false,
             show_thinking: false,
+            tool_visibility: ToolOutputVisibility::Collapsed,
+            show_link_hints: false,
+            mouse_capture: false,
             tok_per_sec: None,
             turn_started_at_ms: None,
             intro_started_at_ms: None,
@@ -336,6 +346,8 @@ pub(crate) struct TranscriptRenderCacheInner {
     pub theme_fingerprint: u64,
     pub expanded: bool,
     pub show_thinking: bool,
+    pub tool_visibility: ToolOutputVisibility,
+    pub show_link_hints: bool,
     pub entries: HashMap<usize, (u64, Vec<Line<'static>>)>,
     pub hits: u64,
     pub misses: u64,
@@ -381,6 +393,10 @@ pub struct TuiAppState {
     pending_settings: PendingChanges,
     /// The last problem of the host that the user has seen, and the number of its change.
     seen_problem: Option<(u64, String)>,
+    /// Logical timestamp (`chrome.now_ms`) of the last idle `Esc` press for `Esc Esc` rewind.
+    pub(crate) last_idle_esc_ms: Option<u64>,
+    /// Whether `Ctrl+C` already sent a turn cancellation so a second press exits immediately.
+    pub(crate) ctrl_c_cancel_sent: bool,
     pub(crate) render_cache: TranscriptRenderCache,
 }
 
@@ -502,7 +518,48 @@ impl TuiAppState {
         self.enable_oh_my_soup();
         self.chrome.expanded = !self.chrome.expanded;
         self.chrome.show_thinking = self.chrome.expanded;
+        self.chrome.tool_visibility = if self.chrome.expanded {
+            ToolOutputVisibility::Expanded
+        } else {
+            ToolOutputVisibility::Collapsed
+        };
         self.clamp_scroll_to_last_layout();
+    }
+
+    /// Independently toggle thinking trace visibility (`Ctrl+T`) without altering tool cards.
+    pub fn toggle_thinking(&mut self) -> bool {
+        self.enable_oh_my_soup();
+        self.chrome.show_thinking = !self.chrome.show_thinking;
+        self.clamp_scroll_to_last_layout();
+        self.chrome.show_thinking
+    }
+
+    /// Cycle tool card visibility (`Collapsed -> Expanded -> Hidden -> Collapsed`, `Ctrl+Shift+O`).
+    pub fn cycle_tool_visibility(&mut self) -> ToolOutputVisibility {
+        self.enable_oh_my_soup();
+        self.chrome.tool_visibility = self.chrome.tool_visibility.cycle_next();
+        self.chrome.expanded = self.chrome.tool_visibility == ToolOutputVisibility::Expanded;
+        self.clamp_scroll_to_last_layout();
+        self.chrome.tool_visibility
+    }
+
+    /// Toggle inline numbered link hints (`Alt+O`).
+    pub fn toggle_link_hints(&mut self) -> bool {
+        self.enable_oh_my_soup();
+        self.chrome.show_link_hints = !self.chrome.show_link_hints;
+        self.chrome.show_link_hints
+    }
+
+    /// Jump transcript scroll to the top-most row (`Ctrl+Home` when composer is empty).
+    pub fn scroll_to_top(&mut self) {
+        if let Some(max_scroll) = self.scroll_bounds.get() {
+            self.scroll_offset = max_scroll;
+        }
+    }
+
+    /// Jump transcript scroll to the latest bottom row (`Ctrl+End` when composer is empty).
+    pub fn scroll_to_bottom(&mut self) {
+        self.scroll_offset = 0;
     }
 
     /// Record that no part of the transcript is visible.
@@ -542,6 +599,13 @@ impl TuiAppState {
         }
         if let Some(max_scroll) = self.scroll_bounds.get() {
             self.scroll_offset = self.scroll_offset.min(max_scroll);
+        }
+    }
+
+    /// Clear the transcript render cache so the next frame repaints from scratch (`Alt+L`).
+    pub fn invalidate_render_cache(&self) {
+        if let Ok(mut guard) = self.render_cache.inner.lock() {
+            guard.entries.clear();
         }
     }
 

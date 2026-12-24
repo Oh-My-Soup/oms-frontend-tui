@@ -58,6 +58,7 @@ impl TuiAppState {
                 self.dock.session_id = Some(*session_id);
                 self.dock.active_run_id = Some(*run_id);
                 self.dock.active_turn_id = Some(*turn_id);
+                self.ctrl_c_cancel_sent = false;
                 self.dock.status_label = format!("Streaming ({turn_id})");
                 if self.is_oh_my_soup_mode() && self.chrome.turn_started_at_ms.is_none() {
                     self.chrome.turn_started_at_ms = Some(self.chrome.now_ms);
@@ -227,6 +228,7 @@ impl TuiAppState {
                 self.dock.session_id = Some(*session_id);
                 self.dock.active_run_id = Some(*run_id);
                 self.dock.active_turn_id = None;
+                self.ctrl_c_cancel_sent = false;
                 self.chrome.turn_started_at_ms = None;
                 self.dock.status_label = format!("Completed ({finish_reason:?})");
                 self.finish_assistant_entries(*turn_id, Some(*finish_reason));
@@ -241,6 +243,7 @@ impl TuiAppState {
                 self.dock.session_id = Some(*session_id);
                 self.dock.active_run_id = None;
                 self.dock.active_turn_id = None;
+                self.ctrl_c_cancel_sent = false;
                 self.chrome.turn_started_at_ms = None;
                 let clean_code = sanitize_terminal_text(code);
                 let clean_msg = sanitize_terminal_text(message);

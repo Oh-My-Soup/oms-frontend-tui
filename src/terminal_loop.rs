@@ -12,6 +12,10 @@ mod overlay_keys;
 mod panic_report;
 mod paste_detection;
 mod session;
+mod session_guard;
+#[cfg(test)]
+mod session_tests;
+mod updates;
 
 pub use self::{
     guard::TerminalGuard,

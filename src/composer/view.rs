@@ -121,6 +121,49 @@ pub fn render_composer_in_height(
         ComposerShapeId::Borderless | ComposerShapeId::Field | ComposerShapeId::Rail => {}
     }
 
+    let is_ascii = theme.symbol_preset == crate::theme::SymbolPreset::Ascii;
+    if !editor.attachments().is_empty() {
+        let chips: Vec<String> = editor
+            .attachments()
+            .iter()
+            .map(|att| att.display_chip(is_ascii))
+            .collect();
+        let bar_text = crate::text_layout::clip_to_cols(&chips.join(" "), content_width);
+        let bar_pad =
+            " ".repeat(content_width.saturating_sub(UnicodeWidthStr::width(bar_text.as_str())));
+        let chip_style = Style::default()
+            .fg(theme.border_accent.to_ratatui())
+            .bg(term_bg);
+        let chip_line = match shape {
+            ComposerShapeId::Box => Line::from(vec![
+                Span::styled(format!("{}  ", box_g.vertical), border_style),
+                Span::styled(format!("{bar_text}{bar_pad}"), chip_style),
+                Span::styled(format!("  {}", box_g.vertical), border_style),
+            ]),
+            ComposerShapeId::Field => Line::from(vec![
+                Span::styled("▐".to_owned(), accent_style),
+                Span::styled(format!(" {bar_text}{bar_pad} "), surface_style),
+                Span::styled("▌".to_owned(), accent_style),
+            ]),
+            ComposerShapeId::Rail => Line::from(vec![
+                Span::styled(
+                    "▎".to_owned(),
+                    Style::default().fg(theme.accent.to_ratatui()).bg(filled_bg),
+                ),
+                Span::styled(format!(" {bar_text}{bar_pad}  "), surface_style),
+            ]),
+            ComposerShapeId::Band
+            | ComposerShapeId::Claude
+            | ComposerShapeId::Borderless
+            | ComposerShapeId::Rule
+            | ComposerShapeId::Pi => Line::from(vec![
+                Span::styled(" ".repeat(text_col_offset), text_style),
+                Span::styled(format!("{bar_text}{bar_pad}"), chip_style),
+            ]),
+        };
+        top_lines.push(chip_line);
+    }
+
     // 2. Fixed bottom chrome lines
     let mut bottom_lines: Vec<Line<'static>> = Vec::new();
     match shape {

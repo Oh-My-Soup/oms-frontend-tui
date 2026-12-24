@@ -4,6 +4,7 @@ use crossterm::event::KeyEvent;
 use oms_contracts::{CanonicalMessage, EngineEvent, TurnId};
 
 use crate::{
+    actions::TuiAction,
     app::NoticeLevel,
     composer::ComposerShapeId,
     overlay::{SessionEntry, SettingChange},
@@ -30,6 +31,8 @@ pub enum TerminalInputEvent {
 pub enum WorkerRequest {
     Prompt(String),
     Command(String),
+    /// Typed TUI action (inline `!`/`$` execution, shorthand `.`/`->`, overlay commands, etc.).
+    Action(TuiAction),
     /// The user chose another value for a setting. The runtime applies and saves it, and answers
     /// with an [`InteractiveRuntimeUpdate::Settings`] that names the number of the change. The
     /// interface has already applied its own settings, so those are only saved.

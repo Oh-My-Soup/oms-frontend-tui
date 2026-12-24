@@ -19,6 +19,7 @@
 //! - [`approval`]: Physically separated [`TrustedTuiApprovalChannel`] implementing
 //!   [`oms_sdk::TrustedApprovalChannel`] so unprivileged UI views/extensions cannot forge approvals (`R16`).
 
+pub mod actions;
 pub mod app;
 pub mod approval;
 pub mod composer;
@@ -33,6 +34,10 @@ pub mod theme;
 pub mod tsp;
 pub mod welcome;
 
+pub use actions::{
+    ComposerSubmission, ToolOutputVisibility, TuiAction, parse_composer_submission,
+    resolve_external_editor,
+};
 pub use app::{
     ApprovalModalSelection, ApprovalModalState, DockStatus, NoticeLevel, SlashCommandEffect,
     ThinkingTrace, ToolExecutionView, TranscriptEntry, TuiAppState, TuiLayoutMode, UiChromeConfig,
@@ -44,8 +49,13 @@ pub use approval::{
     UntrustedFrontendUiHandle, UntrustedUiEvent,
 };
 pub use composer::{
-    ComposerEditor, ComposerInputMode, ComposerShapeId, RenderedComposer, composer_border_color,
-    render_composer, render_composer_in_height, render_slash_popup,
+    AtomDocument, AtomKind, AttachmentKind, CharJumpDirection, ComposerAttachment, ComposerEditor,
+    ComposerInputMode, ComposerShapeId, KillDirection, KillRing, LARGE_PASTE_MAX_CHARS,
+    LARGE_PASTE_MAX_LINES, MAX_ATOMS_PER_DOCUMENT, MAX_COMPOSER_ATTACHMENTS, MAX_KILL_ENTRY_BYTES,
+    MAX_KILL_RING_ENTRIES, MAX_UNDO_DEPTH, MAX_UNDO_TOTAL_BYTES, PastedSecretMatch,
+    PendingSecretPaste, PositionedAtom, RenderedComposer, composer_border_color, format_byte_size,
+    redact_detected_secrets, render_composer, render_composer_in_height, render_slash_popup,
+    scan_pasted_secrets,
 };
 pub use overlay::{
     FilterInput, Overlay, SelectionStep, SessionEntry, SessionPicker, SettingChange, SettingsPanel,
