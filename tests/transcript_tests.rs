@@ -1,8 +1,9 @@
 //! What the transcript shows of tool calls and messages, and where it scrolls.
 
 use oms_contracts::{
-    ContentBlock, EffectLifecycleState, EngineEvent, LogicalCallId, ProviderFinishReason, RunId,
-    SessionId, ToolOutcome, ToolOutput, ToolResultBlock, TurnId,
+    BlobRef, ContentBlock, ContentDigest, EffectLifecycleState, EngineEvent, LogicalCallId,
+    ProviderFinishReason, RunId, SessionId, ToolArtifact, ToolOutcome, ToolOutput,
+    ToolProgressUpdate, ToolResultBlock, TurnId,
 };
 use oms_frontend_tui::{
     NoticeLevel, TranscriptEntry, TuiAppState, buffer_to_string, render_oh_my_soup_to_test_buffer,
@@ -313,4 +314,177 @@ fn a_notice_in_the_middle_of_an_answer_does_not_cut_it() {
         kinds,
         ["first", "notice", "second", "notice", "tool", "third"]
     );
+}
+
+#[test]
+fn live_tool_outcomes_and_progress_are_bounded_in_memory() {
+    let mut state = new_state();
+    let call_id = LogicalCallId::new(1);
+
+    // Emit many oversized live progress updates.
+    let big_progress = "p".repeat(16_384);
+    for step in 0..500_usize {
+        state.apply_event(&EngineEvent::ToolProgress(ToolProgressUpdate {
+            logical_call_id: call_id,
+            message: format!("step {step}: {big_progress}"),
+            bytes_processed: Some(step as u64),
+            total_bytes: Some(500),
+        }));
+    }
+
+    // Build deeply nested details_json (120 levels deep with 2,000 scalar entries):
+    // without bounds this expands to >2,100 lines and >480 KiB from a tiny payload.
+    let mut nested = json!(vec!["x"; 2_000]);
+    for _ in 0..120 {
+        nested = json!([nested]);
+    }
+    let big_output = "o".repeat(200_000);
+    let artifacts = (0..500_usize)
+        .map(|index| ToolArtifact {
+            name: format!("artifact-{index}-{}", "a".repeat(512)),
+            media_type: "text/plain".to_owned(),
+            blob_ref: BlobRef::new(format!("blob-{index}")).expect("blob ref"),
+            digest: ContentDigest::sha256_of(b"artifact"),
+            byte_size: 1_024,
+        })
+        .collect();
+
+    finish_tool(
+        &mut state,
+        ToolOutcome::Completed {
+            output: ToolOutput {
+                content_blocks: vec![
+                    ContentBlock::Text { text: big_output },
+                    ContentBlock::Text {
+                        text: "second block".to_owned(),
+                    },
+                ],
+                details_json: json!({ "raw": nested }),
+                is_error: false,
+                artifacts,
+            },
+        },
+    );
+
+    let Some(TranscriptEntry::Tool(view)) = state.transcript.first() else {
+        panic!("expected tool entry");
+    };
+    assert!(
+        view.progress_messages.len() <= 64,
+        "progress_messages unbounded: {}",
+        view.progress_messages.len()
+    );
+    assert!(
+        view.progress_messages
+            .last()
+            .is_some_and(|msg| msg.starts_with("step 499:")),
+        "latest progress message should be retained: {:?}",
+        view.progress_messages.last()
+    );
+    let progress_bytes: usize = view.progress_messages.iter().map(String::len).sum();
+    assert!(
+        progress_bytes <= 64 * 1024,
+        "progress bytes exceeded cap: {progress_bytes}"
+    );
+
+    assert!(
+        view.details_lines.len() <= 1_000,
+        "details_lines unbounded: {}",
+        view.details_lines.len()
+    );
+    assert_eq!(
+        view.details_lines.last().map(String::as_str),
+        Some("… more details are stored but not shown.")
+    );
+    let detail_bytes: usize = view.details_lines.iter().map(String::len).sum();
+    assert!(
+        detail_bytes <= 64 * 1024,
+        "detail bytes exceeded cap: {detail_bytes}"
+    );
+
+    let output_bytes: usize = view.output_text.iter().map(String::len).sum();
+    assert!(
+        output_bytes <= 64 * 1024,
+        "output_text bytes exceeded cap: {output_bytes}"
+    );
+    assert!(
+        view.output_text
+            .first()
+            .is_some_and(|text| text.contains("more bytes are stored but not shown")),
+        "oversized live output_text should note truncation"
+    );
+
+    let artifact_bytes: usize = view.artifacts.iter().map(String::len).sum();
+    assert!(
+        artifact_bytes <= 64 * 1024,
+        "artifact bytes exceeded cap: {artifact_bytes}"
+    );
+    assert!(
+        view.artifacts.len() <= 256,
+        "artifacts count exceeded cap: {}",
+        view.artifacts.len()
+    );
+
+    // Oversized live Failed outcome summary must also be bounded.
+    let mut failed_state = new_state();
+    finish_tool(
+        &mut failed_state,
+        ToolOutcome::Failed {
+            error_code: "E_BIG".to_owned(),
+            message: "m".repeat(200_000),
+            retryable: false,
+        },
+    );
+    let Some(TranscriptEntry::Tool(failed_view)) = failed_state.transcript.first() else {
+        panic!("expected failed tool entry");
+    };
+    let summary = failed_view
+        .terminal_summary
+        .as_deref()
+        .expect("terminal summary");
+    assert!(
+        summary.len() <= 64 * 1024,
+        "terminal_summary exceeded cap: {}",
+        summary.len()
+    );
+    assert!(summary.contains("more bytes are stored but not shown"));
+
+    // Many small content blocks in a single live tool result are also bounded.
+    let mut many_blocks_state = new_state();
+    finish_tool(
+        &mut many_blocks_state,
+        ToolOutcome::Completed {
+            output: ToolOutput {
+                content_blocks: (0..2_000_usize)
+                    .map(|index| ContentBlock::Text {
+                        text: format!("block-{index}"),
+                    })
+                    .collect(),
+                details_json: serde_json::Value::Null,
+                is_error: false,
+                artifacts: Vec::new(),
+            },
+        },
+    );
+    let Some(TranscriptEntry::Tool(many_view)) = many_blocks_state.transcript.first() else {
+        panic!("expected tool entry");
+    };
+    assert!(many_view.output_text.len() <= 1_000);
+    assert!(
+        many_view
+            .output_text
+            .last()
+            .is_some_and(|line| line.contains("more output blocks are stored but not shown")),
+        "{:?}",
+        many_view.output_text.last()
+    );
+
+    // Expanding the tool card (Ctrl+O) renders cleanly and hits the cache on subsequent frames.
+    state.toggle_expanded();
+    let _ = screen(&state, 80, 24);
+    let (hits_before, misses_before) = state.render_cache_stats();
+    let _ = screen(&state, 80, 24);
+    let (hits_after, misses_after) = state.render_cache_stats();
+    assert_eq!(hits_after, hits_before + 1);
+    assert_eq!(misses_after, misses_before);
 }

@@ -10,6 +10,7 @@ mod tsp_projection;
 
 use std::{
     collections::{BTreeMap, HashMap},
+    num::NonZeroU64,
     sync::{
         Mutex,
         atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering},
@@ -22,7 +23,9 @@ use oms_contracts::{
 };
 use ratatui::text::Line;
 
-use self::tool_output::{DetailLimit, apply_tool_outcome};
+use self::tool_output::{
+    MAX_TOOL_NAME_BYTES, OutcomeLimits, apply_tool_outcome, push_tool_progress, shown_text,
+};
 pub use self::{
     hydration::history_tail, slash_execution::SlashCommandEffect,
     tool_output::format_structured_details,
@@ -332,6 +335,21 @@ impl Clone for ApprovalViewport {
     }
 }
 
+/// Cache validation key for a rendered [`TranscriptEntry`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EntryCacheKey {
+    /// Entry was written through [`TuiAppState`] methods and carries an O(1) monotonic generation
+    /// plus a lightweight structural tag that catches direct external mutations to `pub transcript`.
+    Tracked {
+        generation: NonZeroU64,
+        auxiliary: Option<NonZeroU64>,
+        shape: u64,
+    },
+    /// Entry was added directly to `pub transcript` or `pub thinking_traces`; fall back to content
+    /// fingerprinting.
+    Fingerprint(u64),
+}
+
 /// The rendered rows of every [`TranscriptEntry`] that does not change with the time.
 #[derive(Debug, Default)]
 pub(crate) struct TranscriptRenderCacheInner {
@@ -339,7 +357,7 @@ pub(crate) struct TranscriptRenderCacheInner {
     pub theme_fingerprint: u64,
     pub expanded: bool,
     pub show_thinking: bool,
-    pub entries: HashMap<usize, (u64, Vec<Line<'static>>)>,
+    pub entries: HashMap<usize, (EntryCacheKey, Vec<Line<'static>>)>,
     pub hits: u64,
     pub misses: u64,
 }
@@ -369,6 +387,11 @@ pub struct TuiAppState {
     /// Whether somebody listens for a request to cancel the running turn.
     pub(crate) turn_cancel_connected: bool,
     tool_index: BTreeMap<LogicalCallId, usize>,
+    /// Monotonic mutation generation per transcript index for O(1) render-cache checks.
+    transcript_generations: Vec<Option<NonZeroU64>>,
+    next_transcript_generation: u64,
+    /// Monotonic mutation generation per `TurnId` for `thinking_traces`.
+    thinking_generations: BTreeMap<TurnId, NonZeroU64>,
     scroll_bounds: ScrollBounds,
     approval_viewport: ApprovalViewport,
     /// How many approval prompts were shown. Tells apart prompts with the same ID.
@@ -442,9 +465,63 @@ impl TuiAppState {
         self.dock.active_run_id.filter(|_| is_free)
     }
 
+    /// Synchronize generation slots after any external mutation to `pub transcript`.
+    fn sync_transcript_generations(&mut self) {
+        let len = self.transcript.len();
+        if self.transcript_generations.len() > len {
+            self.transcript_generations.truncate(len);
+        } else if self.transcript_generations.len() < len {
+            self.transcript_generations.resize(len, None);
+        }
+    }
+
+    fn next_generation(&mut self) -> NonZeroU64 {
+        let next = self.next_transcript_generation.checked_add(1).unwrap_or(1);
+        self.next_transcript_generation = next;
+        NonZeroU64::new(next).unwrap_or(NonZeroU64::MIN)
+    }
+
+    pub(super) fn push_transcript_entry(&mut self, entry: TranscriptEntry) -> usize {
+        self.sync_transcript_generations();
+        let index = self.transcript.len();
+        let generation = self.next_generation();
+        self.transcript.push(entry);
+        self.transcript_generations.push(Some(generation));
+        index
+    }
+
+    pub(super) fn bump_transcript_generation(&mut self, index: usize) {
+        self.sync_transcript_generations();
+        if index < self.transcript_generations.len() {
+            let generation = self.next_generation();
+            if let Some(slot) = self.transcript_generations.get_mut(index) {
+                *slot = Some(generation);
+            }
+        }
+    }
+
+    pub(super) fn bump_thinking_generation(&mut self, turn_id: TurnId) {
+        let generation = self.next_generation();
+        self.thinking_generations.insert(turn_id, generation);
+    }
+
+    pub(crate) fn truncate_transcript(&mut self, len: usize) {
+        self.transcript.truncate(len);
+        self.transcript_generations.truncate(len);
+        self.tool_index.retain(|_, index| *index < len);
+    }
+
+    pub(crate) fn transcript_entry_generation(&self, index: usize) -> Option<NonZeroU64> {
+        self.transcript_generations.get(index).copied().flatten()
+    }
+
+    pub(crate) fn thinking_trace_generation(&self, turn_id: TurnId) -> Option<NonZeroU64> {
+        self.thinking_generations.get(&turn_id).copied()
+    }
+
     /// Record a user message in the transcript (sanitized of raw control escapes).
     pub fn push_user_message(&mut self, text: impl AsRef<str>) {
-        self.transcript.push(TranscriptEntry::User {
+        self.push_transcript_entry(TranscriptEntry::User {
             text: sanitize_terminal_text(text.as_ref()),
         });
     }
@@ -456,7 +533,7 @@ impl TuiAppState {
         code: impl AsRef<str>,
         message: impl AsRef<str>,
     ) {
-        self.transcript.push(TranscriptEntry::Notice {
+        self.push_transcript_entry(TranscriptEntry::Notice {
             level,
             code: sanitize_terminal_text(code.as_ref()),
             message: sanitize_terminal_text(message.as_ref()),
@@ -474,12 +551,13 @@ impl TuiAppState {
         let entry = self.thinking_traces.entry(turn_id).or_default();
         entry.thinking_text.push_str(&clean);
         entry.tokens = entry.tokens.saturating_add(tokens_delta);
+        self.bump_thinking_generation(turn_id);
 
         let has_turn = self.transcript.iter().any(
             |item| matches!(item, TranscriptEntry::Assistant { turn_id: item_turn, .. } if *item_turn == turn_id),
         );
         if !has_turn {
-            self.transcript.push(TranscriptEntry::Assistant {
+            self.push_transcript_entry(TranscriptEntry::Assistant {
                 turn_id,
                 text: String::new(),
                 completed: false,
@@ -714,24 +792,29 @@ impl TuiAppState {
                 self.dock.active_turn_id = Some(*turn_id);
                 let clean = sanitize_terminal_text(delta);
                 // Notices can come at any time and do not cut an answer in two.
-                let last = self
+                let last_index = self
                     .transcript
-                    .iter_mut()
+                    .iter()
+                    .enumerate()
                     .rev()
-                    .find(|entry| !matches!(entry, TranscriptEntry::Notice { .. }));
-                if let Some(TranscriptEntry::Assistant {
-                    turn_id: existing_turn,
-                    text,
-                    completed,
-                    ..
-                }) = last
-                {
-                    if *existing_turn == *turn_id && !*completed {
-                        text.push_str(&clean);
-                        return;
+                    .find(|(_, entry)| !matches!(entry, TranscriptEntry::Notice { .. }))
+                    .map(|(index, _)| index);
+                if let Some(index) = last_index {
+                    if let Some(TranscriptEntry::Assistant {
+                        turn_id: existing_turn,
+                        text,
+                        completed,
+                        ..
+                    }) = self.transcript.get_mut(index)
+                    {
+                        if *existing_turn == *turn_id && !*completed {
+                            text.push_str(&clean);
+                            self.bump_transcript_generation(index);
+                            return;
+                        }
                     }
                 }
-                self.transcript.push(TranscriptEntry::Assistant {
+                self.push_transcript_entry(TranscriptEntry::Assistant {
                     turn_id: *turn_id,
                     text: clean,
                     completed: false,
@@ -760,57 +843,64 @@ impl TuiAppState {
             } => {
                 self.dock.session_id = Some(*session_id);
                 self.dock.active_turn_id = Some(*turn_id);
-                let clean_name = sanitize_terminal_text(tool_name);
+                let clean_name = shown_text(tool_name, MAX_TOOL_NAME_BYTES);
                 self.dock.status_label = format!("Tool {clean_name}: {state:?}");
                 if let Some(&idx) = self.tool_index.get(logical_call_id) {
                     if let Some(TranscriptEntry::Tool(view)) = self.transcript.get_mut(idx) {
                         view.tool_name = clean_name;
                         view.state = *state;
+                        self.bump_transcript_generation(idx);
                         return;
                     }
                 }
-                let idx = self.transcript.len();
-                self.transcript
-                    .push(TranscriptEntry::Tool(ToolExecutionView {
-                        logical_call_id: *logical_call_id,
-                        tool_name: clean_name,
-                        state: *state,
-                        progress_messages: Vec::new(),
-                        bytes_processed: None,
-                        total_bytes: None,
-                        output_text: Vec::new(),
-                        details_lines: Vec::new(),
-                        artifacts: Vec::new(),
-                        is_error: false,
-                        terminal_summary: None,
-                    }));
+                let idx = self.push_transcript_entry(TranscriptEntry::Tool(ToolExecutionView {
+                    logical_call_id: *logical_call_id,
+                    tool_name: clean_name,
+                    state: *state,
+                    progress_messages: Vec::new(),
+                    bytes_processed: None,
+                    total_bytes: None,
+                    output_text: Vec::new(),
+                    details_lines: Vec::new(),
+                    artifacts: Vec::new(),
+                    is_error: false,
+                    terminal_summary: None,
+                }));
                 self.tool_index.insert(*logical_call_id, idx);
             }
             EngineEvent::ToolProgress(update) => {
-                let clean_msg = sanitize_terminal_text(&update.message);
                 if let Some(&idx) = self.tool_index.get(&update.logical_call_id) {
                     if let Some(TranscriptEntry::Tool(view)) = self.transcript.get_mut(idx) {
-                        view.progress_messages.push(clean_msg);
-                        view.bytes_processed = update.bytes_processed;
-                        view.total_bytes = update.total_bytes;
+                        push_tool_progress(
+                            view,
+                            &update.message,
+                            update.bytes_processed,
+                            update.total_bytes,
+                        );
+                        self.bump_transcript_generation(idx);
                         return;
                     }
                 }
-                let idx = self.transcript.len();
-                self.transcript
-                    .push(TranscriptEntry::Tool(ToolExecutionView {
-                        logical_call_id: update.logical_call_id,
-                        tool_name: "tool".to_owned(),
-                        state: EffectLifecycleState::Dispatched,
-                        progress_messages: vec![clean_msg],
-                        bytes_processed: update.bytes_processed,
-                        total_bytes: update.total_bytes,
-                        output_text: Vec::new(),
-                        details_lines: Vec::new(),
-                        artifacts: Vec::new(),
-                        is_error: false,
-                        terminal_summary: None,
-                    }));
+                let mut view = ToolExecutionView {
+                    logical_call_id: update.logical_call_id,
+                    tool_name: "tool".to_owned(),
+                    state: EffectLifecycleState::Dispatched,
+                    progress_messages: Vec::new(),
+                    bytes_processed: None,
+                    total_bytes: None,
+                    output_text: Vec::new(),
+                    details_lines: Vec::new(),
+                    artifacts: Vec::new(),
+                    is_error: false,
+                    terminal_summary: None,
+                };
+                push_tool_progress(
+                    &mut view,
+                    &update.message,
+                    update.bytes_processed,
+                    update.total_bytes,
+                );
+                let idx = self.push_transcript_entry(TranscriptEntry::Tool(view));
                 self.tool_index.insert(update.logical_call_id, idx);
             }
             EngineEvent::ToolCallFinished {
@@ -820,13 +910,13 @@ impl TuiAppState {
             } => {
                 self.dock.session_id = Some(*session_id);
                 self.dock.active_turn_id = Some(*turn_id);
-                let clean_name = sanitize_terminal_text(&result.tool_name);
-                let idx = if let Some(i) = self.tool_index.get(&result.logical_call_id).copied() {
-                    i
+                let clean_name = shown_text(&result.tool_name, MAX_TOOL_NAME_BYTES);
+                let idx = if let Some(index) = self.tool_index.get(&result.logical_call_id).copied()
+                {
+                    index
                 } else {
-                    let i = self.transcript.len();
-                    self.transcript
-                        .push(TranscriptEntry::Tool(ToolExecutionView {
+                    let index =
+                        self.push_transcript_entry(TranscriptEntry::Tool(ToolExecutionView {
                             logical_call_id: result.logical_call_id,
                             tool_name: clean_name.clone(),
                             state: EffectLifecycleState::Completed,
@@ -839,12 +929,13 @@ impl TuiAppState {
                             is_error: false,
                             terminal_summary: None,
                         }));
-                    self.tool_index.insert(result.logical_call_id, i);
-                    i
+                    self.tool_index.insert(result.logical_call_id, index);
+                    index
                 };
                 if let Some(TranscriptEntry::Tool(view)) = self.transcript.get_mut(idx) {
                     view.tool_name = clean_name;
-                    apply_tool_outcome(view, &result.outcome, DetailLimit::NONE);
+                    apply_tool_outcome(view, &result.outcome, OutcomeLimits::LIVE);
+                    self.bump_transcript_generation(idx);
                 }
             }
             EngineEvent::TurnCompleted {
@@ -881,7 +972,7 @@ impl TuiAppState {
                     NoticeLevel::Error
                 };
                 self.finish_assistant_entries(*turn_id, None);
-                self.transcript.push(TranscriptEntry::Notice {
+                self.push_transcript_entry(TranscriptEntry::Notice {
                     level,
                     code: clean_code,
                     message: clean_msg,
@@ -892,7 +983,7 @@ impl TuiAppState {
                 "Host UI Request".clone_into(&mut self.dock.status_label);
             }
             EngineEvent::Warning { code, message } => {
-                self.transcript.push(TranscriptEntry::Notice {
+                self.push_transcript_entry(TranscriptEntry::Notice {
                     level: NoticeLevel::Warning,
                     code: sanitize_terminal_text(code),
                     message: sanitize_terminal_text(message),
@@ -902,7 +993,7 @@ impl TuiAppState {
                 let clean_code = sanitize_terminal_text(code);
                 let clean_msg = sanitize_terminal_text(message);
                 self.dock.status_label = format!("Error: {clean_code}");
-                self.transcript.push(TranscriptEntry::Notice {
+                self.push_transcript_entry(TranscriptEntry::Notice {
                     level: NoticeLevel::Error,
                     code: clean_code,
                     message: clean_msg,

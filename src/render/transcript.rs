@@ -9,8 +9,8 @@ use ratatui::{
 
 use super::{
     cache::{
-        ensure_cached, fingerprint_assistant, fingerprint_notice, fingerprint_theme,
-        fingerprint_tool, fingerprint_user,
+        cache_key_assistant, cache_key_notice, cache_key_tool, cache_key_user, ensure_cached,
+        fingerprint_theme,
     },
     markdown::render_assistant_markdown,
     tool_card::render_tool_card,
@@ -144,7 +144,8 @@ fn lay_out_sections(
     for (entry_index, entry) in state.transcript.iter().enumerate() {
         match entry {
             TranscriptEntry::User { text } => {
-                ensure_cached(cache, entry_index, fingerprint_user(text), || {
+                let key = cache_key_user(state, entry_index, text);
+                ensure_cached(cache, entry_index, key, || {
                     let mut rendered = render_user_bubble(theme, text, width);
                     rendered.push(Line::from(""));
                     rendered
@@ -171,8 +172,8 @@ fn lay_out_sections(
                     }
                     sections.push(Section::Fresh(pulse));
                 }
-                let fp = fingerprint_assistant(*turn_id, text, visible_thought);
-                ensure_cached(cache, entry_index, fp, || {
+                let key = cache_key_assistant(state, entry_index, *turn_id, text, visible_thought);
+                ensure_cached(cache, entry_index, key, || {
                     let mut rendered = Vec::new();
                     if let Some(thinking) = visible_thought {
                         rendered.extend(render_expanded_thinking(theme, thinking, width));
@@ -193,7 +194,8 @@ fn lay_out_sections(
                 continue;
             }
             TranscriptEntry::Tool(tool) => {
-                ensure_cached(cache, entry_index, fingerprint_tool(tool), || {
+                let key = cache_key_tool(state, entry_index, tool);
+                ensure_cached(cache, entry_index, key, || {
                     let mut card =
                         render_tool_card(theme, tool, expanded, state.chrome.now_ms, width);
                     card.push(Line::from(""));
@@ -205,8 +207,8 @@ fn lay_out_sections(
                 code,
                 message,
             } => {
-                let fp = fingerprint_notice(*level, code, message);
-                ensure_cached(cache, entry_index, fp, || {
+                let key = cache_key_notice(state, entry_index, *level, code, message);
+                ensure_cached(cache, entry_index, key, || {
                     let mut rendered = render_notice_lines(theme, *level, code, message, width);
                     rendered.push(Line::from(""));
                     rendered

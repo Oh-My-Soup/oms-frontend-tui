@@ -480,7 +480,7 @@ impl InteractiveTuiSession {
     fn undo_key(&mut self, before: Option<BeforeKey>) {
         if let Some(before) = before {
             self.state.composer = before.composer;
-            self.state.transcript.truncate(before.transcript_len);
+            self.state.truncate_transcript(before.transcript_len);
             self.state.scroll_offset = before.scroll_offset;
             self.state.restore_overlay(before.overlay);
         }
