@@ -51,9 +51,7 @@ impl TuiAppState {
     /// Remove everything from the transcript.
     pub(super) fn clear_transcript(&mut self) {
         self.transcript.clear();
-        self.transcript_generations.clear();
         self.thinking_traces.clear();
-        self.thinking_generations.clear();
         self.tool_index.clear();
         self.scroll_offset = 0;
         self.scroll_bounds.record(0);
@@ -70,7 +68,7 @@ impl TuiAppState {
             MessageRole::User => {
                 let text = joined_text(&message.content, limit);
                 if !text.trim().is_empty() {
-                    self.push_transcript_entry(TranscriptEntry::User { text });
+                    self.transcript.push(TranscriptEntry::User { text });
                 }
             }
             MessageRole::Assistant | MessageRole::Tool => {
@@ -109,14 +107,13 @@ impl TuiAppState {
             trace.thinking_text.push_str(&thinking);
             let tokens = (thinking.chars().count() as u64).div_ceil(4);
             trace.tokens = trace.tokens.saturating_add(tokens);
-            self.bump_thinking_generation(turn_id);
         }
 
         let text = joined_text(content, limit);
         if text.trim().is_empty() && thinking.trim().is_empty() {
             return;
         }
-        self.push_transcript_entry(TranscriptEntry::Assistant {
+        self.transcript.push(TranscriptEntry::Assistant {
             turn_id,
             text,
             completed: true,
@@ -126,19 +123,21 @@ impl TuiAppState {
 
     /// Show a call. Its result is in a later message.
     fn push_stored_call(&mut self, logical_call_id: LogicalCallId, tool_name: &str, limit: usize) {
-        let index = self.push_transcript_entry(TranscriptEntry::Tool(ToolExecutionView {
-            logical_call_id,
-            tool_name: shown_text(tool_name, limit),
-            state: EffectLifecycleState::OutcomeUnknown,
-            progress_messages: Vec::new(),
-            bytes_processed: None,
-            total_bytes: None,
-            output_text: Vec::new(),
-            details_lines: Vec::new(),
-            artifacts: Vec::new(),
-            is_error: false,
-            terminal_summary: Some("no result was stored".to_owned()),
-        }));
+        let index = self.transcript.len();
+        self.transcript
+            .push(TranscriptEntry::Tool(ToolExecutionView {
+                logical_call_id,
+                tool_name: shown_text(tool_name, limit),
+                state: EffectLifecycleState::OutcomeUnknown,
+                progress_messages: Vec::new(),
+                bytes_processed: None,
+                total_bytes: None,
+                output_text: Vec::new(),
+                details_lines: Vec::new(),
+                artifacts: Vec::new(),
+                is_error: false,
+                terminal_summary: Some("no result was stored".to_owned()),
+            }));
         self.tool_index.insert(logical_call_id, index);
     }
 
@@ -157,7 +156,6 @@ impl TuiAppState {
         };
         if let Some(TranscriptEntry::Tool(view)) = self.transcript.get_mut(index) {
             apply_tool_outcome(view, outcome, OutcomeLimits::for_hydration(limit));
-            self.bump_transcript_generation(index);
         }
     }
 }

@@ -1,6 +1,7 @@
 //! Reactive TUI application state (`TuiAppState`) consuming `oms_contracts::EngineEvent`s
 //! and rendering structured tool details without raw ANSI from tools (RFC-0001 §4.4 Slot 6).
 
+mod events;
 mod hydration;
 mod overlays;
 mod settings_command;
@@ -10,7 +11,6 @@ mod tsp_projection;
 
 use std::{
     collections::{BTreeMap, HashMap},
-    num::NonZeroU64,
     sync::{
         Mutex,
         atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering},
@@ -18,14 +18,11 @@ use std::{
 };
 
 use oms_contracts::{
-    ApprovalRequest, BranchId, EffectLifecycleState, EngineEvent, HostUiRequest, LeaseEpoch,
-    LogicalCallId, ProviderFinishReason, RunId, SessionId, TurnId,
+    ApprovalRequest, BranchId, EffectLifecycleState, HostUiRequest, LeaseEpoch, LogicalCallId,
+    ProviderFinishReason, RunId, SessionId, TurnId,
 };
 use ratatui::text::Line;
 
-use self::tool_output::{
-    MAX_TOOL_NAME_BYTES, OutcomeLimits, apply_tool_outcome, push_tool_progress, shown_text,
-};
 pub use self::{
     hydration::history_tail, slash_execution::SlashCommandEffect,
     tool_output::format_structured_details,
@@ -37,9 +34,6 @@ use crate::{
     theme::{OmsTheme, SymbolPreset, ThinkingEffort},
     tsp::sanitize_terminal_text,
 };
-
-/// Code of the `TurnFailed` event for a turn that the user cancelled.
-const CANCELLED_TURN_CODE: &str = "CANCELLED";
 
 /// What an inline notice in the transcript tells.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -335,21 +329,6 @@ impl Clone for ApprovalViewport {
     }
 }
 
-/// Cache validation key for a rendered [`TranscriptEntry`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum EntryCacheKey {
-    /// Entry was written through [`TuiAppState`] methods and carries an O(1) monotonic generation
-    /// plus a lightweight structural tag that catches direct external mutations to `pub transcript`.
-    Tracked {
-        generation: NonZeroU64,
-        auxiliary: Option<NonZeroU64>,
-        shape: u64,
-    },
-    /// Entry was added directly to `pub transcript` or `pub thinking_traces`; fall back to content
-    /// fingerprinting.
-    Fingerprint(u64),
-}
-
 /// The rendered rows of every [`TranscriptEntry`] that does not change with the time.
 #[derive(Debug, Default)]
 pub(crate) struct TranscriptRenderCacheInner {
@@ -357,7 +336,7 @@ pub(crate) struct TranscriptRenderCacheInner {
     pub theme_fingerprint: u64,
     pub expanded: bool,
     pub show_thinking: bool,
-    pub entries: HashMap<usize, (EntryCacheKey, Vec<Line<'static>>)>,
+    pub entries: HashMap<usize, (u64, Vec<Line<'static>>)>,
     pub hits: u64,
     pub misses: u64,
 }
@@ -387,11 +366,6 @@ pub struct TuiAppState {
     /// Whether somebody listens for a request to cancel the running turn.
     pub(crate) turn_cancel_connected: bool,
     tool_index: BTreeMap<LogicalCallId, usize>,
-    /// Monotonic mutation generation per transcript index for O(1) render-cache checks.
-    transcript_generations: Vec<Option<NonZeroU64>>,
-    next_transcript_generation: u64,
-    /// Monotonic mutation generation per `TurnId` for `thinking_traces`.
-    thinking_generations: BTreeMap<TurnId, NonZeroU64>,
     scroll_bounds: ScrollBounds,
     approval_viewport: ApprovalViewport,
     /// How many approval prompts were shown. Tells apart prompts with the same ID.
@@ -465,63 +439,14 @@ impl TuiAppState {
         self.dock.active_run_id.filter(|_| is_free)
     }
 
-    /// Synchronize generation slots after any external mutation to `pub transcript`.
-    fn sync_transcript_generations(&mut self) {
-        let len = self.transcript.len();
-        if self.transcript_generations.len() > len {
-            self.transcript_generations.truncate(len);
-        } else if self.transcript_generations.len() < len {
-            self.transcript_generations.resize(len, None);
-        }
-    }
-
-    fn next_generation(&mut self) -> NonZeroU64 {
-        let next = self.next_transcript_generation.checked_add(1).unwrap_or(1);
-        self.next_transcript_generation = next;
-        NonZeroU64::new(next).unwrap_or(NonZeroU64::MIN)
-    }
-
-    pub(super) fn push_transcript_entry(&mut self, entry: TranscriptEntry) -> usize {
-        self.sync_transcript_generations();
-        let index = self.transcript.len();
-        let generation = self.next_generation();
-        self.transcript.push(entry);
-        self.transcript_generations.push(Some(generation));
-        index
-    }
-
-    pub(super) fn bump_transcript_generation(&mut self, index: usize) {
-        self.sync_transcript_generations();
-        if index < self.transcript_generations.len() {
-            let generation = self.next_generation();
-            if let Some(slot) = self.transcript_generations.get_mut(index) {
-                *slot = Some(generation);
-            }
-        }
-    }
-
-    pub(super) fn bump_thinking_generation(&mut self, turn_id: TurnId) {
-        let generation = self.next_generation();
-        self.thinking_generations.insert(turn_id, generation);
-    }
-
     pub(crate) fn truncate_transcript(&mut self, len: usize) {
         self.transcript.truncate(len);
-        self.transcript_generations.truncate(len);
         self.tool_index.retain(|_, index| *index < len);
-    }
-
-    pub(crate) fn transcript_entry_generation(&self, index: usize) -> Option<NonZeroU64> {
-        self.transcript_generations.get(index).copied().flatten()
-    }
-
-    pub(crate) fn thinking_trace_generation(&self, turn_id: TurnId) -> Option<NonZeroU64> {
-        self.thinking_generations.get(&turn_id).copied()
     }
 
     /// Record a user message in the transcript (sanitized of raw control escapes).
     pub fn push_user_message(&mut self, text: impl AsRef<str>) {
-        self.push_transcript_entry(TranscriptEntry::User {
+        self.transcript.push(TranscriptEntry::User {
             text: sanitize_terminal_text(text.as_ref()),
         });
     }
@@ -533,7 +458,7 @@ impl TuiAppState {
         code: impl AsRef<str>,
         message: impl AsRef<str>,
     ) {
-        self.push_transcript_entry(TranscriptEntry::Notice {
+        self.transcript.push(TranscriptEntry::Notice {
             level,
             code: sanitize_terminal_text(code.as_ref()),
             message: sanitize_terminal_text(message.as_ref()),
@@ -551,13 +476,12 @@ impl TuiAppState {
         let entry = self.thinking_traces.entry(turn_id).or_default();
         entry.thinking_text.push_str(&clean);
         entry.tokens = entry.tokens.saturating_add(tokens_delta);
-        self.bump_thinking_generation(turn_id);
 
         let has_turn = self.transcript.iter().any(
             |item| matches!(item, TranscriptEntry::Assistant { turn_id: item_turn, .. } if *item_turn == turn_id),
         );
         if !has_turn {
-            self.push_transcript_entry(TranscriptEntry::Assistant {
+            self.transcript.push(TranscriptEntry::Assistant {
                 turn_id,
                 text: String::new(),
                 completed: false,
@@ -731,274 +655,6 @@ impl TuiAppState {
             true
         } else {
             false
-        }
-    }
-
-    /// The run has ended with `last_turn`. A run has one turn for each answer of the model, and only
-    /// the last one is named in the event.
-    fn finish_assistant_entries(
-        &mut self,
-        last_turn: TurnId,
-        mut reason: Option<ProviderFinishReason>,
-    ) {
-        for entry in self.transcript.iter_mut().rev() {
-            if let TranscriptEntry::Assistant {
-                turn_id,
-                completed,
-                finish_reason,
-                ..
-            } = entry
-            {
-                *completed = true;
-                if *turn_id == last_turn && reason.is_some() {
-                    *finish_reason = reason.take();
-                }
-            }
-        }
-    }
-
-    /// Apply a single [`EngineEvent`] from the OMS runtime to the reactive TUI state.
-    pub fn apply_event(&mut self, event: &EngineEvent) {
-        match event {
-            EngineEvent::SessionReady {
-                session_id,
-                branch_id,
-                lease_epoch,
-            } => {
-                self.dock.session_id = Some(*session_id);
-                self.dock.branch_id = Some(*branch_id);
-                self.dock.lease_epoch = Some(*lease_epoch);
-                "Ready".clone_into(&mut self.dock.status_label);
-            }
-            EngineEvent::TurnStarted {
-                session_id,
-                run_id,
-                turn_id,
-            } => {
-                self.dock.session_id = Some(*session_id);
-                self.dock.active_run_id = Some(*run_id);
-                self.dock.active_turn_id = Some(*turn_id);
-                self.dock.status_label = format!("Streaming ({turn_id})");
-                if self.is_oh_my_soup_mode() && self.chrome.turn_started_at_ms.is_none() {
-                    self.chrome.turn_started_at_ms = Some(self.chrome.now_ms);
-                }
-            }
-            EngineEvent::AssistantTextDelta {
-                session_id,
-                turn_id,
-                delta,
-            } => {
-                self.dock.session_id = Some(*session_id);
-                self.dock.active_turn_id = Some(*turn_id);
-                let clean = sanitize_terminal_text(delta);
-                // Notices can come at any time and do not cut an answer in two.
-                let last_index = self
-                    .transcript
-                    .iter()
-                    .enumerate()
-                    .rev()
-                    .find(|(_, entry)| !matches!(entry, TranscriptEntry::Notice { .. }))
-                    .map(|(index, _)| index);
-                if let Some(index) = last_index {
-                    if let Some(TranscriptEntry::Assistant {
-                        turn_id: existing_turn,
-                        text,
-                        completed,
-                        ..
-                    }) = self.transcript.get_mut(index)
-                    {
-                        if *existing_turn == *turn_id && !*completed {
-                            text.push_str(&clean);
-                            self.bump_transcript_generation(index);
-                            return;
-                        }
-                    }
-                }
-                self.push_transcript_entry(TranscriptEntry::Assistant {
-                    turn_id: *turn_id,
-                    text: clean,
-                    completed: false,
-                    finish_reason: None,
-                });
-            }
-            EngineEvent::AssistantReasoningDelta {
-                session_id,
-                run_id,
-                turn_id,
-                delta,
-            } => {
-                self.dock.session_id = Some(*session_id);
-                self.dock.active_run_id = Some(*run_id);
-                self.dock.active_turn_id = Some(*turn_id);
-                let est_tokens = ((delta.chars().count() as u64).saturating_add(3) / 4)
-                    .max(u64::from(!delta.is_empty()));
-                self.push_assistant_thinking(*turn_id, delta, est_tokens);
-            }
-            EngineEvent::ToolCallStatus {
-                session_id,
-                turn_id,
-                logical_call_id,
-                tool_name,
-                state,
-            } => {
-                self.dock.session_id = Some(*session_id);
-                self.dock.active_turn_id = Some(*turn_id);
-                let clean_name = shown_text(tool_name, MAX_TOOL_NAME_BYTES);
-                self.dock.status_label = format!("Tool {clean_name}: {state:?}");
-                if let Some(&idx) = self.tool_index.get(logical_call_id) {
-                    if let Some(TranscriptEntry::Tool(view)) = self.transcript.get_mut(idx) {
-                        view.tool_name = clean_name;
-                        view.state = *state;
-                        self.bump_transcript_generation(idx);
-                        return;
-                    }
-                }
-                let idx = self.push_transcript_entry(TranscriptEntry::Tool(ToolExecutionView {
-                    logical_call_id: *logical_call_id,
-                    tool_name: clean_name,
-                    state: *state,
-                    progress_messages: Vec::new(),
-                    bytes_processed: None,
-                    total_bytes: None,
-                    output_text: Vec::new(),
-                    details_lines: Vec::new(),
-                    artifacts: Vec::new(),
-                    is_error: false,
-                    terminal_summary: None,
-                }));
-                self.tool_index.insert(*logical_call_id, idx);
-            }
-            EngineEvent::ToolProgress(update) => {
-                if let Some(&idx) = self.tool_index.get(&update.logical_call_id) {
-                    if let Some(TranscriptEntry::Tool(view)) = self.transcript.get_mut(idx) {
-                        push_tool_progress(
-                            view,
-                            &update.message,
-                            update.bytes_processed,
-                            update.total_bytes,
-                        );
-                        self.bump_transcript_generation(idx);
-                        return;
-                    }
-                }
-                let mut view = ToolExecutionView {
-                    logical_call_id: update.logical_call_id,
-                    tool_name: "tool".to_owned(),
-                    state: EffectLifecycleState::Dispatched,
-                    progress_messages: Vec::new(),
-                    bytes_processed: None,
-                    total_bytes: None,
-                    output_text: Vec::new(),
-                    details_lines: Vec::new(),
-                    artifacts: Vec::new(),
-                    is_error: false,
-                    terminal_summary: None,
-                };
-                push_tool_progress(
-                    &mut view,
-                    &update.message,
-                    update.bytes_processed,
-                    update.total_bytes,
-                );
-                let idx = self.push_transcript_entry(TranscriptEntry::Tool(view));
-                self.tool_index.insert(update.logical_call_id, idx);
-            }
-            EngineEvent::ToolCallFinished {
-                session_id,
-                turn_id,
-                result,
-            } => {
-                self.dock.session_id = Some(*session_id);
-                self.dock.active_turn_id = Some(*turn_id);
-                let clean_name = shown_text(&result.tool_name, MAX_TOOL_NAME_BYTES);
-                let idx = if let Some(index) = self.tool_index.get(&result.logical_call_id).copied()
-                {
-                    index
-                } else {
-                    let index =
-                        self.push_transcript_entry(TranscriptEntry::Tool(ToolExecutionView {
-                            logical_call_id: result.logical_call_id,
-                            tool_name: clean_name.clone(),
-                            state: EffectLifecycleState::Completed,
-                            progress_messages: Vec::new(),
-                            bytes_processed: None,
-                            total_bytes: None,
-                            output_text: Vec::new(),
-                            details_lines: Vec::new(),
-                            artifacts: Vec::new(),
-                            is_error: false,
-                            terminal_summary: None,
-                        }));
-                    self.tool_index.insert(result.logical_call_id, index);
-                    index
-                };
-                if let Some(TranscriptEntry::Tool(view)) = self.transcript.get_mut(idx) {
-                    view.tool_name = clean_name;
-                    apply_tool_outcome(view, &result.outcome, OutcomeLimits::LIVE);
-                    self.bump_transcript_generation(idx);
-                }
-            }
-            EngineEvent::TurnCompleted {
-                session_id,
-                run_id,
-                turn_id,
-                finish_reason,
-            } => {
-                self.dock.session_id = Some(*session_id);
-                self.dock.active_run_id = Some(*run_id);
-                self.dock.active_turn_id = None;
-                self.chrome.turn_started_at_ms = None;
-                self.dock.status_label = format!("Completed ({finish_reason:?})");
-                self.finish_assistant_entries(*turn_id, Some(*finish_reason));
-            }
-            EngineEvent::TurnFailed {
-                session_id,
-                run_id: _,
-                turn_id,
-                code,
-                message,
-            } => {
-                self.dock.session_id = Some(*session_id);
-                self.dock.active_run_id = None;
-                self.dock.active_turn_id = None;
-                self.chrome.turn_started_at_ms = None;
-                let clean_code = sanitize_terminal_text(code);
-                let clean_msg = sanitize_terminal_text(message);
-                let level = if code == CANCELLED_TURN_CODE {
-                    "Cancelled".clone_into(&mut self.dock.status_label);
-                    NoticeLevel::Warning
-                } else {
-                    self.dock.status_label = format!("Failed: {clean_code}");
-                    NoticeLevel::Error
-                };
-                self.finish_assistant_entries(*turn_id, None);
-                self.push_transcript_entry(TranscriptEntry::Notice {
-                    level,
-                    code: clean_code,
-                    message: clean_msg,
-                });
-            }
-            EngineEvent::HostUiRequested(req) => {
-                self.dock.pending_host_ui = Some(req.clone());
-                "Host UI Request".clone_into(&mut self.dock.status_label);
-            }
-            EngineEvent::Warning { code, message } => {
-                self.push_transcript_entry(TranscriptEntry::Notice {
-                    level: NoticeLevel::Warning,
-                    code: sanitize_terminal_text(code),
-                    message: sanitize_terminal_text(message),
-                });
-            }
-            EngineEvent::Error { code, message } => {
-                let clean_code = sanitize_terminal_text(code);
-                let clean_msg = sanitize_terminal_text(message);
-                self.dock.status_label = format!("Error: {clean_code}");
-                self.push_transcript_entry(TranscriptEntry::Notice {
-                    level: NoticeLevel::Error,
-                    code: clean_code,
-                    message: clean_msg,
-                });
-            }
         }
     }
 }
