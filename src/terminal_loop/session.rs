@@ -1058,7 +1058,8 @@ mod tests {
         }
     }
 
-    /// The repeat delay of the system can be longer than the wait.
+    /// The repeat delay of the system can be longer than the wait. For `Enter`, only the Windows
+    /// console leads to such a marked repeat.
     #[tokio::test]
     async fn a_held_key_does_not_answer_the_next_prompt() {
         for code in [KeyCode::Enter, KeyCode::Char('y'), KeyCode::Char('n')] {
@@ -1205,16 +1206,43 @@ mod tests {
             let esc = KeyCode::Esc;
             session.receive(press(esc), at(1_000)).await.unwrap();
             assert_eq!(session.open_question(), None, "closed");
-            for (millis, event) in [
-                (1_100, press(esc)),
-                (1_799, press(esc)),
-                (4_000, repeat(esc)),
-            ] {
+            // The key is held down. Not every terminal marks that.
+            let unmarked = (1_660..4_000)
+                .step_by(30)
+                .map(|millis| (millis, press(esc)));
+            for (millis, event) in unmarked.chain([(4_000, repeat(esc))]) {
                 session.receive(event, at(millis)).await.unwrap();
                 assert_eq!(*cancel_rx.borrow(), None, "{millis} ms");
             }
-            session.receive(press(esc), at(5_000)).await.unwrap();
+            session.receive(press(esc), at(4_200)).await.unwrap();
             assert_eq!(*cancel_rx.borrow(), Some(RunId::new(3)));
+        }
+    }
+
+    /// The user denies a request and wants to stop the turn too.
+    #[tokio::test]
+    async fn repeated_presses_of_esc_cancel_the_turn_after_the_wait() {
+        let start = Instant::now();
+        let at = |millis| start + Duration::from_millis(millis);
+        let (cancel_tx, cancel_rx) = watch::channel(None);
+        let (session, _channel) = new_session(4);
+        let mut session = session.with_turn_cancel_tx(cancel_tx);
+        session.state.apply_event(&EngineEvent::TurnStarted {
+            session_id: SessionId::initial(),
+            run_id: RunId::new(3),
+            turn_id: TurnId::initial(),
+        });
+        session.state.show_approval_modal(approval_request());
+        session.frame_drawn(SCREEN, at(0));
+        for (millis, cancelled) in [
+            (1_000, None),
+            (1_300, None),
+            (1_600, None),
+            (1_900, Some(RunId::new(3))),
+        ] {
+            let esc = press(KeyCode::Esc);
+            session.receive(esc, at(millis)).await.unwrap();
+            assert_eq!(*cancel_rx.borrow(), cancelled, "{millis} ms");
         }
     }
 

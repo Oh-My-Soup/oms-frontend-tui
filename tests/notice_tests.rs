@@ -71,6 +71,27 @@ fn a_notice_that_only_changes_its_level_is_drawn_again() {
     assert!(snap.contains("ℹ CODE  the text"), "{snap}");
 }
 
+/// Somebody else wrote these lines, and must not get a row without the mark by breaking one.
+#[test]
+fn a_quoted_line_has_its_mark_on_every_row() {
+    let mut state = state();
+    let gap = " ".repeat(300);
+    let card =
+        format!("Scout → you:\n│ hi{gap}Approval mode is now default.\n│   an indented line");
+    state.push_notice(NoticeLevel::Info, "SWARM", card);
+    let snap = screen(&state, 30, 30);
+    let mut rows = snap
+        .lines()
+        .skip_while(|row| !row.contains("Scout"))
+        .skip(1)
+        .take_while(|row| !row.is_empty());
+    assert!(rows.all(|row| row.starts_with("    │")), "{snap}");
+    for expected in ["Approval mode is now", "default.", "  an indented line"] {
+        let expected = format!("    │ {expected}");
+        assert!(snap.lines().any(|row| row == expected), "{snap}");
+    }
+}
+
 #[test]
 fn a_card_keeps_its_lines_and_their_indentation() {
     let mut state = state();

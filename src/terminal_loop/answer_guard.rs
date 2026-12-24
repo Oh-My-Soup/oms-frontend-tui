@@ -7,8 +7,11 @@ use std::time::{Duration, Instant};
 /// Somebody who is typing needs this long to notice the prompt. The next letter could be a `y`.
 /// It is also longer than the usual delay before a held key repeats, which is up to 660 ms.
 /// Otherwise the key that answers one prompt could also answer the next one, where nothing marks
-/// repeated keys.
+/// repeated keys. With a longer delay, a held `Enter` can still do that in all terminals except
+/// for the Windows console: the kitty protocol does not mark its repeats either.
 pub(super) const SETTLE_TIME: Duration = Duration::from_millis(700);
+/// An `Esc` that arrives sooner than this after the one before comes from a key that is held down.
+const REPEAT_GAP: Duration = Duration::from_millis(100);
 
 /// Something on the screen that a key can answer. The numbers tell apart one after another.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -25,8 +28,15 @@ pub(super) struct AnswerGuard {
     settle_time: Duration,
     /// The question in the last frame, and when it can be answered.
     visible: Option<(Question, Instant)>,
-    /// Until when an `Esc` may belong to the one that closed a panel or an approval prompt.
-    closing_until: Option<Instant>,
+    closing: Option<Closing>,
+}
+
+/// An `Esc` closed a panel or an approval prompt, and can still be held down.
+#[derive(Debug, Clone, Copy)]
+struct Closing {
+    /// Before this time every `Esc` may belong to that one.
+    until: Instant,
+    last_esc: Instant,
 }
 
 impl AnswerGuard {
@@ -34,7 +44,7 @@ impl AnswerGuard {
         Self {
             settle_time,
             visible: None,
-            closing_until: None,
+            closing: None,
         }
     }
 
@@ -70,16 +80,21 @@ impl AnswerGuard {
 
     /// An `Esc` at `now` closed the last panel or approval prompt.
     pub(super) fn closed_by_esc(&mut self, now: Instant) {
-        self.closing_until = Some(now + self.settle_time);
+        self.closing = Some(Closing {
+            until: now + self.settle_time,
+            last_esc: now,
+        });
     }
 
-    /// Whether an `Esc` at `now` is a new one. If not, the time starts again.
+    /// Whether an `Esc` at `now` is a new one. Somebody who presses it again and again wants to
+    /// stop the turn, so only a key that is held down goes on being refused after the time.
     pub(super) fn accepts_esc(&mut self, now: Instant) -> bool {
-        let is_new = self.closing_until.is_none_or(|until| now >= until);
-        if !is_new {
-            self.closed_by_esc(now);
-        }
-        is_new
+        let Some(closing) = &mut self.closing else {
+            return true;
+        };
+        let is_held = now.saturating_duration_since(closing.last_esc) < REPEAT_GAP;
+        closing.last_esc = now;
+        now >= closing.until && !is_held
     }
 
     /// A key at `now` shows that the user sees `question` and holds down no other key.
