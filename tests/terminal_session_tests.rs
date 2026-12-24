@@ -1221,6 +1221,59 @@ fn a_draft_leaves_only_deliberate_keys_for_the_approval_prompt() {
 }
 
 #[test]
+fn modified_enter_and_alt_navigation_do_not_drive_approval_prompt() {
+    for draft in ["", "draft line"] {
+        let mut state = approval_state("command: rm -rf build");
+        state.composer.set_text(draft);
+        let before = state.approval_modal.clone();
+
+        for modifiers in [
+            KeyModifiers::SHIFT,
+            KeyModifiers::ALT,
+            KeyModifiers::CONTROL,
+            KeyModifiers::SHIFT | KeyModifiers::ALT,
+            KeyModifiers::SUPER,
+        ] {
+            let key = key_with(KeyCode::Enter, modifiers, KeyEventKind::Press);
+            assert_eq!(
+                dispatch_terminal_key(&mut state, key),
+                KeyDispatchOutcome::None,
+                "draft={draft:?} modifiers={modifiers:?}"
+            );
+            assert_eq!(
+                state.approval_modal, before,
+                "modified Enter must not alter or resolve approval modal"
+            );
+        }
+
+        for letter in ['j', 'k'] {
+            let key = key_with(
+                KeyCode::Char(letter),
+                KeyModifiers::ALT,
+                KeyEventKind::Press,
+            );
+            assert_eq!(
+                dispatch_terminal_key(&mut state, key),
+                KeyDispatchOutcome::None,
+                "draft={draft:?} alt+{letter}"
+            );
+            assert_eq!(
+                state.approval_modal, before,
+                "Alt+{letter} must not move approval selection"
+            );
+        }
+
+        assert!(matches!(
+            dispatch_terminal_key(&mut state, press(KeyCode::Enter)),
+            KeyDispatchOutcome::TrustedApproval {
+                choice: ApprovalChoice::ApproveOnce,
+                ..
+            }
+        ));
+    }
+}
+
+#[test]
 fn hidden_text_is_reported_at_every_terminal_height() {
     let state = approval_state(&thirty_line_summary());
     for height in 1..=24 {

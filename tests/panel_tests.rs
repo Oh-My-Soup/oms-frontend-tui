@@ -716,6 +716,52 @@ async fn a_change_that_cannot_be_delivered_is_taken_back() {
     assert_eq!(harness.session.state.composer.text(), "/resume");
 }
 
+#[tokio::test]
+async fn modified_enter_does_not_accept_in_open_panel() {
+    let modified_enters = [
+        KeyModifiers::SHIFT,
+        KeyModifiers::ALT,
+        KeyModifiers::CONTROL,
+    ]
+    .map(|modifiers| KeyEvent::new(KeyCode::Enter, modifiers));
+
+    let mut settings_harness = Harness::new(8);
+    settings_harness.update(InteractiveRuntimeUpdate::Settings(snapshot(
+        "default", "off", 0,
+    )));
+    settings_harness.run("/settings").await;
+    settings_harness.press(modified_enters).await;
+    assert_eq!(
+        settings_harness.requests(),
+        [],
+        "modified Enter must not step settings"
+    );
+    settings_harness.press([press(KeyCode::Enter)]).await;
+    assert_eq!(
+        settings_harness.requests(),
+        [change(SettingKey::ApprovalMode, 1, "prompt-all")]
+    );
+
+    let mut sessions_harness = Harness::new(8);
+    sessions_harness.run("/resume").await;
+    sessions_harness.requests();
+    sessions_harness.update(InteractiveRuntimeUpdate::Sessions {
+        sessions: vec![entry(12, "Lexer")],
+        has_more: false,
+    });
+    sessions_harness.press(modified_enters).await;
+    assert!(
+        sessions_harness.session.state.overlay().is_some(),
+        "modified Enter must not resume a session"
+    );
+    assert_eq!(sessions_harness.requests(), []);
+    sessions_harness.press([press(KeyCode::Enter)]).await;
+    assert_eq!(
+        sessions_harness.requests(),
+        [WorkerRequest::Command("/resume 12".to_owned())]
+    );
+}
+
 // ============================================================================
 // Session picker
 // ============================================================================

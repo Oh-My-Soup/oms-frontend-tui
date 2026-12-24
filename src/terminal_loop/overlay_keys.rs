@@ -39,7 +39,7 @@ fn panel_key(overlay: &Overlay, key: KeyEvent) -> Option<PanelKey> {
         KeyCode::PageDown => PanelKey::Select(SelectionStep::NextPage),
         KeyCode::Home => PanelKey::Select(SelectionStep::First),
         KeyCode::End => PanelKey::Select(SelectionStep::Last),
-        KeyCode::Enter => PanelKey::Accept,
+        KeyCode::Enter if key.modifiers.is_empty() => PanelKey::Accept,
         KeyCode::Char('m' | 'M') if ctrl && !alt => PanelKey::Accept,
         KeyCode::Left if settings.is_some() => PanelKey::ChangeValue(ValueStep::Previous),
         KeyCode::Right if settings.is_some() => PanelKey::ChangeValue(ValueStep::Next),
