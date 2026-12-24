@@ -396,14 +396,23 @@ fn render_notice_lines(
     out
 }
 
-/// Wrap a line and keep its indentation on every row, for lists and trees.
+/// In front of a line that somebody else has written.
+const QUOTE_MARK: &str = "│ ";
+
+/// Wrap a line and keep its indentation on every row, for lists and trees. A quoted line keeps its
+/// mark on every row, so that no part of it looks like a text of the program.
 fn wrap_indented(line: &str, max_cols: usize) -> Vec<String> {
+    let (mark, line) = match line.strip_prefix(QUOTE_MARK) {
+        Some(rest) => (QUOTE_MARK, rest),
+        None => ("", line),
+    };
+    let max_cols = max_cols.saturating_sub(display_width(mark)).max(1);
     let text = line.trim_start_matches(' ');
     let indent_cols = (line.len() - text.len()).min(max_cols / 2);
     let budget = max_cols - indent_cols;
     let indent = " ".repeat(indent_cols);
     wrap_soft_words(text, budget, budget)
         .into_iter()
-        .map(|row| format!("{indent}{row}"))
+        .map(|row| format!("{mark}{indent}{row}"))
         .collect()
 }

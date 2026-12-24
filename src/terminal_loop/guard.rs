@@ -25,7 +25,8 @@ pub struct TerminalGuard {
 impl TerminalGuard {
     /// Enter raw mode, switch `stdout` to the alternate screen buffer, enable bracketed paste,
     /// and ask for unambiguous keys and marked repeats when the terminal advertises keyboard
-    /// enhancement.
+    /// enhancement. `Enter`, `Tab` and `Backspace` stay as they were in that protocol, so their
+    /// repeats look like new presses.
     #[expect(
         clippy::let_underscore_must_use,
         reason = "best-effort cleanup; the original setup error is the one returned"
