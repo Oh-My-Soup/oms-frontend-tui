@@ -25,6 +25,7 @@ use super::{
     input_pump::pump_terminal_input,
     keys::{KeyDispatchOutcome, dispatch_terminal_key_inner},
     messages::{InteractiveRuntimeUpdate, TerminalInputEvent, WorkerRequest},
+    mouse::{MouseDispatchOutcome, TranscriptMouseController},
     overlay_keys::{PanelEffect, effect_on_overlay, type_into_filter},
 };
 use crate::{
@@ -33,7 +34,7 @@ use crate::{
     approval::{ApprovalChannelError, TrustedApprovalDriver, UntrustedFrontendUiHandle},
     composer::{ComposerEditor, PendingSecretPaste, scan_pasted_secrets},
     overlay::{Overlay, SettingChange},
-    render::{reduce_to_256_colors, render_oh_my_soup_frame},
+    render::{reduce_to_256_colors, render_oh_my_soup_frame_with_metrics},
     settings::SettingKey,
     tsp::sanitize_terminal_text,
 };
@@ -78,6 +79,8 @@ pub struct InteractiveTuiSession {
     /// Whether the terminal knows only 256 colors.
     reduced_colors: bool,
     pub(super) answer_guard: AnswerGuard,
+    /// Mouse controller for wheel velocity, drag/click selection, copy-on-select, and scrollbar.
+    pub mouse: TranscriptMouseController,
 }
 
 /// What a key can change before it turns out that its request cannot be delivered.
@@ -118,7 +121,14 @@ impl InteractiveTuiSession {
             frame_interval: Duration::from_millis(16), // ~60 FPS
             reduced_colors: false,
             answer_guard: AnswerGuard::new(SETTLE_TIME),
+            mouse: TranscriptMouseController::new(),
         }
+    }
+
+    /// Enable or disable optional terminal mouse capture (wheel scroll, selection, scrollbar).
+    pub fn with_mouse_capture(mut self, enabled: bool) -> Self {
+        self.state.chrome.mouse_capture = enabled;
+        self
     }
 
     /// Attach an [`UntrustedFrontendUiHandle`] for routing `HostUiResponse` replies cleanly
@@ -242,7 +252,15 @@ impl InteractiveTuiSession {
                 self.handle_paste(&text);
                 Ok(false)
             }
-            TerminalInputEvent::Mouse(_) => Ok(false),
+            TerminalInputEvent::Mouse(mouse) => {
+                let now = self.state.chrome.now_ms;
+                if let MouseDispatchOutcome::CopySelection(selected) =
+                    self.mouse.handle_mouse_event(&mut self.state, mouse, now)
+                {
+                    self.copy_text(selected);
+                }
+                Ok(false)
+            }
             TerminalInputEvent::Resize(cols, rows) => {
                 self.state.clamp_scroll_to_last_layout();
                 if let Some(Overlay::PtyConsole(pty)) = self.state.overlay_mut() {
@@ -370,15 +388,7 @@ impl InteractiveTuiSession {
                 Ok(false)
             }
             KeyDispatchOutcome::Copy(text) => {
-                let undelivered = match &self.clipboard_tx {
-                    Some(tx) => tx.try_send(text).err().map(|error| match error {
-                        TrySendError::Full(text) | TrySendError::Closed(text) => text,
-                    }),
-                    None => Some(text),
-                };
-                if let Some(text) = undelivered {
-                    self.copy_via_terminal(&text);
-                }
+                self.copy_text(text);
                 Ok(false)
             }
             KeyDispatchOutcome::TrustedApproval {
@@ -398,6 +408,18 @@ impl InteractiveTuiSession {
                 }
                 Ok(false)
             }
+        }
+    }
+
+    fn copy_text(&mut self, text: String) {
+        let undelivered = match &self.clipboard_tx {
+            Some(tx) => tx.try_send(text).err().map(|error| match error {
+                TrySendError::Full(text) | TrySendError::Closed(text) => text,
+            }),
+            None => Some(text),
+        };
+        if let Some(text) = undelivered {
+            self.copy_via_terminal(&text);
         }
     }
 
@@ -491,7 +513,7 @@ impl InteractiveTuiSession {
     pub async fn run_terminal(&mut self) -> Result<(), InteractiveSessionError> {
         self.reduced_colors = env_lacks_true_color();
         self.terminal_clipboard = Some(clipboard::write_to_terminal);
-        let mut guard = TerminalGuard::enter()?;
+        let mut guard = TerminalGuard::enter_with_mouse(self.state.chrome.mouse_capture)?;
         let backend = CrosstermBackend::new(io::stdout());
         let mut terminal: Terminal<CrosstermBackend<Stdout>> = Terminal::new(backend)?;
         terminal.clear()?;
@@ -548,7 +570,14 @@ impl InteractiveTuiSession {
         loop {
             let now = wall_clock_ms();
             self.drain_pending_updates(now);
-            let area = terminal.draw(|frame| self.render_frame(frame))?.area;
+            let mut metrics = crate::render::FrameLayoutMetrics::default();
+            let area = terminal
+                .draw(|frame| {
+                    metrics = self.render_frame(frame);
+                })?
+                .area;
+            self.mouse
+                .record_viewport(metrics.transcript_rect, metrics.visible_transcript_rows);
             self.state.clamp_scroll_to_last_layout();
             self.frame_drawn(area, Instant::now());
 
@@ -568,11 +597,13 @@ impl InteractiveTuiSession {
         }
     }
 
-    fn render_frame(&self, frame: &mut Frame<'_>) {
-        render_oh_my_soup_frame(frame, &self.state);
+    fn render_frame(&self, frame: &mut Frame<'_>) -> crate::render::FrameLayoutMetrics {
+        let metrics =
+            render_oh_my_soup_frame_with_metrics(frame, &self.state, self.mouse.selection());
         if self.reduced_colors {
             reduce_to_256_colors(frame.buffer_mut());
         }
+        metrics
     }
 
     async fn event_loop(

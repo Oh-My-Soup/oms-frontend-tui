@@ -70,13 +70,16 @@ fn push_line(text: &mut String, label: &str, content: &str) {
 pub(crate) const HOTKEYS_TEXT: &str = "\
 Keys, by where they work.
 Send       Enter, Ctrl+M · new line: Ctrl+J, Alt+Enter, Shift+Enter
-Edit       Ctrl+A start · Ctrl+E end · Ctrl+W word · Ctrl+K to end · Ctrl+U all
-History    Up, Down
-View       PageUp, PageDown scroll · Ctrl+O full output
-Effort     Shift+Tab next level
-Turn       Esc cancel (with an empty draft) · Ctrl+C, Ctrl+Q quit
-Commands   Up, Down choose · Tab complete · Enter run · Esc close
-Sessions   Up, Down, Ctrl+P, Ctrl+N choose · Enter resume · Esc close
+Edit       Ctrl+A/E line · Alt+B/F word · Ctrl+W/Alt+D del word · Ctrl+U/K kill
+Ring/Undo  Ctrl+Y yank · Alt+Y yank-pop · Ctrl+- undo · Ctrl+^ redo · Ctrl+] jump
+External   Ctrl+G $EDITOR · Ctrl+Shift+V raw paste · Ctrl+R history search
+History    Up, Down (vertical inside multi-line draft first) · Ctrl+R search
+View       PageUp/Down · Alt+PgUp/Dn fast · Ctrl+O full · Ctrl+Shift+O tools
+Thinking   Shift+Tab effort · Ctrl+T thinking toggle · Alt+P/M models · Alt+A hub
+Tools/UI   Alt+/ search · Alt+O link hints · Alt+L redraw · Alt+H hide ask · F5 retry
+Turn       Esc cancel · Esc Esc rewind · Ctrl+C clear/exit · Ctrl+D EOF · Ctrl+Z
+Commands   Up, Down choose · Tab complete/scope · Enter run · Esc close
+Sessions   Up, Down choose · Tab folder/all · Ctrl+S pin · Del delete · Enter resume
 Settings   Up, Down choose · Left, Right, Enter, Space change · Esc close
 Approvals  Y, S allow · N, Esc deny · Up, Down, Enter choose · Page keys";
 

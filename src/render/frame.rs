@@ -1,6 +1,12 @@
 //! Layout and painting of a whole frame.
 
-use ratatui::{Frame, buffer::Buffer, layout::Rect, style::Style, text::Line};
+use ratatui::{
+    Frame,
+    buffer::Buffer,
+    layout::Rect,
+    style::{Modifier, Style},
+    text::Line,
+};
 
 use super::{
     approval_dialog::render_dock_approval_dialog,
@@ -17,9 +23,17 @@ use crate::{
         RenderedComposer, composer_border_color, render_completion_popup, render_composer_in_height,
     },
     status_bar::StatusBarInput,
+    terminal_loop::{ScrollbarGeometry, TranscriptSelection},
     theme::OmsTheme,
     tsp::sanitize_terminal_text,
 };
+
+/// Layout metrics captured while painting a frame, used by [`crate::TranscriptMouseController`].
+#[derive(Debug, Clone, Default)]
+pub struct FrameLayoutMetrics {
+    pub transcript_rect: Rect,
+    pub visible_transcript_rows: Vec<String>,
+}
 
 /// Rows the approval dialog may take even when that hides the composer.
 const APPROVAL_MIN_ROWS: usize = 8;
@@ -65,14 +79,24 @@ pub fn render_frame(frame: &mut Frame<'_>, state: &TuiAppState) {
 /// - `Dock` region above composer (rounded `ApprovalDialog`, open panel or `Working…` 3-tier shimmer row)
 /// - `Composer` anchored at bottom (all 8 shapes + powerline top-border status bar & context gauge)
 /// - Optional `/` Slash-Command Completion Popup directly underneath the composer.
+pub fn render_oh_my_soup_frame(frame: &mut Frame<'_>, state: &TuiAppState) {
+    let _ = render_oh_my_soup_frame_with_metrics(frame, state, None);
+}
+
+/// Render [`TuiAppState`] with optional active mouse text selection and return layout metrics
+/// (transcript rectangle and plain visible rows) for mouse selection & scrollbar hit-testing.
 #[expect(
     clippy::cast_possible_truncation,
     reason = "every row height and offset is bounded by area.height, which is a u16"
 )]
-pub fn render_oh_my_soup_frame(frame: &mut Frame<'_>, state: &TuiAppState) {
+pub fn render_oh_my_soup_frame_with_metrics(
+    frame: &mut Frame<'_>,
+    state: &TuiAppState,
+    selection: Option<TranscriptSelection>,
+) -> FrameLayoutMetrics {
     let area = frame.area();
     if area.width == 0 || area.height == 0 {
-        return;
+        return FrameLayoutMetrics::default();
     }
 
     let theme = state.chrome.resolved_theme();
@@ -188,11 +212,27 @@ pub fn render_oh_my_soup_frame(frame: &mut Frame<'_>, state: &TuiAppState) {
 
     // 4. Shell transcript takes remaining top rows
     let transcript_h = total_height.saturating_sub(popup_h + composer_h + dock_h);
+    let mut metrics = FrameLayoutMetrics::default();
 
     if transcript_h > 0 {
         let transcript_lines = render_visible_transcript(&theme, state, width, transcript_h);
         let transcript_rect = Rect::new(area.x, area.y, area.width, transcript_h as u16);
+        metrics.transcript_rect = transcript_rect;
+        metrics.visible_transcript_rows =
+            transcript_lines.iter().map(ToString::to_string).collect();
         render_raw_lines(frame.buffer_mut(), transcript_rect, &transcript_lines);
+        if let Some(sel) = selection {
+            apply_selection_highlight(frame.buffer_mut(), transcript_rect, sel);
+        }
+        if state.chrome.mouse_capture {
+            if let Some(max_scroll) = state.last_max_scroll() {
+                if let Some(bar) =
+                    ScrollbarGeometry::compute(transcript_rect, state.scroll_offset, max_scroll)
+                {
+                    paint_scrollbar(frame.buffer_mut(), &theme, bar);
+                }
+            }
+        }
     } else {
         state.record_hidden_transcript();
     }
@@ -246,6 +286,41 @@ pub fn render_oh_my_soup_frame(frame: &mut Frame<'_>, state: &TuiAppState) {
         )]
         let popup_slice = &bottom.popup[..popup_h];
         render_raw_lines(frame.buffer_mut(), popup_rect, popup_slice);
+    }
+
+    metrics
+}
+
+fn apply_selection_highlight(buf: &mut Buffer, rect: Rect, selection: TranscriptSelection) {
+    let max_col = rect.width.saturating_sub(1);
+    for rel_row in 0..rect.height {
+        let Some((col_start, col_end)) = selection.col_range_for_row(rel_row, max_col) else {
+            continue;
+        };
+        let abs_y = rect.y.saturating_add(rel_row);
+        for rel_col in col_start..=col_end.min(max_col) {
+            let abs_x = rect.x.saturating_add(rel_col);
+            if let Some(cell) = buf.cell_mut((abs_x, abs_y)) {
+                cell.modifier.insert(Modifier::REVERSED);
+            }
+        }
+    }
+}
+
+fn paint_scrollbar(buf: &mut Buffer, theme: &OmsTheme, bar: ScrollbarGeometry) {
+    let term_bg = theme.terminal_bg.to_ratatui();
+    let track_style = Style::default()
+        .fg(theme.border_muted.to_ratatui())
+        .bg(term_bg);
+    let thumb_style = Style::default().fg(theme.accent.to_ratatui()).bg(term_bg);
+    for rel_row in 0..bar.track_height {
+        let abs_y = bar.track_top.saturating_add(rel_row);
+        let in_thumb =
+            rel_row >= bar.thumb_start && rel_row < bar.thumb_start.saturating_add(bar.thumb_size);
+        if let Some(cell) = buf.cell_mut((bar.track_x, abs_y)) {
+            cell.set_symbol(if in_thumb { "█" } else { "│" });
+            cell.set_style(if in_thumb { thumb_style } else { track_style });
+        }
     }
 }
 

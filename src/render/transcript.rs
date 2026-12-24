@@ -12,7 +12,7 @@ use super::{
         ensure_cached, fingerprint_assistant, fingerprint_notice, fingerprint_theme,
         fingerprint_tool, fingerprint_user,
     },
-    markdown::render_assistant_markdown,
+    markdown::render_assistant_markdown_with_options,
     tool_card::render_tool_card,
 };
 use crate::{
@@ -154,7 +154,12 @@ fn lay_out_sections(
                     rendered
                 });
             }
-            TranscriptEntry::Assistant { turn_id, text, .. } => {
+            TranscriptEntry::Assistant {
+                turn_id,
+                text,
+                completed,
+                ..
+            } => {
                 let trace = state
                     .thinking_traces
                     .get(turn_id)
@@ -175,7 +180,8 @@ fn lay_out_sections(
                     }
                     sections.push(Section::Fresh(pulse));
                 }
-                let fp = fingerprint_assistant(*turn_id, text, visible_thought);
+                let show_hints = state.chrome.show_link_hints;
+                let fp = fingerprint_assistant(*turn_id, text, visible_thought, *completed);
                 ensure_cached(cache, entry_index, fp, || {
                     let mut rendered = Vec::new();
                     if let Some(thinking) = visible_thought {
@@ -183,7 +189,9 @@ fn lay_out_sections(
                         rendered.push(Line::from(""));
                     }
                     if !text.is_empty() {
-                        rendered.extend(render_assistant_markdown(theme, text, width));
+                        rendered.extend(render_assistant_markdown_with_options(
+                            theme, text, width, *completed, show_hints,
+                        ));
                     }
                     rendered.push(Line::from(""));
                     rendered

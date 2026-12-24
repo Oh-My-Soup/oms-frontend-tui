@@ -1,30 +1,46 @@
-//! Block and inline Markdown of assistant messages.
+//! Rich block and inline Markdown renderer for assistant messages (`P0-26`):
+//! H1–H6 headings, fitted GFM tables (with streaming row hold), ordered & nested lists,
+//! task checkboxes, blockquotes, diff fences, grammar-highlighted code blocks across 11 languages,
+//! LaTeX inline & block math, OSC 8 links + `Alt+O` link hints, and ASCII box Mermaid diagrams.
 
 use ratatui::{
     style::{Modifier, Style},
     text::{Line, Span},
 };
 
-use super::code_highlight::highlight_code_lines;
+use super::{
+    code_grammars::{CodeLanguage, LexerState},
+    code_highlight::highlight_code_lines_with_state,
+    markdown_inline::{InlineLinkContext, parse_inline_markdown_spans},
+    markdown_math::render_latex_block,
+    markdown_mermaid::render_mermaid_diagram,
+    markdown_table::{parse_markdown_table, render_markdown_table},
+};
 use crate::{
     text_layout::{expand_tabs, wrap_plain_text},
-    theme::OmsTheme,
+    theme::{OmsTheme, SymbolPreset},
 };
 
-/// Render assistant Markdown prose (`#`, `##`, `###` headings, `` `inline code` ``,
-/// fenced code blocks with language badges & keyword coloring, `•` bullets, and `▏` blockquotes).
-pub(super) fn render_assistant_markdown(
+/// Render assistant Markdown prose with explicit streaming completion and link-hints flags.
+pub(super) fn render_assistant_markdown_with_options(
     theme: &OmsTheme,
     text: &str,
     width: usize,
+    completed: bool,
+    show_link_hints: bool,
 ) -> Vec<Line<'static>> {
     let sym = theme.symbols();
+    let is_ascii = theme.symbol_preset == SymbolPreset::Ascii;
     let term_bg = theme.terminal_bg.to_ratatui();
     let inset = "  ";
     let inner = width.saturating_sub(4).max(1);
 
     let heading_style = Style::default()
         .fg(theme.md_heading.to_ratatui())
+        .bg(term_bg)
+        .add_modifier(Modifier::BOLD);
+    let sub_heading_style = Style::default()
+        .fg(theme.border_accent.to_ratatui())
         .bg(term_bg)
         .add_modifier(Modifier::BOLD);
     let border_muted_style = Style::default()
@@ -34,6 +50,7 @@ pub(super) fn render_assistant_markdown(
     let bullet_style = Style::default()
         .fg(theme.md_list_bullet.to_ratatui())
         .bg(term_bg);
+    let check_done_style = Style::default().fg(theme.success.to_ratatui()).bg(term_bg);
     let quote_border_style = Style::default()
         .fg(theme.md_quote_border.to_ratatui())
         .bg(term_bg);
@@ -42,166 +59,353 @@ pub(super) fn render_assistant_markdown(
         .bg(term_bg)
         .add_modifier(Modifier::ITALIC);
 
+    let expanded = expand_tabs(text);
+    let raw_lines: Vec<&str> = expanded.split('\n').collect();
     let mut out: Vec<Line<'static>> = Vec::new();
-    let mut in_fence = false;
-    let mut fence_lang = String::new();
+    let mut links = InlineLinkContext::new(show_link_hints);
 
-    for raw_line in expand_tabs(text).split('\n') {
+    let mut idx = 0usize;
+    let mut in_fence = false;
+    let mut fence_lang_raw = String::new();
+    let mut fence_lang = CodeLanguage::Plain;
+    let mut lexer_state = LexerState::default();
+    let mut mermaid_buf: Vec<String> = Vec::new();
+    let mut in_math_block = false;
+    let mut math_buf: Vec<String> = Vec::new();
+
+    while let Some(&raw_line) = raw_lines.get(idx) {
         let trimmed = raw_line.trim_start();
+
+        // 1. Block LaTeX math `$$ ... $$`
+        if !in_fence && trimmed.starts_with("$$") {
+            let after_open = trimmed.strip_prefix("$$").unwrap_or("").trim();
+            if in_math_block {
+                in_math_block = false;
+                out.extend(render_latex_block(theme, &math_buf, inset, width));
+                math_buf.clear();
+            } else if let Some(inline_body) = after_open.strip_suffix("$$") {
+                if !inline_body.trim().is_empty() {
+                    out.extend(render_latex_block(
+                        theme,
+                        &[inline_body.trim().to_owned()],
+                        inset,
+                        width,
+                    ));
+                }
+            } else {
+                in_math_block = true;
+                if !after_open.is_empty() {
+                    math_buf.push(after_open.to_owned());
+                }
+            }
+            idx += 1;
+            continue;
+        }
+        if in_math_block {
+            math_buf.push(raw_line.to_owned());
+            idx += 1;
+            continue;
+        }
+
+        // 2. Code / Diff / Mermaid fences
         if let Some(after_ticks) = trimmed.strip_prefix("```") {
             if in_fence {
+                if fence_lang_raw.eq_ignore_ascii_case("mermaid") {
+                    out.extend(render_mermaid_diagram(theme, &mermaid_buf, inset, width));
+                    mermaid_buf.clear();
+                } else {
+                    out.push(Line::from(Span::styled(
+                        format!(
+                            "{inset}{}{}",
+                            sym.box_round.bottom_left,
+                            sym.box_round.horizontal.repeat(12)
+                        ),
+                        border_muted_style,
+                    )));
+                }
                 in_fence = false;
-                out.push(Line::from(Span::styled(
-                    format!(
-                        "{inset}{}{}",
-                        sym.box_round.bottom_left,
-                        sym.box_round.horizontal.repeat(12)
-                    ),
-                    border_muted_style,
-                )));
-                fence_lang.clear();
+                fence_lang_raw.clear();
+                fence_lang = CodeLanguage::Plain;
+                lexer_state = LexerState::default();
             } else {
                 in_fence = true;
-                after_ticks.trim().clone_into(&mut fence_lang);
-                let badge = if fence_lang.is_empty() {
-                    format!(
-                        "{}{} code",
-                        sym.box_round.top_left, sym.box_round.horizontal
-                    )
-                } else {
-                    let icon = sym.language_icon(&fence_lang, theme.symbol_preset);
-                    format!(
-                        "{}{} {icon} {fence_lang}",
-                        sym.box_round.top_left, sym.box_round.horizontal
-                    )
-                };
-                out.push(Line::from(Span::styled(
-                    format!("{inset}{badge}"),
-                    border_muted_style,
-                )));
+                after_ticks.trim().clone_into(&mut fence_lang_raw);
+                fence_lang = CodeLanguage::parse(&fence_lang_raw);
+                lexer_state = LexerState::default();
+                if !fence_lang_raw.eq_ignore_ascii_case("mermaid") {
+                    let badge = if fence_lang_raw.is_empty() {
+                        format!(
+                            "{}{} code",
+                            sym.box_round.top_left, sym.box_round.horizontal
+                        )
+                    } else {
+                        let head_lang = fence_lang_raw
+                            .split_whitespace()
+                            .next()
+                            .unwrap_or(&fence_lang_raw);
+                        let icon = sym.language_icon(head_lang, theme.symbol_preset);
+                        format!(
+                            "{}{} {icon} {fence_lang_raw}",
+                            sym.box_round.top_left, sym.box_round.horizontal
+                        )
+                    };
+                    out.push(Line::from(Span::styled(
+                        format!("{inset}{badge}"),
+                        border_muted_style,
+                    )));
+                }
             }
+            idx += 1;
             continue;
         }
 
         if in_fence {
-            out.extend(highlight_code_lines(
-                theme,
-                raw_line,
-                &fence_lang,
-                inset,
-                width,
-            ));
+            if fence_lang_raw.eq_ignore_ascii_case("mermaid") {
+                mermaid_buf.push(raw_line.to_owned());
+            } else {
+                out.extend(highlight_code_lines_with_state(
+                    theme,
+                    raw_line,
+                    fence_lang,
+                    &mut lexer_state,
+                    inset,
+                    width,
+                ));
+            }
+            idx += 1;
             continue;
         }
 
-        if trimmed == "---" || trimmed == "***" {
+        // 3. Fitted GFM tables (with streaming row hold when `!completed`)
+        if let Some((table, next_idx)) = parse_markdown_table(&raw_lines, idx, completed) {
+            out.extend(render_markdown_table(theme, &table, inset, width));
+            idx = next_idx;
+            continue;
+        }
+
+        // 4. Horizontal rule
+        if trimmed == "---" || trimmed == "***" || trimmed == "___" {
             out.push(Line::from(Span::styled(
                 format!("{inset}{}", sym.box_round.horizontal.repeat(inner)),
                 hr_style,
             )));
+            idx += 1;
             continue;
         }
 
-        if let Some(heading) = trimmed
-            .strip_prefix("### ")
-            .or_else(|| trimmed.strip_prefix("## "))
-            .or_else(|| trimmed.strip_prefix("# "))
-        {
+        // 5. Headings H1–H6
+        if let Some((level, heading)) = parse_heading(trimmed) {
+            let style = if level <= 3 {
+                heading_style
+            } else {
+                sub_heading_style
+            };
             for part in wrap_plain_text(heading, inner) {
-                out.push(Line::from(Span::styled(
-                    format!("{inset}{part}"),
-                    heading_style,
-                )));
+                out.push(Line::from(Span::styled(format!("{inset}{part}"), style)));
             }
+            idx += 1;
             continue;
         }
 
-        if let Some(quote) = trimmed
-            .strip_prefix("> ")
-            .or_else(|| (trimmed == ">").then_some(""))
-        {
-            for part in wrap_plain_text(quote, inner.saturating_sub(2).max(1)) {
+        // 6. Blockquotes (including nested `> > `)
+        if let Some((quote_depth, quote_text)) = parse_blockquote(trimmed) {
+            let bar_prefix = format!("{} ", sym.quote_border).repeat(quote_depth.min(4));
+            let text_budget = inner.saturating_sub(bar_prefix.len()).max(1);
+            for part in wrap_plain_text(quote_text, text_budget) {
                 out.push(Line::from(vec![
-                    Span::styled(format!("{inset}{} ", sym.quote_border), quote_border_style),
+                    Span::styled(format!("{inset}{bar_prefix}"), quote_border_style),
                     Span::styled(part, quote_text_style),
                 ]));
             }
+            idx += 1;
             continue;
         }
 
-        if let Some(item) = trimmed
-            .strip_prefix("- ")
-            .or_else(|| trimmed.strip_prefix("* "))
-        {
-            let wrapped = wrap_plain_text(item, inner.saturating_sub(2).max(1));
-            for (idx, part) in wrapped.into_iter().enumerate() {
+        // 7. Task checkboxes (`- [ ] `, `- [x] `, `* [X] `, with nesting)
+        if let Some((indent_spaces, checked, item_text)) = parse_task_item(raw_line) {
+            let depth = (indent_spaces / 2).min(4);
+            let pad = "  ".repeat(depth);
+            let glyph = match (checked, is_ascii) {
+                (true, true) => "[x] ",
+                (true, false) => "☑ ",
+                (false, true) => "[ ] ",
+                (false, false) => "☐ ",
+            };
+            let marker_style = if checked {
+                check_done_style
+            } else {
+                bullet_style
+            };
+            let item_budget = inner.saturating_sub(pad.len() + glyph.len()).max(1);
+            for (wrap_idx, part) in wrap_plain_text(item_text, item_budget)
+                .into_iter()
+                .enumerate()
+            {
                 let mut row_spans = Vec::new();
-                if idx == 0 {
-                    row_spans.push(Span::styled(
-                        format!("{inset}{} ", sym.bullet),
-                        bullet_style,
-                    ));
+                if wrap_idx == 0 {
+                    row_spans.push(Span::styled(format!("{inset}{pad}{glyph}"), marker_style));
                 } else {
-                    row_spans.push(Span::raw(format!("{inset}  ")));
+                    row_spans.push(Span::raw(format!("{inset}{pad}  ")));
                 }
-                row_spans.extend(parse_inline_markdown_spans(theme, &part));
+                row_spans.extend(parse_inline_markdown_spans(theme, &part, &mut links));
                 out.push(Line::from(row_spans));
             }
+            idx += 1;
             continue;
         }
 
+        // 8. Unordered nested lists (`- `, `* `, `+ `)
+        if let Some((indent_spaces, item_text)) = parse_unordered_item(raw_line) {
+            let depth = (indent_spaces / 2).min(4);
+            let pad = "  ".repeat(depth);
+            let bullet = match (depth, is_ascii) {
+                (0, _) => sym.bullet,
+                (1, false) => "◦",
+                (_, false) => "▪",
+                (_, true) => "-",
+            };
+            let item_budget = inner.saturating_sub(pad.len() + 2).max(1);
+            for (wrap_idx, part) in wrap_plain_text(item_text, item_budget)
+                .into_iter()
+                .enumerate()
+            {
+                let mut row_spans = Vec::new();
+                if wrap_idx == 0 {
+                    row_spans.push(Span::styled(format!("{inset}{pad}{bullet} "), bullet_style));
+                } else {
+                    row_spans.push(Span::raw(format!("{inset}{pad}  ")));
+                }
+                row_spans.extend(parse_inline_markdown_spans(theme, &part, &mut links));
+                out.push(Line::from(row_spans));
+            }
+            idx += 1;
+            continue;
+        }
+
+        // 9. Ordered nested lists (`1. `, `2) `)
+        if let Some((indent_spaces, number_prefix, item_text)) = parse_ordered_item(raw_line) {
+            let depth = (indent_spaces / 2).min(4);
+            let pad = "  ".repeat(depth);
+            let marker = format!("{number_prefix}. ");
+            let cont_pad = " ".repeat(marker.len());
+            let item_budget = inner.saturating_sub(pad.len() + marker.len()).max(1);
+            for (wrap_idx, part) in wrap_plain_text(item_text, item_budget)
+                .into_iter()
+                .enumerate()
+            {
+                let mut row_spans = Vec::new();
+                if wrap_idx == 0 {
+                    row_spans.push(Span::styled(format!("{inset}{pad}{marker}"), bullet_style));
+                } else {
+                    row_spans.push(Span::raw(format!("{inset}{pad}{cont_pad}")));
+                }
+                row_spans.extend(parse_inline_markdown_spans(theme, &part, &mut links));
+                out.push(Line::from(row_spans));
+            }
+            idx += 1;
+            continue;
+        }
+
+        // 10. Blank line or normal paragraph
         if raw_line.trim().is_empty() {
             out.push(Line::from(""));
+            idx += 1;
             continue;
         }
 
         for part in wrap_plain_text(raw_line, inner) {
             let mut row_spans = vec![Span::raw(inset.to_owned())];
-            row_spans.extend(parse_inline_markdown_spans(theme, &part));
+            row_spans.extend(parse_inline_markdown_spans(theme, &part, &mut links));
             out.push(Line::from(row_spans));
         }
+        idx += 1;
+    }
+
+    // Flush any unclosed streaming mermaid or math block gracefully.
+    if in_fence && fence_lang_raw.eq_ignore_ascii_case("mermaid") && !mermaid_buf.is_empty() {
+        out.extend(render_mermaid_diagram(theme, &mermaid_buf, inset, width));
+    }
+    if in_math_block && !math_buf.is_empty() {
+        out.extend(render_latex_block(theme, &math_buf, inset, width));
     }
 
     out
 }
 
-fn parse_inline_markdown_spans(theme: &OmsTheme, line: &str) -> Vec<Span<'static>> {
-    let term_bg = theme.terminal_bg.to_ratatui();
-    let base_style = Style::default().fg(theme.text.to_ratatui()).bg(term_bg);
-    let code_style = Style::default().fg(theme.md_code.to_ratatui()).bg(term_bg);
-    let bold_style = base_style.add_modifier(Modifier::BOLD);
-
-    let mut spans = Vec::new();
-    let mut rest = line;
-
-    while !rest.is_empty() {
-        let tick = rest.split_once('`');
-        let bold = rest.split_once("**");
-        let (before, after, marker, marker_style) = match (tick, bold) {
-            (Some((before, after)), bold)
-                if bold.is_none_or(|(lead, _)| before.len() <= lead.len()) =>
-            {
-                (before, after, "`", code_style)
-            }
-            (_, Some((before, after))) => (before, after, "**", bold_style),
-            (_, None) => {
-                spans.push(Span::styled(rest.to_owned(), base_style));
-                break;
-            }
-        };
-
-        if !before.is_empty() {
-            spans.push(Span::styled(before.to_owned(), base_style));
+fn parse_heading(trimmed: &str) -> Option<(usize, &str)> {
+    for (level, prefix) in [
+        (6, "###### "),
+        (5, "##### "),
+        (4, "#### "),
+        (3, "### "),
+        (2, "## "),
+        (1, "# "),
+    ] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            return Some((level, rest));
         }
-        if let Some((inner, tail)) = after.split_once(marker) {
-            spans.push(Span::styled(inner.to_owned(), marker_style));
-            rest = tail;
+    }
+    None
+}
+
+fn parse_blockquote(trimmed: &str) -> Option<(usize, &str)> {
+    let mut depth = 0usize;
+    let mut rest = trimmed;
+    loop {
+        if let Some(after) = rest.strip_prefix("> ") {
+            depth += 1;
+            rest = after;
+        } else if rest == ">" {
+            depth += 1;
+            rest = "";
+            break;
         } else {
-            let unmatched = rest.strip_prefix(before).unwrap_or(rest);
-            spans.push(Span::styled(unmatched.to_owned(), base_style));
             break;
         }
     }
+    (depth > 0).then_some((depth, rest))
+}
 
-    spans
+fn parse_task_item(raw_line: &str) -> Option<(usize, bool, &str)> {
+    let trimmed = raw_line.trim_start_matches(' ');
+    let indent = raw_line.len().saturating_sub(trimmed.len());
+    let after_bullet = trimmed
+        .strip_prefix("- ")
+        .or_else(|| trimmed.strip_prefix("* "))
+        .or_else(|| trimmed.strip_prefix("+ "))?;
+    if let Some(rest) = after_bullet
+        .strip_prefix("[x] ")
+        .or_else(|| after_bullet.strip_prefix("[X] "))
+    {
+        return Some((indent, true, rest));
+    }
+    if let Some(rest) = after_bullet.strip_prefix("[ ] ") {
+        return Some((indent, false, rest));
+    }
+    None
+}
+
+fn parse_unordered_item(raw_line: &str) -> Option<(usize, &str)> {
+    let trimmed = raw_line.trim_start_matches(' ');
+    let indent = raw_line.len().saturating_sub(trimmed.len());
+    let rest = trimmed
+        .strip_prefix("- ")
+        .or_else(|| trimmed.strip_prefix("* "))
+        .or_else(|| trimmed.strip_prefix("+ "))?;
+    Some((indent, rest))
+}
+
+fn parse_ordered_item(raw_line: &str) -> Option<(usize, &str, &str)> {
+    let trimmed = raw_line.trim_start_matches(' ');
+    let indent = raw_line.len().saturating_sub(trimmed.len());
+    let digit_end = trimmed.bytes().take_while(u8::is_ascii_digit).count();
+    if digit_end == 0 || digit_end > 4 {
+        return None;
+    }
+    let digits = trimmed.get(..digit_end)?;
+    let after = trimmed.get(digit_end..)?;
+    let rest = after
+        .strip_prefix(". ")
+        .or_else(|| after.strip_prefix(") "))?;
+    Some((indent, digits, rest))
 }

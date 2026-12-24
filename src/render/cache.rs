@@ -82,12 +82,18 @@ pub(super) fn fingerprint_user(text: &str) -> u64 {
     hasher.finish()
 }
 
-pub(super) fn fingerprint_assistant(turn_id: TurnId, text: &str, thinking: Option<&str>) -> u64 {
+pub(super) fn fingerprint_assistant(
+    turn_id: TurnId,
+    text: &str,
+    thinking: Option<&str>,
+    completed: bool,
+) -> u64 {
     let mut hasher = DefaultHasher::new();
     1u8.hash(&mut hasher);
     turn_id.as_u64().hash(&mut hasher);
     text.hash(&mut hasher);
     thinking.hash(&mut hasher);
+    completed.hash(&mut hasher);
     hasher.finish()
 }
 

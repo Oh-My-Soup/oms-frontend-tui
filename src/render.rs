@@ -3,11 +3,16 @@
 
 mod approval_dialog;
 mod cache;
+mod code_grammars;
 mod code_highlight;
 mod contract_view;
 mod frame;
 mod host_ui_dialog;
 mod markdown;
+mod markdown_inline;
+mod markdown_math;
+mod markdown_mermaid;
+mod markdown_table;
 mod overlay_views;
 mod palette;
 mod panel;
@@ -21,7 +26,13 @@ mod working_row;
 
 pub(crate) use self::palette::reduce_to_256_colors;
 pub use self::{
-    frame::{render_frame, render_oh_my_soup_frame},
+    code_grammars::{CodeLanguage, LexerState, SyntaxTokenKind, tokenize_code_line},
+    frame::{
+        FrameLayoutMetrics, render_frame, render_oh_my_soup_frame,
+        render_oh_my_soup_frame_with_metrics,
+    },
+    markdown_inline::{encode_osc8_hyperlink, strip_osc8_hyperlinks},
+    markdown_math::format_latex_math,
     session_picker::format_age,
     snapshot::{buffer_to_string, render_oh_my_soup_to_test_buffer, render_to_test_buffer},
     tool_card::COLLAPSED_TOOL_BODY_LIMIT,
