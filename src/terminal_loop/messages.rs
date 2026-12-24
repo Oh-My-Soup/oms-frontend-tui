@@ -1,13 +1,14 @@
 //! What the interactive session exchanges with the terminal and with the runtime worker.
 
-use crossterm::event::KeyEvent;
+use crossterm::event::{KeyEvent, MouseEvent};
 use oms_contracts::{CanonicalMessage, EngineEvent, TurnId};
 
 use crate::{
     actions::TuiAction,
     app::NoticeLevel,
+    autocomplete::AutocompleteCatalog,
     composer::ComposerShapeId,
-    overlay::{SessionEntry, SettingChange},
+    overlay::{ModelPickerEntry, RewindEntry, SessionEntry, SettingChange, TreeNodeEntry},
     settings::{SettingKey, SettingsSnapshot},
     theme::ThinkingEffort,
 };
@@ -23,6 +24,7 @@ pub enum TerminalInputEvent {
     /// connection typed keys arrive like that too, so it only answers no approval prompt.
     BurstKey(KeyEvent),
     Paste(String),
+    Mouse(MouseEvent),
     Resize(u16, u16),
 }
 
@@ -95,4 +97,25 @@ pub enum InteractiveRuntimeUpdate {
     },
     /// No program took this text for the clipboard, so the terminal has to.
     CopyViaTerminal(String),
+    /// Host-provided prompt history backing `Ctrl+R` fuzzy search.
+    PromptHistory(Vec<String>),
+    /// Host-provided model catalog backing `/model` and the Model Picker/Hub.
+    Models(Vec<ModelPickerEntry>),
+    /// Host-provided conversation tree nodes backing `/tree`.
+    TreeNodes(Vec<TreeNodeEntry>),
+    /// Host-provided rewindable prompt checkpoints backing `/rewind`.
+    RewindPoints(Vec<RewindEntry>),
+    /// Host-provided autocomplete catalog (`@` mentions, `/skill:`, `#<num>` refs).
+    Autocomplete(AutocompleteCatalog),
+    /// Open or focus an interactive PTY console overlay (`oms-tool-shell` `pty: true`).
+    PtyOpened {
+        pty_id: String,
+        title: String,
+        cols: u16,
+        rows: u16,
+    },
+    /// Streamed output chunk for an active PTY console overlay.
+    PtyOutput { pty_id: String, chunk: String },
+    /// Process exit notification for an active PTY console overlay.
+    PtyExited { pty_id: String, exit_code: i32 },
 }

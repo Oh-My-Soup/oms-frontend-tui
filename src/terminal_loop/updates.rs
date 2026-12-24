@@ -115,6 +115,35 @@ impl InteractiveTuiSession {
                 InteractiveRuntimeUpdate::CopyViaTerminal(text) => {
                     self.copy_via_terminal(&text);
                 }
+                InteractiveRuntimeUpdate::PromptHistory(entries) => {
+                    self.state.set_prompt_history(entries);
+                }
+                InteractiveRuntimeUpdate::Models(models) => {
+                    self.state.set_available_models(models);
+                }
+                InteractiveRuntimeUpdate::TreeNodes(nodes) => {
+                    self.state.set_tree_nodes(nodes);
+                }
+                InteractiveRuntimeUpdate::RewindPoints(points) => {
+                    self.state.set_rewind_points(points);
+                }
+                InteractiveRuntimeUpdate::Autocomplete(catalog) => {
+                    self.state.autocomplete = catalog;
+                }
+                InteractiveRuntimeUpdate::PtyOpened {
+                    pty_id,
+                    title,
+                    cols,
+                    rows,
+                } => {
+                    self.state.open_pty_console(pty_id, title, cols, rows);
+                }
+                InteractiveRuntimeUpdate::PtyOutput { pty_id, chunk } => {
+                    self.state.push_pty_output(&pty_id, &chunk);
+                }
+                InteractiveRuntimeUpdate::PtyExited { pty_id, exit_code } => {
+                    self.state.mark_pty_exited(&pty_id, exit_code);
+                }
             }
         }
     }

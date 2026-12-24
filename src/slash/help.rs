@@ -7,6 +7,9 @@ use super::{BUILTIN_SLASH_COMMANDS, SlashCategory};
 /// Columns for the names of the categories.
 const LABEL_COLS: usize = 19;
 
+/// Maximum displayed columns per line in `/help` (4 columns reserved for notice indent).
+const HELP_LINE_MAX_COLS: usize = 76;
+
 /// Every command under its category, and the most important keys. The lines fit on a screen with 80
 /// columns.
 pub(crate) fn help_text() -> String {
@@ -20,7 +23,7 @@ pub(crate) fn help_text() -> String {
                 spec.names().take(shown)
             })
             .collect();
-        push_line(&mut text, category.label(), &commands.join(" "));
+        push_wrapped_line(&mut text, category.label(), &commands);
     }
     push_line(
         &mut text,
@@ -28,6 +31,31 @@ pub(crate) fn help_text() -> String {
         "Enter send · Shift+Tab effort · Ctrl+O full · Ctrl+C quit",
     );
     text
+}
+
+fn push_wrapped_line(text: &mut String, label: &str, words: &[&str]) {
+    let budget = HELP_LINE_MAX_COLS.saturating_sub(LABEL_COLS);
+    let mut current = String::new();
+    let mut current_label = label;
+    for word in words {
+        let next_len = if current.is_empty() {
+            word.len()
+        } else {
+            current.len() + 1 + word.len()
+        };
+        if next_len > budget && !current.is_empty() {
+            push_line(text, current_label, &current);
+            current.clear();
+            current_label = "";
+        }
+        if !current.is_empty() {
+            current.push(' ');
+        }
+        current.push_str(word);
+    }
+    if !current.is_empty() {
+        push_line(text, current_label, &current);
+    }
 }
 
 fn push_line(text: &mut String, label: &str, content: &str) {

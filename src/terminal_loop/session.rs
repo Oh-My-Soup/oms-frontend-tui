@@ -31,7 +31,7 @@ use crate::{
     actions::TuiAction,
     app::{NoticeLevel, TuiAppState, UiChromeConfig},
     approval::{ApprovalChannelError, TrustedApprovalDriver, UntrustedFrontendUiHandle},
-    composer::ComposerEditor,
+    composer::{ComposerEditor, PendingSecretPaste, scan_pasted_secrets},
     overlay::{Overlay, SettingChange},
     render::{reduce_to_256_colors, render_oh_my_soup_frame},
     settings::SettingKey,
@@ -170,18 +170,51 @@ impl InteractiveTuiSession {
 
     /// Handle bracketed paste input, inserting normalized/sanitized text atomically into
     /// the composer without ever submitting on newlines or driving an active approval modal.
-    /// While a panel is open, the text goes into its filter.
+    ///
+    /// - Pastes while an approval modal is active are dropped (`R16`).
+    /// - Pastes while a filterable panel is open go into its filter.
+    /// - Pastes containing detected secrets open the redacted confirmation prompt (`P0-24`).
+    /// - Large pastes (`> 10` lines or `> 1,000` chars) auto-collapse into editable `[Paste #N]`
+    ///   chips unless `Ctrl+Shift+V` armed raw paste (`P0-24`).
     pub fn handle_paste(&mut self, text: &str) {
         if self.state.approval_modal.is_some() {
             return;
         }
         self.state.enable_oh_my_soup();
         let clean = sanitize_pasted_text(text);
-        if self.state.overlay().is_some() {
-            type_into_filter(&mut self.state, &clean);
-        } else if !clean.is_empty() {
-            self.state.composer.insert_str(&clean);
+        if self.state.has_active_overlay() {
+            if let Some(Overlay::PtyConsole(pty)) = self.state.overlay() {
+                let pty_id = pty.pty_id().to_owned();
+                self.dispatch_tui_action(
+                    TuiAction::PtyInput {
+                        pty_id,
+                        data: clean.into_bytes(),
+                    },
+                    None,
+                );
+            } else {
+                type_into_filter(&mut self.state, &clean);
+            }
+            return;
         }
+        if self.state.dock.pending_host_ui.is_some() && !self.state.host_ui_dialog.is_hidden() {
+            self.state.host_ui_dialog.push_str(&clean);
+            return;
+        }
+        if clean.is_empty() {
+            return;
+        }
+        let secret_hits = scan_pasted_secrets(&clean);
+        if !secret_hits.is_empty() {
+            let raw_mode = self.state.composer.take_raw_paste_armed();
+            self.state.open_secret_paste_prompt(PendingSecretPaste::new(
+                clean,
+                raw_mode,
+                secret_hits,
+            ));
+            return;
+        }
+        let _ = self.state.composer.insert_pasted_text(&clean, false);
     }
 
     /// Process a single [`TerminalInputEvent`].
@@ -209,8 +242,22 @@ impl InteractiveTuiSession {
                 self.handle_paste(&text);
                 Ok(false)
             }
-            TerminalInputEvent::Resize(_, _) => {
+            TerminalInputEvent::Mouse(_) => Ok(false),
+            TerminalInputEvent::Resize(cols, rows) => {
                 self.state.clamp_scroll_to_last_layout();
+                if let Some(Overlay::PtyConsole(pty)) = self.state.overlay_mut() {
+                    let pty_id = pty.pty_id().to_owned();
+                    if let Some((next_cols, next_rows)) = pty.resize(cols, rows) {
+                        self.dispatch_tui_action(
+                            TuiAction::PtyResize {
+                                pty_id,
+                                cols: next_cols,
+                                rows: next_rows,
+                            },
+                            None,
+                        );
+                    }
+                }
                 Ok(false)
             }
         }

@@ -262,6 +262,7 @@ impl TuiAppState {
                 });
             }
             EngineEvent::HostUiRequested(req) => {
+                self.host_ui_dialog.sync_with_request(req);
                 self.dock.pending_host_ui = Some(req.clone());
                 "Host UI Request".clone_into(&mut self.dock.status_label);
             }

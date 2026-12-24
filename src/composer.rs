@@ -24,7 +24,7 @@ pub use self::{
     editor_motion::CharJumpDirection,
     input_mode::{ComposerInputMode, composer_border_color},
     kill_ring::{KillDirection, KillRing, MAX_KILL_ENTRY_BYTES, MAX_KILL_RING_ENTRIES},
-    popup::render_slash_popup,
+    popup::{render_completion_popup, render_slash_popup},
     secret_scan::{
         PastedSecretMatch, PendingSecretPaste, redact_detected_secrets, scan_pasted_secrets,
     },

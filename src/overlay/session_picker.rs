@@ -1,9 +1,39 @@
-//! The list of stored sessions, from which one is resumed.
+//! Enhanced `/resume` session picker: `Tab` folder/all scope toggle, fuzzy search,
+//! pin/unpin, and delete actions (`P0-25`).
+
+use std::collections::BTreeSet;
 
 use oms_contracts::{BranchId, SessionId};
 
 use super::{SelectionStep, filter::FilterInput};
-use crate::tsp::sanitize_terminal_text;
+use crate::{slash::subsequence_score, tsp::sanitize_terminal_text};
+
+/// Folder scope toggled via `Tab` inside the `/resume` session picker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SessionScope {
+    /// Show sessions across all workspaces/folders.
+    #[default]
+    AllFolders,
+    /// Show only sessions belonging to the current folder (`!is_elsewhere`).
+    CurrentFolder,
+}
+
+impl SessionScope {
+    /// Toggle between `AllFolders` and `CurrentFolder`.
+    pub const fn toggle(self) -> Self {
+        match self {
+            Self::AllFolders => Self::CurrentFolder,
+            Self::CurrentFolder => Self::AllFolders,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::AllFolders => "all folders",
+            Self::CurrentFolder => "this folder",
+        }
+    }
+}
 
 /// A stored session as the picker shows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,13 +91,27 @@ impl SessionEntry {
     fn matches(&self, filter: &FilterInput) -> bool {
         let id = format!("#{}", self.session_id.as_u64());
         let texts = [&self.title, &self.first_message, &self.last_message];
-        filter.matches(
+        if filter.matches(
             texts
                 .into_iter()
                 .flatten()
                 .map(String::as_str)
                 .chain([id.as_str()]),
-        )
+        ) {
+            return true;
+        }
+        // Fallback fuzzy subsequence matching when multi-word substring didn't match directly.
+        let query = filter.text();
+        if query.is_empty() || query.contains(' ') {
+            return false;
+        }
+        let matched = texts
+            .into_iter()
+            .flatten()
+            .map(String::as_str)
+            .chain([id.as_str()])
+            .any(|text| subsequence_score(query, text).is_some());
+        matched
     }
 }
 
@@ -82,6 +126,10 @@ pub struct SessionPicker {
     selected: usize,
     /// Whether no session is open yet, so that closing the picker starts a new one.
     at_start: bool,
+    /// Folder scope (`AllFolders` vs `CurrentFolder`, toggled with `Tab`).
+    scope: SessionScope,
+    /// Pinned session IDs sorted to the top of the list.
+    pinned: BTreeSet<SessionId>,
 }
 
 impl SessionPicker {
@@ -112,6 +160,47 @@ impl SessionPicker {
         self.at_start
     }
 
+    /// Current folder filter scope (`AllFolders` or `CurrentFolder`).
+    pub const fn scope(&self) -> SessionScope {
+        self.scope
+    }
+
+    /// Toggle between current-folder sessions and all-folder sessions (`Tab`).
+    pub fn toggle_scope(&mut self) -> SessionScope {
+        self.scope = self.scope.toggle();
+        self.selected = 0;
+        self.scope
+    }
+
+    /// Whether `session_id` is pinned.
+    pub fn is_pinned(&self, session_id: SessionId) -> bool {
+        self.pinned.contains(&session_id)
+    }
+
+    /// Toggle pin state on the selected session, returning `(session_id, is_now_pinned)`.
+    pub fn toggle_pin_selected(&mut self) -> Option<(SessionId, bool)> {
+        let session_id = self.selected()?.session_id;
+        let is_pinned = if self.pinned.remove(&session_id) {
+            false
+        } else {
+            self.pinned.insert(session_id);
+            true
+        };
+        Some((session_id, is_pinned))
+    }
+
+    /// Remove the currently selected session from the picker list, returning its [`SessionId`].
+    pub fn delete_selected(&mut self) -> Option<SessionId> {
+        let session_id = self.selected()?.session_id;
+        if let Some(list) = &mut self.sessions {
+            list.retain(|entry| entry.session_id != session_id);
+        }
+        self.pinned.remove(&session_id);
+        let len = self.visible().len();
+        self.selected = self.selected.min(len.saturating_sub(1));
+        Some(session_id)
+    }
+
     pub fn filter(&self) -> &FilterInput {
         &self.filter
     }
@@ -126,13 +215,24 @@ impl SessionPicker {
         self.sessions.as_ref().map_or(0, Vec::len)
     }
 
-    /// The sessions that match the filter, in the order of the host.
+    /// The sessions that match the active scope and filter, with pinned sessions first.
     pub fn visible(&self) -> Vec<&SessionEntry> {
-        self.sessions
+        let mut matched: Vec<&SessionEntry> = self
+            .sessions
             .iter()
             .flatten()
-            .filter(|session| session.matches(&self.filter))
-            .collect()
+            .filter(|session| {
+                let in_scope = match self.scope {
+                    SessionScope::AllFolders => true,
+                    SessionScope::CurrentFolder => !session.is_elsewhere,
+                };
+                in_scope && session.matches(&self.filter)
+            })
+            .collect();
+        if !self.pinned.is_empty() {
+            matched.sort_by_key(|session| !self.pinned.contains(&session.session_id));
+        }
+        matched
     }
 
     /// Position of the selected session in [`Self::visible`].
@@ -215,9 +315,35 @@ mod tests {
         assert_eq!(found("lexer"), [7, 3]);
         assert_eq!(found("#12"), [12]);
         assert_eq!(found("PARS"), [12]);
+        // Fuzzy subsequence match (`prsr` -> `Parser`)
+        assert_eq!(found("prsr"), [12]);
         assert_eq!(found("nothing"), [] as [u64; 0]);
         assert_eq!(picker.selected(), None);
         picker.edit_filter(FilterInput::clear);
         assert_eq!(picker.visible()[1].headline(), "fix the lexer");
+    }
+
+    #[test]
+    fn scope_toggle_pin_and_delete_work_cleanly() {
+        let mut picker = SessionPicker::new(false);
+        let mut remote = entry(20, Some("Other Repo"), [None, None]);
+        remote.is_elsewhere = true;
+        picker.set_sessions(vec![entry(10, Some("Local"), [None, None]), remote], false);
+        assert_eq!(picker.visible().len(), 2);
+
+        picker.toggle_scope();
+        assert_eq!(picker.scope(), SessionScope::CurrentFolder);
+        assert_eq!(picker.visible().len(), 1);
+        assert_eq!(picker.visible()[0].session_id.as_u64(), 10);
+
+        picker.toggle_scope();
+        picker.move_selection(SelectionStep::Next);
+        assert_eq!(
+            picker.toggle_pin_selected(),
+            Some((SessionId::new(20), true))
+        );
+        assert_eq!(picker.visible()[0].session_id.as_u64(), 20);
+        assert_eq!(picker.delete_selected(), Some(SessionId::new(10)));
+        assert_eq!(picker.visible().len(), 1);
     }
 }

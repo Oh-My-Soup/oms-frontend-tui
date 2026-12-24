@@ -781,7 +781,7 @@ impl ComposerEditor {
 
     /// Move the highlight in the `/` popup (`Up` and `Down`). If there is none yet, a list of
     /// values starts at `current`, the value that is set now.
-    pub(crate) fn popup_step(&mut self, step: SelectionStep, current: Option<&str>) {
+    pub fn popup_step(&mut self, step: SelectionStep, current: Option<&str>) {
         let items = self.matching_popup_items();
         self.popup_step_items(&items, step, current);
     }

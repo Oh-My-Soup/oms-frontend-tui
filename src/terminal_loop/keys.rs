@@ -3,15 +3,19 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use oms_contracts::{ExecutionContextScope, RunId};
 
-use super::overlay_keys::dispatch_overlay_key;
+use super::{host_ui_keys::dispatch_host_ui_key, overlay_keys::dispatch_overlay_key};
 use crate::{
     actions::{ComposerSubmission, TuiAction, parse_composer_submission},
     app::{ApprovalModalSelection, NoticeLevel, SlashCommandEffect, TuiAppState},
     approval::ApprovalChoice,
-    composer::CharJumpDirection,
+    autocomplete::{
+        ActiveCompletionPopup, AutocompleteSuggestion, CompletionPopupKind, MentionScopeId,
+        PromptActionKind, SuggestionKind, try_inline_emoji_replace,
+    },
+    composer::{AtomKind, CharJumpDirection},
     overlay::{SelectionStep, SettingChange},
     settings::SettingKey,
-    slash::find_slash_command,
+    slash::{PopupEntry, find_slash_command},
 };
 
 /// Maximum interval (ms) between two idle `Esc` presses to trigger `/rewind`.
@@ -163,6 +167,22 @@ pub(super) fn dispatch_terminal_key_inner(
         return outcome;
     }
 
+    // 3b. Active non-security HostUiRequest (`ask` dialog) cleanly isolated from R16 approval!
+    if let Some(outcome) = dispatch_host_ui_key(state, key) {
+        return outcome;
+    }
+
+    // 3c. Restore a minimized PTY console overlay (`F12` or `Alt+B`).
+    if key.code == KeyCode::F(12) || (alt && !ctrl && matches!(key.code, KeyCode::Char('b' | 'B')))
+    {
+        if let Some(crate::overlay::Overlay::PtyConsole(pty)) = state.overlay_mut() {
+            if pty.is_minimized() {
+                pty.set_minimized(false);
+                return KeyDispatchOutcome::None;
+            }
+        }
+    }
+
     // 4. Armed `Ctrl+]` character jump consumes the next printable char (or `Esc` cancels it).
     if state.composer.pending_char_jump().is_some() {
         match key.code {
@@ -185,9 +205,11 @@ pub(super) fn dispatch_terminal_key_inner(
         return outcome;
     }
 
-    // 6. Active `/` Slash-Command Completion Popup navigation
-    if state.composer.is_slash_popup_open() {
-        if let Some(outcome) = dispatch_slash_popup_key(state, key, delegate_runtime_slash) {
+    // 6. Active unified completion popup (`/`, `/skill:`, `@` mentions, `#` actions/refs, `:emoji:`)
+    if let Some(popup) = state.active_completion_popup() {
+        if let Some(outcome) =
+            dispatch_completion_popup_key(state, &popup, key, delegate_runtime_slash)
+        {
             return outcome;
         }
     }
@@ -330,19 +352,27 @@ fn dispatch_global_shortcut(
         }));
     }
     if alt && !ctrl && matches!(key.code, KeyCode::Char('/')) {
+        state.open_transcript_search();
         return Some(KeyDispatchOutcome::Action(TuiAction::OpenTranscriptSearch));
+    }
+    if ctrl && !alt && !shift && matches!(key.code, KeyCode::Char('r' | 'R')) {
+        state.open_history_search();
+        return Some(KeyDispatchOutcome::None);
     }
     if (alt && !ctrl && matches!(key.code, KeyCode::Char('a' | 'A')))
         || (ctrl && !alt && matches!(key.code, KeyCode::Char('s' | 'S')))
     {
+        state.open_model_picker(false);
         return Some(KeyDispatchOutcome::Action(TuiAction::OpenAgentHub));
     }
     if alt && !ctrl && matches!(key.code, KeyCode::Char('p' | 'P')) {
+        state.open_model_picker(false);
         return Some(KeyDispatchOutcome::Action(TuiAction::OpenModelPicker {
             persistent: false,
         }));
     }
     if alt && !ctrl && matches!(key.code, KeyCode::Char('m' | 'M')) {
+        state.open_model_picker(true);
         return Some(KeyDispatchOutcome::Action(TuiAction::OpenModelPicker {
             persistent: true,
         }));
@@ -350,53 +380,177 @@ fn dispatch_global_shortcut(
     None
 }
 
-fn dispatch_slash_popup_key(
+fn dispatch_completion_popup_key(
     state: &mut TuiAppState,
+    popup: &ActiveCompletionPopup,
     key: KeyEvent,
     delegate_runtime_slash: bool,
 ) -> Option<KeyDispatchOutcome> {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let alt = key.modifiers.contains(KeyModifiers::ALT);
     let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+    let entries: Vec<PopupEntry> = popup
+        .items
+        .iter()
+        .map(AutocompleteSuggestion::to_popup_entry)
+        .collect();
 
     match key.code {
         KeyCode::Up => {
-            state.step_slash_popup(SelectionStep::Previous);
+            if popup.kind == CompletionPopupKind::Slash {
+                state.step_slash_popup_entries(&entries, SelectionStep::Previous);
+            } else {
+                state
+                    .composer
+                    .popup_step_items(&entries, SelectionStep::Previous, None);
+            }
             Some(KeyDispatchOutcome::None)
         }
         KeyCode::Down => {
-            state.step_slash_popup(SelectionStep::Next);
+            if popup.kind == CompletionPopupKind::Slash {
+                state.step_slash_popup_entries(&entries, SelectionStep::Next);
+            } else {
+                state
+                    .composer
+                    .popup_step_items(&entries, SelectionStep::Next, None);
+            }
             Some(KeyDispatchOutcome::None)
         }
         KeyCode::Tab => {
-            state.composer.popup_tab_complete();
-            Some(KeyDispatchOutcome::None)
+            if let CompletionPopupKind::Mention { active_scope } = popup.kind {
+                // On bare `@`, Tab cycles mention scopes; with typed query, Tab accepts selection.
+                let bare_at = popup
+                    .items
+                    .first()
+                    .is_some_and(|item| item.replace_end.saturating_sub(item.replace_start) <= 1);
+                if bare_at {
+                    let next_scope =
+                        active_scope.map_or(MentionScopeId::Files, MentionScopeId::next);
+                    state.mention_scope_lock = Some(next_scope);
+                    return Some(KeyDispatchOutcome::None);
+                }
+            }
+            if popup.kind == CompletionPopupKind::Slash {
+                if let Some(entry) = state
+                    .composer
+                    .highlighted(&entries)
+                    .and_then(|idx| entries.get(idx))
+                {
+                    state.composer.complete_draft(entry);
+                }
+                return Some(KeyDispatchOutcome::None);
+            }
+            accept_non_slash_suggestion(state, popup, &entries)
         }
         KeyCode::Esc => {
+            state.mention_scope_lock = None;
             state.composer.dismiss_popup();
             Some(KeyDispatchOutcome::None)
         }
         KeyCode::Enter if !shift && !alt => {
-            if let Some(resolved) = state.composer.popup_enter_accept() {
-                return Some(apply_submitted_text(
-                    state,
-                    resolved,
-                    delegate_runtime_slash,
-                ));
+            if popup.kind == CompletionPopupKind::Slash {
+                if let Some(resolved) = state.composer.popup_enter_accept_items(&entries) {
+                    state.slash_frecency.record_usage(&resolved);
+                    return Some(apply_submitted_text(
+                        state,
+                        resolved,
+                        delegate_runtime_slash,
+                    ));
+                }
+                return Some(KeyDispatchOutcome::None);
             }
-            Some(KeyDispatchOutcome::None)
+            accept_non_slash_suggestion(state, popup, &entries)
         }
         KeyCode::Char('m' | 'M') if ctrl && !alt => {
-            if let Some(resolved) = state.composer.popup_enter_accept() {
-                return Some(apply_submitted_text(
-                    state,
-                    resolved,
-                    delegate_runtime_slash,
-                ));
+            if popup.kind == CompletionPopupKind::Slash {
+                if let Some(resolved) = state.composer.popup_enter_accept_items(&entries) {
+                    state.slash_frecency.record_usage(&resolved);
+                    return Some(apply_submitted_text(
+                        state,
+                        resolved,
+                        delegate_runtime_slash,
+                    ));
+                }
+                return Some(KeyDispatchOutcome::None);
             }
-            Some(KeyDispatchOutcome::None)
+            accept_non_slash_suggestion(state, popup, &entries)
         }
         _ => None,
+    }
+}
+
+fn accept_non_slash_suggestion(
+    state: &mut TuiAppState,
+    popup: &ActiveCompletionPopup,
+    entries: &[PopupEntry],
+) -> Option<KeyDispatchOutcome> {
+    let idx = state.composer.highlighted(entries).unwrap_or(0);
+    let suggestion = popup.items.get(idx)?;
+    state.mention_scope_lock = None;
+    match &suggestion.kind {
+        SuggestionKind::Mention { scope, target } => {
+            let label = scope.format_token(target);
+            state
+                .composer
+                .replace_range(suggestion.replace_start, suggestion.replace_end, "");
+            state.composer.insert_atom(
+                label,
+                AtomKind::Mention {
+                    scope: scope.label().to_owned(),
+                    target: target.clone(),
+                },
+            );
+            state.composer.insert_char(' ');
+            Some(KeyDispatchOutcome::None)
+        }
+        SuggestionKind::PromptAction(action) => match action {
+            PromptActionKind::Copy => {
+                state
+                    .composer
+                    .replace_range(suggestion.replace_start, suggestion.replace_end, "");
+                let copied = state.composer.expanded_text();
+                Some(KeyDispatchOutcome::Copy(copied))
+            }
+            PromptActionKind::Undo => {
+                state
+                    .composer
+                    .replace_range(suggestion.replace_start, suggestion.replace_end, "");
+                // Undo twice: once to revert stripping `#undo`, once to undo the edit before typing it.
+                let _ = state.composer.undo();
+                let _ = state.composer.undo();
+                Some(KeyDispatchOutcome::None)
+            }
+            PromptActionKind::Start => {
+                state
+                    .composer
+                    .replace_range(suggestion.replace_start, suggestion.replace_end, "");
+                state.composer.move_doc_start();
+                Some(KeyDispatchOutcome::None)
+            }
+            PromptActionKind::End => {
+                state
+                    .composer
+                    .replace_range(suggestion.replace_start, suggestion.replace_end, "");
+                state.composer.move_doc_end();
+                Some(KeyDispatchOutcome::None)
+            }
+            PromptActionKind::Reference { .. } => {
+                state.composer.replace_range(
+                    suggestion.replace_start,
+                    suggestion.replace_end,
+                    &suggestion.completion,
+                );
+                Some(KeyDispatchOutcome::None)
+            }
+        },
+        SuggestionKind::Skill { .. } | SuggestionKind::Emoji { .. } | SuggestionKind::Slash => {
+            state.composer.replace_range(
+                suggestion.replace_start,
+                suggestion.replace_end,
+                &suggestion.completion,
+            );
+            Some(KeyDispatchOutcome::None)
+        }
     }
 }
 
@@ -561,6 +715,14 @@ fn dispatch_composer_key(
         KeyCode::Char(ch) if (!ctrl && !alt) || is_altgr_text(ch, key.modifiers) => {
             if !ch.is_control() {
                 state.composer.insert_char(ch);
+                if ch == ':' {
+                    let cursor = state.composer.cursor_byte();
+                    if let Some((start, glyph)) =
+                        try_inline_emoji_replace(state.composer.text(), cursor)
+                    {
+                        state.composer.replace_range(start, cursor, glyph);
+                    }
+                }
             }
             KeyDispatchOutcome::None
         }
@@ -581,6 +743,7 @@ fn handle_composer_esc(state: &mut TuiAppState) -> KeyDispatchOutcome {
             .is_some_and(|prev| now.saturating_sub(prev) <= DOUBLE_ESC_REWIND_WINDOW_MS)
         {
             state.last_idle_esc_ms = None;
+            state.open_rewind_overlay();
             return KeyDispatchOutcome::Action(TuiAction::TriggerRewind);
         }
         state.last_idle_esc_ms = Some(now);
@@ -646,6 +809,7 @@ fn apply_submitted_text(
             KeyDispatchOutcome::Action(TuiAction::SubmitContinue)
         }
         ComposerSubmission::SlashCommand(trimmed) => {
+            state.slash_frecency.record_usage(&trimmed);
             if delegate_runtime_slash && TuiAppState::is_runtime_handled_slash_command(&trimmed) {
                 return delegate_command(state, &trimmed);
             }
@@ -694,6 +858,13 @@ fn delegate_command(state: &mut TuiAppState, command: &str) -> KeyDispatchOutcom
     }
     if command_name == Some("/resume") && !has_argument {
         state.open_session_picker(false);
+    }
+    if command_name == Some("/tree") {
+        let mode = crate::overlay::TreeFilter::parse(argument).unwrap_or_default();
+        state.open_tree_overlay(mode);
+    }
+    if command_name == Some("/rewind") {
+        state.open_rewind_overlay();
     }
     KeyDispatchOutcome::RuntimeCommand(command.to_owned())
 }

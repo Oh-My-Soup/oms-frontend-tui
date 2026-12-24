@@ -29,9 +29,15 @@ pub use self::{
 };
 use crate::{
     actions::ToolOutputVisibility,
+    autocomplete::{
+        ActiveCompletionPopup, AutocompleteCatalog, MentionScopeId, resolve_completion_popup,
+    },
     composer::{ComposerEditor, ComposerShapeId},
-    overlay::{Overlay, PendingChanges},
+    overlay::{
+        HostUiDialogState, ModelPickerEntry, Overlay, PendingChanges, RewindEntry, TreeNodeEntry,
+    },
     settings::{ApprovalIndicator, SettingsSnapshot},
+    slash::{FrecencyTracker, SkillCompletionEntry, SlashBadgeContext},
     theme::{OmsTheme, SymbolPreset, ThinkingEffort},
     tsp::sanitize_terminal_text,
 };
@@ -372,6 +378,26 @@ pub struct TuiAppState {
     pub approval_modal: Option<ApprovalModalState>,
     pub chrome: UiChromeConfig,
     pub composer: ComposerEditor,
+    /// Host-populated autocomplete catalog (`@` mentions, `/skill:`, `#<num>` refs).
+    pub autocomplete: AutocompleteCatalog,
+    /// Frecency tracker boosting frequently/recently used slash commands.
+    pub slash_frecency: FrecencyTracker,
+    /// Dynamic model names available for `/model <query>` completions.
+    pub available_model_names: Vec<String>,
+    /// Full model catalog entries backing the interactive Model Picker/Hub (`Alt+P`/`Alt+M`).
+    pub available_models: Vec<ModelPickerEntry>,
+    /// Host-provided prompt history entries backing `Ctrl+R` fuzzy history search.
+    pub host_prompt_history: Vec<String>,
+    /// Host-provided conversation tree nodes backing `/tree`.
+    pub tree_nodes: Vec<TreeNodeEntry>,
+    /// Host-provided rewind checkpoints backing `/rewind` and `Esc Esc`.
+    pub rewind_points: Vec<RewindEntry>,
+    /// R16-isolated interactive state for `dock.pending_host_ui`.
+    pub host_ui_dialog: HostUiDialogState,
+    /// Workspace file paths available for dynamic path completions (e.g. `/export <path>`).
+    pub workspace_paths: Vec<String>,
+    /// Active `@` mention scope lock toggled with `Tab`.
+    pub(crate) mention_scope_lock: Option<MentionScopeId>,
     pub thinking_traces: BTreeMap<TurnId, ThinkingTrace>,
     pub scroll_offset: usize,
     pub layout_mode: TuiLayoutMode,
@@ -548,6 +574,109 @@ impl TuiAppState {
         self.enable_oh_my_soup();
         self.chrome.show_link_hints = !self.chrome.show_link_hints;
         self.chrome.show_link_hints
+    }
+
+    /// Build the dynamic [`SlashBadgeContext`] from current chrome and autocomplete metadata.
+    pub fn slash_badge_context(&self) -> SlashBadgeContext {
+        let context_percent =
+            if self.chrome.context_window_tokens > 0 && self.chrome.context_used_tokens > 0 {
+                let pct = self
+                    .chrome
+                    .context_used_tokens
+                    .saturating_mul(100)
+                    .checked_div(self.chrome.context_window_tokens)
+                    .unwrap_or(0)
+                    .min(100);
+                u8::try_from(pct).ok()
+            } else {
+                None
+            };
+        SlashBadgeContext {
+            context_percent,
+            model_label: self.chrome.model_label.clone(),
+            thinking_effort: self.chrome.thinking_effort,
+            theme_name: self.chrome.theme_name.clone(),
+            composer_shape: self.chrome.composer_shape,
+            expanded: self.chrome.expanded,
+            available_models: self.available_model_names.clone(),
+            workspace_paths: self.workspace_paths.clone(),
+            available_skills: self.autocomplete.skills.clone(),
+        }
+    }
+
+    /// Resolve the live unified completion popup (`/`, `/skill:`, `@`, `#`, `:emoji:`), if open.
+    pub fn active_completion_popup(&self) -> Option<ActiveCompletionPopup> {
+        if self.composer.is_popup_dismissed() {
+            return None;
+        }
+        let badge_ctx = self.slash_badge_context();
+        resolve_completion_popup(
+            self.composer.text(),
+            self.composer.cursor_byte(),
+            &self.autocomplete,
+            &badge_ctx,
+            &self.slash_frecency,
+            self.mention_scope_lock,
+        )
+    }
+
+    /// Populate dynamic skills available for mid-prompt `/skill:<name>` completion.
+    pub fn set_available_skills(&mut self, skills: Vec<SkillCompletionEntry>) {
+        self.autocomplete.skills = skills;
+    }
+
+    /// Populate dynamic workspace paths for `/export` and `@files` completions.
+    pub fn set_workspace_paths(&mut self, paths: Vec<String>) {
+        self.workspace_paths = paths;
+    }
+
+    /// Populate dynamic model names for `/model <query>` completions.
+    pub fn set_available_model_names(&mut self, models: Vec<String>) {
+        self.available_model_names = models;
+    }
+
+    /// Populate rich model catalog entries backing both `/model <query>` and the Model Hub.
+    pub fn set_available_models(&mut self, entries: Vec<ModelPickerEntry>) {
+        self.available_model_names = entries.iter().map(|entry| entry.model_id.clone()).collect();
+        self.available_models.clone_from(&entries);
+        if let Some(Overlay::ModelPicker(picker)) = &mut self.overlay {
+            picker.set_entries(entries);
+        }
+    }
+
+    /// Populate host-provided prompt history entries for `Ctrl+R` search and composer recall.
+    pub fn set_prompt_history(&mut self, entries: Vec<String>) {
+        self.host_prompt_history.clone_from(&entries);
+        if self.composer.history().is_empty() {
+            self.composer.seed_history(entries);
+        }
+    }
+
+    /// Populate conversation tree nodes for `/tree`.
+    pub fn set_tree_nodes(&mut self, nodes: Vec<TreeNodeEntry>) {
+        self.tree_nodes.clone_from(&nodes);
+        if let Some(Overlay::Tree(tree)) = &mut self.overlay {
+            tree.set_nodes(nodes);
+        }
+    }
+
+    /// Populate rewindable user checkpoints for `/rewind` and `Esc Esc`.
+    pub fn set_rewind_points(&mut self, points: Vec<RewindEntry>) {
+        self.rewind_points.clone_from(&points);
+        if let Some(Overlay::Rewind(rewind)) = &mut self.overlay {
+            rewind.set_entries(points);
+        }
+    }
+
+    /// Clear `dock.pending_host_ui` and reset its R16-isolated dialog state.
+    pub fn resolve_pending_host_ui(&mut self) {
+        self.dock.pending_host_ui = None;
+        self.host_ui_dialog.clear();
+        if self.dock.active_turn_id.is_some() {
+            "Running".clone_into(&mut self.dock.status_label);
+        } else {
+            "Ready".clone_into(&mut self.dock.status_label);
+        }
     }
 
     /// Jump transcript scroll to the top-most row (`Ctrl+Home` when composer is empty).

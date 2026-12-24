@@ -5,14 +5,16 @@ use ratatui::{Frame, buffer::Buffer, layout::Rect, style::Style, text::Line};
 use super::{
     approval_dialog::render_dock_approval_dialog,
     contract_view::render_phase2_contract_frame,
+    host_ui_dialog::render_host_ui_dialog,
     panel::{PanelRows, render_panel},
+    pty_console::render_pty_console,
     transcript::render_visible_transcript,
     working_row::render_dock_working_row,
 };
 use crate::{
     app::TuiAppState,
     composer::{
-        RenderedComposer, composer_border_color, render_composer_in_height, render_slash_popup,
+        RenderedComposer, composer_border_color, render_completion_popup, render_composer_in_height,
     },
     status_bar::StatusBarInput,
     theme::OmsTheme,
@@ -121,12 +123,17 @@ pub fn render_oh_my_soup_frame(frame: &mut Frame<'_>, state: &TuiAppState) {
         unused_gauge_color: border_rgb,
     };
 
-    let panel_open = state.overlay().is_some();
+    let panel_open = state.has_active_overlay();
+    let active_host_ui = state
+        .dock
+        .pending_host_ui
+        .as_ref()
+        .filter(|_| !state.host_ui_dialog.is_hidden());
     let bottom = if awaiting_approval {
         // R16 security invariant: when an Approval Dialog is active and capturing
         // physical keyboard shortcuts (`y`/`s`/`n`/`Enter`/`Esc`), it is the only thing in the
         // dock, and its height is reserved BEFORE the composer rows so tiny terminals (e.g. 4x4)
-        // never hide the active approval prompt behind a panel, the composer or slash popup.
+        // never hide the active approval prompt behind a panel, HostUiRequest, composer or popup.
         lay_out_dock_first(
             &theme,
             state,
@@ -147,6 +154,24 @@ pub fn render_oh_my_soup_frame(frame: &mut Frame<'_>, state: &TuiAppState) {
             [width, total_height],
             PANEL_MIN_ROWS,
             |budget| render_panel(&theme, state, width, budget.min(comfortable)),
+        )
+    } else if let Some(host_req) = active_host_ui {
+        lay_out_dock_first(
+            &theme,
+            state,
+            &status_input,
+            [width, total_height],
+            APPROVAL_MIN_ROWS,
+            |budget| PanelRows {
+                lines: render_host_ui_dialog(
+                    &theme,
+                    host_req,
+                    &state.host_ui_dialog,
+                    width,
+                    budget,
+                ),
+                cursor: None,
+            },
         )
     } else {
         lay_out_composer_first(
@@ -203,7 +228,7 @@ pub fn render_oh_my_soup_frame(frame: &mut Frame<'_>, state: &TuiAppState) {
         )]
         let comp_lines = &bottom.composer.lines[..composer_h];
         render_raw_lines(frame.buffer_mut(), comp_rect, comp_lines);
-        if !awaiting_approval && !panel_open {
+        if !awaiting_approval && !panel_open && active_host_ui.is_none() {
             if let Some((cx, cy)) = bottom.composer.cursor_pos {
                 if (cy as usize) < composer_h && cx < comp_rect.width {
                     frame.set_cursor_position((comp_rect.x + cx, comp_rect.y + cy));
@@ -270,22 +295,37 @@ fn lay_out_composer_first(
     [width, height]: [usize; 2],
     turn_running: bool,
 ) -> BottomRows {
-    // 1. Slash popup (under composer when active)
+    // 1. Unified completion popup (`/`, `/skill:`, `@` mentions, `#` actions/refs, `:emoji:`)
     let max_popup = height.saturating_sub(4).min(8);
-    let popup = if state.composer.is_slash_popup_open() && max_popup > 0 {
-        render_slash_popup(theme, &state.composer, width, max_popup)
+    let popup = if max_popup > 0 {
+        render_completion_popup(theme, state, width, max_popup)
     } else {
         Vec::new()
     };
     let popup_h = popup.len().min(height);
 
-    // 2. Dock (Working shimmer row) — reserve its height when room allows so long drafts
-    //    scroll cleanly inside the composer without hiding the active dock indicator.
-    let dock = if turn_running {
+    // 2. Dock (Working shimmer row, minimized PTY chip, or hidden HostUi indicator)
+    let mut dock = if turn_running {
         render_dock_working_row(theme, state, width)
     } else {
         Vec::new()
     };
+    if let Some(crate::overlay::Overlay::PtyConsole(pty)) = state.overlay() {
+        if pty.is_minimized() {
+            dock.extend(render_pty_console(theme, pty, width, 1).lines);
+        }
+    }
+    if let Some(host_req) = state.dock.pending_host_ui.as_ref() {
+        if state.host_ui_dialog.is_hidden() {
+            dock.extend(render_host_ui_dialog(
+                theme,
+                host_req,
+                &state.host_ui_dialog,
+                width,
+                1,
+            ));
+        }
+    }
     let dock_reserve = if height >= popup_h + dock.len() + 3 {
         dock.len()
     } else {

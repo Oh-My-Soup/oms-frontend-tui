@@ -5,6 +5,7 @@
 mod answer_guard;
 mod clipboard;
 mod guard;
+mod host_ui_keys;
 mod input_pump;
 mod keys;
 mod messages;

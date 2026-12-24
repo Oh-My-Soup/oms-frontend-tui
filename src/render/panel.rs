@@ -7,7 +7,15 @@ use ratatui::{
     text::{Line, Span},
 };
 
-use super::{session_picker::render_session_picker, settings_panel::render_settings_panel};
+use super::{
+    overlay_views::{
+        render_history_search, render_model_picker, render_rewind_overlay,
+        render_thinking_selector, render_transcript_search, render_tree_overlay,
+    },
+    pty_console::{render_pty_console, render_secret_paste_prompt},
+    session_picker::render_session_picker,
+    settings_panel::render_settings_panel,
+};
 use crate::{
     app::TuiAppState,
     overlay::{FilterInput, Overlay},
@@ -39,6 +47,16 @@ pub(super) fn render_panel(
     let content = match state.overlay() {
         Some(Overlay::Sessions(picker)) => render_session_picker(theme, state, picker, width),
         Some(Overlay::Settings(panel)) => render_settings_panel(theme, state, panel, width),
+        Some(Overlay::ModelPicker(picker)) => render_model_picker(theme, picker, width),
+        Some(Overlay::Thinking(selector)) => render_thinking_selector(theme, selector),
+        Some(Overlay::Tree(tree)) => render_tree_overlay(theme, state, tree),
+        Some(Overlay::Rewind(rewind)) => render_rewind_overlay(theme, state, rewind),
+        Some(Overlay::HistorySearch(history)) => render_history_search(theme, history),
+        Some(Overlay::TranscriptSearch(search)) => render_transcript_search(theme, search),
+        Some(Overlay::PtyConsole(pty)) => return render_pty_console(theme, pty, width, max_height),
+        Some(Overlay::SecretPaste(prompt)) => {
+            return render_secret_paste_prompt(theme, prompt, width, max_height);
+        }
         None => {
             return PanelRows {
                 lines: Vec::new(),

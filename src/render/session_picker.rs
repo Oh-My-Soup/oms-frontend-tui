@@ -8,8 +8,8 @@ use ratatui::{
 use super::panel::{PanelContent, Row, inner_cols, row_color, style};
 use crate::{
     app::TuiAppState,
-    overlay::{SessionEntry, SessionPicker},
-    theme::OmsTheme,
+    overlay::{SessionEntry, SessionPicker, SessionScope},
+    theme::{OmsTheme, SymbolPreset},
 };
 
 /// From this width on, a session has a second row with details.
@@ -31,11 +31,13 @@ pub(super) fn render_session_picker<'state>(
     let mut body = Vec::with_capacity(visible.len() * rows_each);
     for (index, session) in visible.iter().enumerate() {
         let is_selected = index == selected;
+        let is_pinned = picker.is_pinned(session.session_id);
         body.push(headline_row(
             theme,
             session,
             state.chrome.now_ms,
             is_selected,
+            is_pinned,
             rows_each == 1,
         ));
         if rows_each == 2 {
@@ -59,12 +61,17 @@ pub(super) fn render_session_picker<'state>(
     }
 
     let total = picker.total();
-    let count = match (picker.has_more(), visible.len() == total) {
+    let base_count = match (picker.has_more(), visible.len() == total) {
         _ if picker.is_loading() => String::new(),
         (false, true) => total.to_string(),
         (false, false) => format!("{} of {total}", visible.len()),
         (true, true) => format!("the last {total}"),
         (true, false) => format!("{} of the last {total}", visible.len()),
+    };
+    let count = match picker.scope() {
+        SessionScope::AllFolders => base_count,
+        SessionScope::CurrentFolder if base_count.is_empty() => "this folder".to_owned(),
+        SessionScope::CurrentFolder => format!("{base_count} · this folder"),
     };
     let entry_rows = if is_empty { 1 } else { rows_each };
     let start = selected * entry_rows;
@@ -77,9 +84,9 @@ pub(super) fn render_session_picker<'state>(
         entry_rows,
         details: Vec::new(),
         hints: if picker.is_at_start() {
-            "↑/↓ choose · enter resume · type to filter · esc new session"
+            "↑/↓ choose · enter resume · tab folder/all · ctrl+s pin · del delete · esc new session"
         } else {
-            "↑/↓ choose · enter resume · type to filter · esc close"
+            "↑/↓ choose · enter resume · tab folder/all · ctrl+s pin · del delete · esc close"
         },
     }
 }
@@ -90,6 +97,7 @@ fn headline_row(
     session: &SessionEntry,
     now_ms: u64,
     is_selected: bool,
+    is_pinned: bool,
     has_number: bool,
 ) -> Row {
     let marker = if is_selected {
@@ -102,6 +110,14 @@ fn headline_row(
         headline = headline.add_modifier(Modifier::BOLD);
     }
     let mut left = vec![Span::styled(marker, style(theme, theme.accent))];
+    if is_pinned {
+        let pin = if theme.symbol_preset == SymbolPreset::Ascii {
+            "* "
+        } else {
+            "★ "
+        };
+        left.push(Span::styled(pin, style(theme, theme.accent)));
+    }
     if has_number {
         left.push(Span::styled(
             format!("#{} ", session.session_id.as_u64()),

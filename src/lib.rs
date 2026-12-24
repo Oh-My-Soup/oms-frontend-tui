@@ -22,6 +22,7 @@
 pub mod actions;
 pub mod app;
 pub mod approval;
+pub mod autocomplete;
 pub mod composer;
 pub mod overlay;
 pub mod render;
@@ -48,17 +49,32 @@ pub use approval::{
     TrustedApprovalDriver, TrustedKeyDecision, TrustedTuiApprovalChannel,
     UntrustedFrontendUiHandle, UntrustedUiEvent,
 };
+pub use autocomplete::{
+    ActiveCompletionPopup, ActiveEmojiQuery, ActiveHashQuery, ActiveMentionQuery,
+    AutocompleteCatalog, AutocompleteSuggestion, CompletionPopupKind, EMOJI_SHORTCODES,
+    EmojiSuggestion, HashSuggestion, MAX_MENTION_ITEMS_PER_SCOPE, MentionCandidate, MentionCatalog,
+    MentionScopeId, PromptActionKind, RefCandidate, SuggestionKind, emoji_suggestions,
+    hash_suggestions, lookup_emoji_shortcode, parse_emoji_at_cursor, parse_hash_at_cursor,
+    parse_mention_at_cursor, rank_mention_candidates, resolve_completion_popup,
+    resolve_mid_prompt_skill, try_inline_emoji_replace,
+};
 pub use composer::{
     AtomDocument, AtomKind, AttachmentKind, CharJumpDirection, ComposerAttachment, ComposerEditor,
     ComposerInputMode, ComposerShapeId, KillDirection, KillRing, LARGE_PASTE_MAX_CHARS,
     LARGE_PASTE_MAX_LINES, MAX_ATOMS_PER_DOCUMENT, MAX_COMPOSER_ATTACHMENTS, MAX_KILL_ENTRY_BYTES,
     MAX_KILL_RING_ENTRIES, MAX_UNDO_DEPTH, MAX_UNDO_TOTAL_BYTES, PastedSecretMatch,
     PendingSecretPaste, PositionedAtom, RenderedComposer, composer_border_color, format_byte_size,
-    redact_detected_secrets, render_composer, render_composer_in_height, render_slash_popup,
-    scan_pasted_secrets,
+    redact_detected_secrets, render_completion_popup, render_composer, render_composer_in_height,
+    render_slash_popup, scan_pasted_secrets,
 };
 pub use overlay::{
-    FilterInput, Overlay, SelectionStep, SessionEntry, SessionPicker, SettingChange, SettingsPanel,
+    FilterInput, HistorySearchOverlay, HostUiDialogState, MAX_MODEL_PICKER_ENTRIES,
+    MAX_PTY_SCROLLBACK_LINES, MAX_REWIND_ENTRIES, MAX_TREE_OVERLAY_NODES, ModelPicker,
+    ModelPickerEntry, Overlay, PtyConsoleOverlay, RewindEntry, RewindOverlay, SecretPasteChoice,
+    SecretPasteOverlay, SelectionStep, SessionEntry, SessionPicker, SessionScope, SettingChange,
+    SettingsPanel, THINKING_EFFORT_OPTIONS, ThinkingSelector, TranscriptSearchHit,
+    TranscriptSearchOverlay, TreeFilter, TreeNodeEntry, TreeNodeRole, TreeOverlay,
+    encode_key_to_pty_bytes, request_id_of,
 };
 pub use render::{
     COLLAPSED_TOOL_BODY_LIMIT, buffer_to_string, format_age, render_frame, render_oh_my_soup_frame,
@@ -68,7 +84,9 @@ pub use settings::{
     ApprovalIndicator, SettingChoice, SettingGroup, SettingKey, SettingRow, SettingsSnapshot,
 };
 pub use slash::{
-    BUILTIN_SLASH_COMMANDS, PopupEntry, SlashArgument, SlashCategory, SlashCommandSpec,
+    BUILTIN_SLASH_COMMANDS, FrecencyTracker, MAX_FRECENCY_COMMANDS, PopupEntry,
+    SkillCompletionEntry, SlashArgument, SlashBadgeContext, SlashCategory, SlashCommandSpec,
+    description_match_score, slash_popup_entries_with_context, subsequence_score,
 };
 pub use status_bar::{
     RenderedStatus, StatusAttachment, StatusBarInput, format_context_window, format_workspace_cwd,

@@ -63,7 +63,9 @@ impl InteractiveTuiSession {
         let (key, is_typed) = match event {
             TerminalInputEvent::Key(key) | TerminalInputEvent::BurstKey(key) => (*key, true),
             TerminalInputEvent::PastedKey(key) => (*key, false),
-            TerminalInputEvent::Paste(_) | TerminalInputEvent::Resize(_, _) => return false,
+            TerminalInputEvent::Paste(_)
+            | TerminalInputEvent::Mouse(_)
+            | TerminalInputEvent::Resize(_, _) => return false,
         };
         if key.kind == KeyEventKind::Release || ends_session(key) {
             return false;
@@ -101,7 +103,7 @@ impl InteractiveTuiSession {
         now: Instant,
     ) -> bool {
         let typed = match event {
-            TerminalInputEvent::Resize(_, _) => return false,
+            TerminalInputEvent::Resize(_, _) | TerminalInputEvent::Mouse(_) => return false,
             TerminalInputEvent::Key(key)
                 if key.kind == KeyEventKind::Release || ends_session(*key) =>
             {
