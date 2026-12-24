@@ -488,3 +488,72 @@ fn live_tool_outcomes_and_progress_are_bounded_in_memory() {
     assert_eq!(hits_after, hits_before + 1);
     assert_eq!(misses_after, misses_before);
 }
+
+#[test]
+fn live_tool_sections_stay_within_byte_cap_when_artifact_metadata_exceeds_remaining_budget() {
+    let mut state = new_state();
+    finish_tool(
+        &mut state,
+        ToolOutcome::Completed {
+            output: ToolOutput {
+                content_blocks: vec![
+                    ContentBlock::Text {
+                        text: "a".repeat(64 * 1024 - 96),
+                    },
+                    ContentBlock::ArtifactRef {
+                        blob_ref: BlobRef::new("blob-tail").expect("blob ref"),
+                        media_type: "m".repeat(120),
+                        label: Some(String::new()),
+                    },
+                ],
+                details_json: serde_json::Value::Null,
+                is_error: false,
+                artifacts: vec![
+                    ToolArtifact {
+                        name: "b".repeat(64 * 1024 - 136),
+                        media_type: "t".to_owned(),
+                        blob_ref: BlobRef::new("blob-first").expect("blob ref"),
+                        digest: ContentDigest::sha256_of(b"first"),
+                        byte_size: 1,
+                    },
+                    ToolArtifact {
+                        name: String::new(),
+                        media_type: "m".repeat(140),
+                        blob_ref: BlobRef::new("blob-second").expect("blob ref"),
+                        digest: ContentDigest::sha256_of(b"second"),
+                        byte_size: 1_024,
+                    },
+                ],
+            },
+        },
+    );
+
+    let Some(TranscriptEntry::Tool(view)) = state.transcript.first() else {
+        panic!("expected tool entry");
+    };
+    let output_bytes: usize = view.output_text.iter().map(String::len).sum();
+    assert!(
+        output_bytes <= 64 * 1024,
+        "output_text exceeded 64 KiB cap: {output_bytes}"
+    );
+    assert!(
+        view.output_text
+            .last()
+            .is_some_and(|line| line.contains("more bytes are stored but not shown")),
+        "tail ArtifactRef should report truncation: {:?}",
+        view.output_text.last()
+    );
+
+    let artifact_bytes: usize = view.artifacts.iter().map(String::len).sum();
+    assert!(
+        artifact_bytes <= 64 * 1024,
+        "artifacts exceeded 64 KiB cap: {artifact_bytes}"
+    );
+    assert!(
+        view.artifacts
+            .last()
+            .is_some_and(|line| line.contains("more bytes are stored but not shown")),
+        "tail ToolArtifact should report truncation: {:?}",
+        view.artifacts.last()
+    );
+}

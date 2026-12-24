@@ -151,10 +151,14 @@ pub(super) fn apply_tool_outcome(
         } => {
             view.state = EffectLifecycleState::Failed;
             view.is_error = true;
-            let code = shown_text(error_code, limits.block_bytes.min(MAX_TOOL_NAME_BYTES));
-            let prefix = format!("failed [{code}] (retryable={retryable}): ");
-            view.terminal_summary =
-                Some(format_bounded_summary(&prefix, message, limits.block_bytes));
+            let mid = format!("] (retryable={retryable}): ");
+            view.terminal_summary = Some(format_prefixed_with_meta(
+                "failed [",
+                error_code,
+                &mid,
+                message,
+                limits.block_bytes,
+            ));
         }
         ToolOutcome::Denied {
             reason,
@@ -189,35 +193,138 @@ pub(super) fn apply_tool_outcome(
     }
 }
 
-fn format_bounded_summary(prefix: &str, detail: &str, limit: usize) -> String {
-    let detail_budget = limit.saturating_sub(prefix.len());
-    if detail.len() <= detail_budget {
-        format!("{prefix}{}", sanitize_terminal_text(detail))
-    } else if detail_budget >= MAX_NOTE_BYTES {
-        format!("{prefix}{}", shown_text(detail, detail_budget))
-    } else {
-        let preview = detail
-            .get(..detail.floor_char_boundary(limit))
-            .unwrap_or_default();
-        let combined = format!("{prefix}{}", sanitize_terminal_text(preview));
-        shown_text(&combined, limit)
+/// A piece of a formatted line, either already sanitized framing text or untrusted input.
+enum TextPart<'a> {
+    Literal(&'a str),
+    Untrusted(&'a str),
+}
+
+/// Truncate a sequence of literal and untrusted segments to at most `limit` bytes, sanitizing each
+/// untrusted segment independently and reporting the exact raw byte count omitted when room allows.
+fn truncate_parts(parts: &[TextPart<'_>], limit: usize) -> String {
+    let take_prefix = |budget: usize| -> (String, usize) {
+        let mut out = String::new();
+        let mut room = budget;
+        let mut omitted = 0usize;
+        let mut truncated = false;
+        for part in parts {
+            let (raw, untrusted) = match part {
+                TextPart::Literal(text) => (*text, false),
+                TextPart::Untrusted(text) => (*text, true),
+            };
+            if truncated {
+                omitted = omitted.saturating_add(raw.len());
+                continue;
+            }
+            let shown = raw.get(..raw.floor_char_boundary(room)).unwrap_or_default();
+            if untrusted {
+                out.push_str(&sanitize_terminal_text(shown));
+            } else {
+                out.push_str(shown);
+            }
+            room = room.saturating_sub(shown.len());
+            if shown.len() < raw.len() {
+                truncated = true;
+                omitted = omitted.saturating_add(raw.len().saturating_sub(shown.len()));
+            }
+        }
+        (out, omitted)
+    };
+
+    match limit.checked_sub(MAX_NOTE_BYTES) {
+        Some(room) => {
+            let (out, omitted) = take_prefix(room);
+            if omitted > 0 {
+                format!("{out}\n… {omitted} more bytes are stored but not shown.")
+            } else {
+                out
+            }
+        }
+        None => take_prefix(limit).0,
     }
+}
+
+fn format_bounded_summary(prefix: &str, detail: &str, limit: usize) -> String {
+    format_wrapped_text(prefix, detail, "", limit)
 }
 
 fn format_wrapped_text(prefix: &str, body: &str, suffix: &str, limit: usize) -> String {
     let overhead = prefix.len().saturating_add(suffix.len());
-    let body_budget = limit.saturating_sub(overhead);
-    if body.len() <= body_budget {
-        format!("{prefix}{}{suffix}", sanitize_terminal_text(body))
-    } else if body_budget >= MAX_NOTE_BYTES {
-        format!("{prefix}{}{suffix}", shown_text(body, body_budget))
-    } else {
-        let preview = body
-            .get(..body.floor_char_boundary(limit))
-            .unwrap_or_default();
-        let combined = format!("{prefix}{}{suffix}", sanitize_terminal_text(preview));
-        shown_text(&combined, limit)
+    if let Some(body_budget) = limit.checked_sub(overhead) {
+        if body.len() <= body_budget {
+            return format!("{prefix}{}{suffix}", sanitize_terminal_text(body));
+        }
+        if body_budget >= MAX_NOTE_BYTES {
+            return format!("{prefix}{}{suffix}", shown_text(body, body_budget));
+        }
     }
+    truncate_parts(
+        &[
+            TextPart::Literal(prefix),
+            TextPart::Untrusted(body),
+            TextPart::Literal(suffix),
+        ],
+        limit,
+    )
+}
+
+fn format_labeled_with_meta(
+    open: &str,
+    primary: &str,
+    mid: &str,
+    meta: &str,
+    close: &str,
+    limit: usize,
+) -> String {
+    let clean_meta = shown_text(meta, MAX_TOOL_NAME_BYTES);
+    let suffix = format!("{mid}{clean_meta}{close}");
+    let overhead = open.len().saturating_add(suffix.len());
+    if let Some(primary_budget) = limit.checked_sub(overhead) {
+        if primary.len() <= primary_budget {
+            return format!("{open}{}{suffix}", sanitize_terminal_text(primary));
+        }
+        if primary_budget >= MAX_NOTE_BYTES {
+            return format!("{open}{}{suffix}", shown_text(primary, primary_budget));
+        }
+    }
+    truncate_parts(
+        &[
+            TextPart::Literal(open),
+            TextPart::Untrusted(primary),
+            TextPart::Literal(mid),
+            TextPart::Untrusted(meta),
+            TextPart::Literal(close),
+        ],
+        limit,
+    )
+}
+
+fn format_prefixed_with_meta(
+    open: &str,
+    meta: &str,
+    mid: &str,
+    primary: &str,
+    limit: usize,
+) -> String {
+    let clean_meta = shown_text(meta, MAX_TOOL_NAME_BYTES);
+    let prefix = format!("{open}{clean_meta}{mid}");
+    if let Some(primary_budget) = limit.checked_sub(prefix.len()) {
+        if primary.len() <= primary_budget {
+            return format!("{prefix}{}", sanitize_terminal_text(primary));
+        }
+        if primary_budget >= MAX_NOTE_BYTES {
+            return format!("{prefix}{}", shown_text(primary, primary_budget));
+        }
+    }
+    truncate_parts(
+        &[
+            TextPart::Literal(open),
+            TextPart::Untrusted(meta),
+            TextPart::Literal(mid),
+            TextPart::Untrusted(primary),
+        ],
+        limit,
+    )
 }
 
 fn format_content_block(block: &ContentBlock, limit: usize) -> String {
@@ -231,11 +338,8 @@ fn format_content_block(block: &ContentBlock, limit: usize) -> String {
             media_type,
             label,
         } => {
-            let part_limit = limit.min(MAX_BLOCK_BYTES);
             let lbl = label.as_deref().unwrap_or(blob_ref.as_str());
-            let clean_media = shown_text(media_type, part_limit.min(MAX_TOOL_NAME_BYTES));
-            let suffix = format!(" ({clean_media})]");
-            format_wrapped_text("[artifact: ", lbl, &suffix, limit)
+            format_labeled_with_meta("[artifact: ", lbl, " (", media_type, ")]", limit)
         }
         ContentBlock::Redacted { reason, .. } => {
             format_wrapped_text("[redacted: ", reason, "]", limit)
@@ -243,12 +347,7 @@ fn format_content_block(block: &ContentBlock, limit: usize) -> String {
         ContentBlock::ImageRef {
             blob_ref,
             media_type,
-        } => {
-            let part_limit = limit.min(MAX_BLOCK_BYTES);
-            let clean_media = shown_text(media_type, part_limit.min(MAX_TOOL_NAME_BYTES));
-            let suffix = format!(" ({clean_media})]");
-            format_wrapped_text("[image: ", blob_ref.as_str(), &suffix, limit)
-        }
+        } => format_labeled_with_meta("[image: ", blob_ref.as_str(), " (", media_type, ")]", limit),
         ContentBlock::ToolCall(spec) => {
             format_wrapped_text("[tool_call: ", &spec.tool_name, "]", limit)
         }
@@ -304,9 +403,15 @@ fn extract_sanitized_content_blocks(output: &ToolOutput, limits: OutcomeLimits) 
 }
 
 fn format_artifact_line(artifact: &ToolArtifact, limit: usize) -> String {
-    let clean_media = shown_text(&artifact.media_type, limit.min(MAX_TOOL_NAME_BYTES));
-    let suffix = format!(" ({clean_media}, {} bytes)", artifact.byte_size);
-    format_wrapped_text("", &artifact.name, &suffix, limit)
+    let close = format!(", {} bytes)", artifact.byte_size);
+    format_labeled_with_meta(
+        "",
+        &artifact.name,
+        " (",
+        &artifact.media_type,
+        &close,
+        limit,
+    )
 }
 
 fn extract_sanitized_artifacts(output: &ToolOutput, limits: OutcomeLimits) -> Vec<String> {
@@ -494,6 +599,213 @@ impl DetailLines {
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use oms_contracts::{
+        BlobRef, ContentBlock, ContentDigest, EffectLifecycleState, LogicalCallId, ToolArtifact,
+        ToolOutcome,
+    };
+
+    use super::*;
+
+    fn empty_tool_view() -> ToolExecutionView {
+        ToolExecutionView {
+            logical_call_id: LogicalCallId::new(1),
+            tool_name: "shell".to_owned(),
+            state: EffectLifecycleState::Dispatched,
+            progress_messages: Vec::new(),
+            bytes_processed: None,
+            total_bytes: None,
+            output_text: Vec::new(),
+            details_lines: Vec::new(),
+            artifacts: Vec::new(),
+            is_error: false,
+            terminal_summary: None,
+        }
+    }
+
+    #[test]
+    fn wrapped_text_and_summary_never_exceed_limit_when_overhead_exceeds_budget() {
+        let long_suffix = format!(" ({})]", "m".repeat(120));
+        let prefix = "[artifact: ";
+        let total_wrapped = prefix.len() + long_suffix.len();
+
+        for limit in [0, 1, 10, 40, MAX_NOTE_BYTES - 1, MAX_NOTE_BYTES, 100, 125] {
+            let out = format_wrapped_text(prefix, "", &long_suffix, limit);
+            assert!(
+                out.len() <= limit,
+                "limit={limit}, len={}, out={out:?}",
+                out.len()
+            );
+            if limit >= MAX_NOTE_BYTES {
+                let shown_raw = limit - MAX_NOTE_BYTES;
+                let expected_omitted = total_wrapped - shown_raw;
+                assert!(
+                    out.ends_with(&format!(
+                        "\n… {expected_omitted} more bytes are stored but not shown."
+                    )),
+                    "limit={limit}, out={out:?}"
+                );
+            }
+        }
+
+        let long_prefix = "cancelled (non_execution_proven=false): ";
+        for limit in [0, 1, 15, long_prefix.len() - 1] {
+            let out = format_bounded_summary(long_prefix, "", limit);
+            assert!(
+                out.len() <= limit,
+                "limit={limit}, len={}, out={out:?}",
+                out.len()
+            );
+        }
+
+        let very_long_prefix = format!("failed [{}] (retryable=false): ", "E".repeat(100));
+        let out = format_bounded_summary(&very_long_prefix, "", 100);
+        assert!(out.len() <= 100, "len={}, out={out:?}", out.len());
+        let expected_omitted = very_long_prefix.len() - (100 - MAX_NOTE_BYTES);
+        assert!(
+            out.ends_with(&format!(
+                "\n… {expected_omitted} more bytes are stored but not shown."
+            )),
+            "out={out:?}"
+        );
+    }
+
+    #[test]
+    fn wrapped_text_and_summary_report_true_omitted_bytes_even_when_ansi_shrinks_prefix() {
+        // Case 1: summary with `detail_budget < MAX_NOTE_BYTES` and ANSI-heavy detail whose
+        // `limit`-byte prefix shrinks below `limit` after sanitization.
+        let prefix = "cancelled (non_execution_proven=false): ";
+        let ansi_detail = format!("{}{}", "\x1b[31m".repeat(15), "r".repeat(500));
+        let limit = 100;
+        let out = format_bounded_summary(prefix, &ansi_detail, limit);
+        assert!(out.len() <= limit, "len={}, out={out:?}", out.len());
+        let expected_omitted = (prefix.len() + ansi_detail.len()) - (limit - MAX_NOTE_BYTES);
+        assert!(
+            out.ends_with(&format!(
+                "\n… {expected_omitted} more bytes are stored but not shown."
+            )),
+            "expected {expected_omitted} omitted bytes, got {out:?}"
+        );
+
+        // Case 2: wrapped text where `prefix.len() < room`, `body_budget < MAX_NOTE_BYTES`, and
+        // ANSI escapes inside the sliced body shrink it well below `limit`.
+        let wrap_prefix = "[artifact: ";
+        let wrap_suffix = " (application/vnd.custom-long-media-type)]";
+        let ansi_body = format!("{}{}", "\x1b[31m".repeat(20), "a".repeat(500));
+        let wrap_limit = 110;
+        let wrapped = format_wrapped_text(wrap_prefix, &ansi_body, wrap_suffix, wrap_limit);
+        assert!(
+            wrapped.len() <= wrap_limit,
+            "len={}, wrapped={wrapped:?}",
+            wrapped.len()
+        );
+        let expected_wrap_omitted = (wrap_prefix.len() + ansi_body.len() + wrap_suffix.len())
+            - (wrap_limit - MAX_NOTE_BYTES);
+        assert!(
+            wrapped.ends_with(&format!(
+                "\n… {expected_wrap_omitted} more bytes are stored but not shown."
+            )),
+            "expected {expected_wrap_omitted} omitted bytes, got {wrapped:?}"
+        );
+
+        // Case 3: plain long detail in `budget < MAX_NOTE_BYTES` reports true total omitted bytes.
+        let plain_detail = "d".repeat(500);
+        let plain_out = format_bounded_summary(prefix, &plain_detail, limit);
+        assert!(plain_out.len() <= limit);
+        let expected_plain_omitted = (prefix.len() + plain_detail.len()) - (limit - MAX_NOTE_BYTES);
+        assert!(
+            plain_out.ends_with(&format!(
+                "\n… {expected_plain_omitted} more bytes are stored but not shown."
+            )),
+            "expected {expected_plain_omitted} omitted bytes, got {plain_out:?}"
+        );
+
+        // Case 4: unterminated escape sequence in body never swallows the truncation note.
+        let open_escape = format!("a\x1b]{}", "x".repeat(500));
+        let safe = format_wrapped_text(wrap_prefix, &open_escape, wrap_suffix, wrap_limit);
+        assert!(safe.len() <= wrap_limit);
+        assert!(safe.starts_with("[artifact: a\n… "), "got {safe:?}");
+        assert!(
+            safe.ends_with(" more bytes are stored but not shown."),
+            "got {safe:?}"
+        );
+    }
+
+    #[test]
+    fn artifact_and_failed_metadata_respect_tight_limits_without_double_truncation() {
+        let artifact_block = ContentBlock::ArtifactRef {
+            blob_ref: BlobRef::new("blob-1").expect("blob ref"),
+            media_type: "m".repeat(500),
+            label: Some(String::new()),
+        };
+        let artifact = ToolArtifact {
+            name: String::new(),
+            media_type: "m".repeat(500),
+            blob_ref: BlobRef::new("blob-1").expect("blob ref"),
+            digest: ContentDigest::sha256_of(b"artifact"),
+            byte_size: 1_024,
+        };
+
+        for limit in [0, 12, MAX_NOTE_BYTES - 1, MAX_NOTE_BYTES, 100, 180] {
+            let block_line = format_content_block(&artifact_block, limit);
+            assert!(
+                block_line.len() <= limit,
+                "block limit={limit}, len={}, line={block_line:?}",
+                block_line.len()
+            );
+            assert!(
+                block_line.matches("more bytes are stored").count() <= 1,
+                "double truncation note: {block_line:?}"
+            );
+
+            let art_line = format_artifact_line(&artifact, limit);
+            assert!(
+                art_line.len() <= limit,
+                "artifact limit={limit}, len={}, line={art_line:?}",
+                art_line.len()
+            );
+            assert!(
+                art_line.matches("more bytes are stored").count() <= 1,
+                "double truncation note: {art_line:?}"
+            );
+
+            for outcome in [
+                ToolOutcome::Failed {
+                    error_code: "E".repeat(500),
+                    message: String::new(),
+                    retryable: false,
+                },
+                ToolOutcome::Denied {
+                    reason: String::new(),
+                    hard_denial: true,
+                },
+                ToolOutcome::Cancelled {
+                    reason: format!("{}{}", "\x1b[31m".repeat(15), "c".repeat(400)),
+                    non_execution_proven: false,
+                },
+                ToolOutcome::OutcomeUnknown {
+                    reason: String::new(),
+                    last_observed_state: EffectLifecycleState::Dispatched,
+                },
+            ] {
+                let mut view = empty_tool_view();
+                apply_tool_outcome(&mut view, &outcome, OutcomeLimits::for_hydration(limit));
+                let summary = view.terminal_summary.expect("outcome summary");
+                assert!(
+                    summary.len() <= limit,
+                    "outcome={outcome:?}, limit={limit}, len={}, summary={summary:?}",
+                    summary.len()
+                );
+                assert!(
+                    summary.matches("more bytes are stored").count() <= 1,
+                    "double truncation note: {summary:?}"
+                );
             }
         }
     }
