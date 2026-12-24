@@ -24,16 +24,18 @@ mod tool_card;
 mod transcript;
 mod working_row;
 
-pub(crate) use self::palette::reduce_to_256_colors;
 pub use self::{
     code_grammars::{CodeLanguage, LexerState, SyntaxTokenKind, tokenize_code_line},
     frame::{
         FrameLayoutMetrics, render_frame, render_oh_my_soup_frame,
         render_oh_my_soup_frame_with_metrics,
     },
-    markdown_inline::{encode_osc8_hyperlink, strip_osc8_hyperlinks},
-    markdown_math::format_latex_math,
+    markdown_inline::{
+        RenderedHyperlink, encode_osc8_hyperlink, strip_osc8_hyperlinks, write_osc8_hyperlinks,
+    },
+    markdown_math::{MAX_LATEX_MATH_DEPTH, format_latex_math},
     session_picker::format_age,
     snapshot::{buffer_to_string, render_oh_my_soup_to_test_buffer, render_to_test_buffer},
     tool_card::COLLAPSED_TOOL_BODY_LIMIT,
 };
+pub(crate) use self::{markdown_inline::EntryHyperlink, palette::reduce_to_256_colors};

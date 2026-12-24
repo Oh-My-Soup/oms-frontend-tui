@@ -10,7 +10,7 @@ use crate::{slash::subsequence_score, tsp::sanitize_single_line};
 pub const MAX_MODEL_PICKER_ENTRIES: usize = 512;
 
 /// One selectable model entry in the Model Picker/Hub.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct ModelPickerEntry {
     pub model_id: String,
     pub display_name: String,
@@ -24,14 +24,54 @@ pub struct ModelPickerEntry {
     pub is_active: bool,
 }
 
+impl PartialEq for ModelPickerEntry {
+    fn eq(&self, other: &Self) -> bool {
+        self.model_id == other.model_id
+            && self.display_name == other.display_name
+            && self.provider == other.provider
+            && self.context_window == other.context_window
+            && opt_f64_eq(self.input_cost_per_million, other.input_cost_per_million)
+            && opt_f64_eq(self.output_cost_per_million, other.output_cost_per_million)
+            && self.supports_thinking == other.supports_thinking
+            && self.supports_vision == other.supports_vision
+            && self.assigned_roles == other.assigned_roles
+            && self.is_active == other.is_active
+    }
+}
+
+/// Sound because [`PartialEq`] compares optional cost floats via canonical `f64` bit keys, which
+/// define a total equivalence relation across all `f64` bit patterns (including `NaN` and `-0.0`).
 impl Eq for ModelPickerEntry {}
 
+fn canonical_f64_bits(val: f64) -> Option<u64> {
+    if val.is_nan() {
+        None
+    } else {
+        // IEEE 754: `-0.0 + 0.0` normalizes to `+0.0` without altering any other finite/infinite value.
+        Some((val + 0.0).to_bits())
+    }
+}
+
+fn opt_f64_eq(left: Option<f64>, right: Option<f64>) -> bool {
+    match (left, right) {
+        (Some(lhs), Some(rhs)) => canonical_f64_bits(lhs) == canonical_f64_bits(rhs),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
 impl ModelPickerEntry {
-    /// Sanitize all display fields against terminal escape injection.
+    /// Sanitize all display fields against terminal escape injection and drop non-finite costs.
     pub fn sanitized(mut self) -> Self {
         self.model_id = sanitize_single_line(&self.model_id);
         self.display_name = sanitize_single_line(&self.display_name);
         self.provider = sanitize_single_line(&self.provider);
+        self.input_cost_per_million = self
+            .input_cost_per_million
+            .filter(|cost| cost.is_finite() && *cost >= 0.0);
+        self.output_cost_per_million = self
+            .output_cost_per_million
+            .filter(|cost| cost.is_finite() && *cost >= 0.0);
         self
     }
 
@@ -246,5 +286,31 @@ mod tests {
         picker.edit_filter(|filter| filter.push_str("gp5"));
         assert_eq!(picker.visible().len(), 1);
         assert_eq!(picker.visible()[0].model_id, "gpt-5");
+    }
+
+    #[test]
+    fn model_picker_entry_eq_is_reflexive_for_nan_and_normalizes_signed_zero() {
+        let base = |inp: Option<f64>, out: Option<f64>| ModelPickerEntry {
+            model_id: "m".to_owned(),
+            display_name: "M".to_owned(),
+            provider: "p".to_owned(),
+            context_window: 1000,
+            input_cost_per_million: inp,
+            output_cost_per_million: out,
+            supports_thinking: false,
+            supports_vision: false,
+            assigned_roles: Vec::new(),
+            is_active: false,
+        };
+
+        let nan_entry = base(Some(f64::NAN), Some(-f64::NAN));
+        assert_eq!(nan_entry, nan_entry);
+        assert_eq!(nan_entry, base(Some(f64::NAN), Some(f64::NAN)));
+        assert_ne!(nan_entry, base(None, None));
+        assert_eq!(base(Some(-0.0), Some(0.0)), base(Some(0.0), Some(-0.0)));
+
+        let sanitized = nan_entry.sanitized();
+        assert_eq!(sanitized.input_cost_per_million, None);
+        assert_eq!(sanitized.output_cost_per_million, None);
     }
 }

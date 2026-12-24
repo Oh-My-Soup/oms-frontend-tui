@@ -11,24 +11,27 @@ use ratatui::{
 use super::{
     code_grammars::{CodeLanguage, LexerState},
     code_highlight::highlight_code_lines_with_state,
-    markdown_inline::{InlineLinkContext, parse_inline_markdown_spans},
+    markdown_inline::{
+        EntryHyperlink, InlineLinkContext, LineHyperlink, parse_inline_markdown_with_links,
+    },
     markdown_math::render_latex_block,
     markdown_mermaid::render_mermaid_diagram,
     markdown_table::{parse_markdown_table, render_markdown_table},
 };
 use crate::{
-    text_layout::{expand_tabs, wrap_plain_text},
+    text_layout::{display_width, expand_tabs, wrap_plain_text},
     theme::{OmsTheme, SymbolPreset},
 };
 
-/// Render assistant Markdown prose with explicit streaming completion and link-hints flags.
+/// Render assistant Markdown prose with explicit streaming completion and link-hints flags,
+/// returning both styled lines and line-relative OSC 8 hyperlink metadata.
 pub(super) fn render_assistant_markdown_with_options(
     theme: &OmsTheme,
     text: &str,
     width: usize,
     completed: bool,
     show_link_hints: bool,
-) -> Vec<Line<'static>> {
+) -> (Vec<Line<'static>>, Vec<EntryHyperlink>) {
     let sym = theme.symbols();
     let is_ascii = theme.symbol_preset == SymbolPreset::Ascii;
     let term_bg = theme.terminal_bg.to_ratatui();
@@ -62,7 +65,22 @@ pub(super) fn render_assistant_markdown_with_options(
     let expanded = expand_tabs(text);
     let raw_lines: Vec<&str> = expanded.split('\n').collect();
     let mut out: Vec<Line<'static>> = Vec::new();
+    let mut entry_links: Vec<EntryHyperlink> = Vec::new();
     let mut links = InlineLinkContext::new(show_link_hints);
+
+    let push_links =
+        |dest: &mut Vec<EntryHyperlink>, line_idx: usize, found: Vec<LineHyperlink>| {
+            for link in found {
+                dest.push(EntryHyperlink {
+                    line_idx,
+                    col: link.col,
+                    label: link.label,
+                    url: link.url,
+                    id: link.id,
+                    osc8: link.osc8,
+                });
+            }
+        };
 
     let mut idx = 0usize;
     let mut in_fence = false;
@@ -241,14 +259,23 @@ pub(super) fn render_assistant_markdown_with_options(
                 .into_iter()
                 .enumerate()
             {
-                let mut row_spans = Vec::new();
-                if wrap_idx == 0 {
-                    row_spans.push(Span::styled(format!("{inset}{pad}{glyph}"), marker_style));
+                let prefix = if wrap_idx == 0 {
+                    format!("{inset}{pad}{glyph}")
                 } else {
-                    row_spans.push(Span::raw(format!("{inset}{pad}  ")));
-                }
-                row_spans.extend(parse_inline_markdown_spans(theme, &part, &mut links));
+                    format!("{inset}{pad}  ")
+                };
+                let prefix_cols = display_width(&prefix);
+                let mut row_spans = vec![if wrap_idx == 0 {
+                    Span::styled(prefix, marker_style)
+                } else {
+                    Span::raw(prefix)
+                }];
+                let (inline_spans, line_links) =
+                    parse_inline_markdown_with_links(theme, &part, prefix_cols, &mut links);
+                row_spans.extend(inline_spans);
+                let line_idx = out.len();
                 out.push(Line::from(row_spans));
+                push_links(&mut entry_links, line_idx, line_links);
             }
             idx += 1;
             continue;
@@ -269,14 +296,23 @@ pub(super) fn render_assistant_markdown_with_options(
                 .into_iter()
                 .enumerate()
             {
-                let mut row_spans = Vec::new();
-                if wrap_idx == 0 {
-                    row_spans.push(Span::styled(format!("{inset}{pad}{bullet} "), bullet_style));
+                let prefix = if wrap_idx == 0 {
+                    format!("{inset}{pad}{bullet} ")
                 } else {
-                    row_spans.push(Span::raw(format!("{inset}{pad}  ")));
-                }
-                row_spans.extend(parse_inline_markdown_spans(theme, &part, &mut links));
+                    format!("{inset}{pad}  ")
+                };
+                let prefix_cols = display_width(&prefix);
+                let mut row_spans = vec![if wrap_idx == 0 {
+                    Span::styled(prefix, bullet_style)
+                } else {
+                    Span::raw(prefix)
+                }];
+                let (inline_spans, line_links) =
+                    parse_inline_markdown_with_links(theme, &part, prefix_cols, &mut links);
+                row_spans.extend(inline_spans);
+                let line_idx = out.len();
                 out.push(Line::from(row_spans));
+                push_links(&mut entry_links, line_idx, line_links);
             }
             idx += 1;
             continue;
@@ -293,14 +329,23 @@ pub(super) fn render_assistant_markdown_with_options(
                 .into_iter()
                 .enumerate()
             {
-                let mut row_spans = Vec::new();
-                if wrap_idx == 0 {
-                    row_spans.push(Span::styled(format!("{inset}{pad}{marker}"), bullet_style));
+                let prefix = if wrap_idx == 0 {
+                    format!("{inset}{pad}{marker}")
                 } else {
-                    row_spans.push(Span::raw(format!("{inset}{pad}{cont_pad}")));
-                }
-                row_spans.extend(parse_inline_markdown_spans(theme, &part, &mut links));
+                    format!("{inset}{pad}{cont_pad}")
+                };
+                let prefix_cols = display_width(&prefix);
+                let mut row_spans = vec![if wrap_idx == 0 {
+                    Span::styled(prefix, bullet_style)
+                } else {
+                    Span::raw(prefix)
+                }];
+                let (inline_spans, line_links) =
+                    parse_inline_markdown_with_links(theme, &part, prefix_cols, &mut links);
+                row_spans.extend(inline_spans);
+                let line_idx = out.len();
                 out.push(Line::from(row_spans));
+                push_links(&mut entry_links, line_idx, line_links);
             }
             idx += 1;
             continue;
@@ -313,10 +358,15 @@ pub(super) fn render_assistant_markdown_with_options(
             continue;
         }
 
+        let inset_cols = display_width(inset);
         for part in wrap_plain_text(raw_line, inner) {
             let mut row_spans = vec![Span::raw(inset.to_owned())];
-            row_spans.extend(parse_inline_markdown_spans(theme, &part, &mut links));
+            let (inline_spans, line_links) =
+                parse_inline_markdown_with_links(theme, &part, inset_cols, &mut links);
+            row_spans.extend(inline_spans);
+            let line_idx = out.len();
             out.push(Line::from(row_spans));
+            push_links(&mut entry_links, line_idx, line_links);
         }
         idx += 1;
     }
@@ -329,7 +379,7 @@ pub(super) fn render_assistant_markdown_with_options(
         out.extend(render_latex_block(theme, &math_buf, inset, width));
     }
 
-    out
+    (out, entry_links)
 }
 
 fn parse_heading(trimmed: &str) -> Option<(usize, &str)> {

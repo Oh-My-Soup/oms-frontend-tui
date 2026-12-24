@@ -77,11 +77,11 @@ pub use overlay::{
     encode_key_to_pty_bytes, request_id_of,
 };
 pub use render::{
-    COLLAPSED_TOOL_BODY_LIMIT, CodeLanguage, FrameLayoutMetrics, LexerState, SyntaxTokenKind,
-    buffer_to_string, encode_osc8_hyperlink, format_age, format_latex_math, render_frame,
-    render_oh_my_soup_frame, render_oh_my_soup_frame_with_metrics,
+    COLLAPSED_TOOL_BODY_LIMIT, CodeLanguage, FrameLayoutMetrics, LexerState, MAX_LATEX_MATH_DEPTH,
+    RenderedHyperlink, SyntaxTokenKind, buffer_to_string, encode_osc8_hyperlink, format_age,
+    format_latex_math, render_frame, render_oh_my_soup_frame, render_oh_my_soup_frame_with_metrics,
     render_oh_my_soup_to_test_buffer, render_to_test_buffer, strip_osc8_hyperlinks,
-    tokenize_code_line,
+    tokenize_code_line, write_osc8_hyperlinks,
 };
 pub use settings::{
     ApprovalIndicator, SettingChoice, SettingGroup, SettingKey, SettingRow, SettingsSnapshot,

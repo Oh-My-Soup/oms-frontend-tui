@@ -130,13 +130,17 @@ impl InteractiveTuiSession {
                 InteractiveRuntimeUpdate::Autocomplete(catalog) => {
                     self.state.autocomplete = catalog;
                 }
+                InteractiveRuntimeUpdate::ExternalEditApplied(edited) => {
+                    self.state.composer.apply_external_edit(edited);
+                }
                 InteractiveRuntimeUpdate::PtyOpened {
                     pty_id,
                     title,
                     cols,
                     rows,
                 } => {
-                    self.state.open_pty_console(pty_id, title, cols, rows);
+                    self.state
+                        .register_background_pty(pty_id, title, cols, rows);
                 }
                 InteractiveRuntimeUpdate::PtyOutput { pty_id, chunk } => {
                     self.state.push_pty_output(&pty_id, &chunk);

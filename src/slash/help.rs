@@ -72,10 +72,10 @@ Keys, by where they work.
 Send       Enter, Ctrl+M · new line: Ctrl+J, Alt+Enter, Shift+Enter
 Edit       Ctrl+A/E line · Alt+B/F word · Ctrl+W/Alt+D del word · Ctrl+U/K kill
 Ring/Undo  Ctrl+Y yank · Alt+Y yank-pop · Ctrl+- undo · Ctrl+^ redo · Ctrl+] jump
-External   Ctrl+G $EDITOR · Ctrl+Shift+V raw paste · Ctrl+R history search
+External   Ctrl+G $EDITOR · Ctrl+Shift+V raw paste · Alt+E expand paste
 History    Up, Down (vertical inside multi-line draft first) · Ctrl+R search
 View       PageUp/Down · Alt+PgUp/Dn fast · Ctrl+O full · Ctrl+Shift+O tools
-Thinking   Shift+Tab effort · Ctrl+T thinking toggle · Alt+P/M models · Alt+A hub
+Thinking   Shift+Tab/Alt+T effort · Ctrl+T trace · Alt+P/M models · Alt+A hub
 Tools/UI   Alt+/ search · Alt+O link hints · Alt+L redraw · Alt+H hide ask · F5 retry
 Turn       Esc cancel · Esc Esc rewind · Ctrl+C clear/exit · Ctrl+D EOF · Ctrl+Z
 Commands   Up, Down choose · Tab complete/scope · Enter run · Esc close

@@ -214,9 +214,15 @@ pub fn resolve_completion_popup(
 
     // 3. `@` unified mentions
     if let Some(mention_query) = parse_mention_at_cursor(text, cursor_byte) {
-        let ranked = rank_mention_candidates(&catalog.mentions, &mention_query, mention_scope_lock);
+        // Never allow a stale or empty scope lock to hide bare `@` completions.
+        let effective_lock = if mention_query.explicit_scope.is_some() {
+            None
+        } else {
+            mention_scope_lock.filter(|&scope| !catalog.mentions.scope_items(scope).is_empty())
+        };
+        let ranked = rank_mention_candidates(&catalog.mentions, &mention_query, effective_lock);
         if !ranked.is_empty() {
-            let active_scope = mention_query.explicit_scope.or(mention_scope_lock);
+            let active_scope = mention_query.explicit_scope.or(effective_lock);
             let items = ranked
                 .into_iter()
                 .map(|cand| {

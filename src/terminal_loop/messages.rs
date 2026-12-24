@@ -107,15 +107,20 @@ pub enum InteractiveRuntimeUpdate {
     RewindPoints(Vec<RewindEntry>),
     /// Host-provided autocomplete catalog (`@` mentions, `/skill:`, `#<num>` refs).
     Autocomplete(AutocompleteCatalog),
-    /// Open or focus an interactive PTY console overlay (`oms-tool-shell` `pty: true`).
+    /// Edited draft returned from an external `$VISUAL` / `$EDITOR` invocation (`Ctrl+G`).
+    ExternalEditApplied(String),
+    /// Register an interactive PTY console session in the dock (`oms-tool-shell` `pty: true`).
+    ///
+    /// Never opens an overlay automatically or clobbers an active user panel (`R16`); the
+    /// operator opens/restores the PTY console via `F12` or `Alt+B`.
     PtyOpened {
         pty_id: String,
         title: String,
         cols: u16,
         rows: u16,
     },
-    /// Streamed output chunk for an active PTY console overlay.
+    /// Streamed output chunk for an active or docked PTY console.
     PtyOutput { pty_id: String, chunk: String },
-    /// Process exit notification for an active PTY console overlay.
+    /// Process exit notification for an active or docked PTY console.
     PtyExited { pty_id: String, exit_code: i32 },
 }

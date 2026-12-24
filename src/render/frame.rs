@@ -12,6 +12,7 @@ use super::{
     approval_dialog::render_dock_approval_dialog,
     contract_view::render_phase2_contract_frame,
     host_ui_dialog::render_host_ui_dialog,
+    markdown_inline::RenderedHyperlink,
     panel::{PanelRows, render_panel},
     pty_console::render_pty_console,
     transcript::render_visible_transcript,
@@ -24,15 +25,21 @@ use crate::{
     },
     status_bar::StatusBarInput,
     terminal_loop::{ScrollbarGeometry, TranscriptSelection},
+    text_layout::display_width,
     theme::OmsTheme,
     tsp::sanitize_terminal_text,
 };
 
-/// Layout metrics captured while painting a frame, used by [`crate::TranscriptMouseController`].
+/// Layout metrics captured while painting a frame, used by [`crate::TranscriptMouseController`]
+/// and post-draw terminal OSC 8 hyperlink emission.
 #[derive(Debug, Clone, Default)]
 pub struct FrameLayoutMetrics {
     pub transcript_rect: Rect,
     pub visible_transcript_rows: Vec<String>,
+    /// Visible Markdown hyperlinks painted in `transcript_rect` with pre-encoded OSC 8 payloads.
+    pub hyperlinks: Vec<RenderedHyperlink>,
+    /// Terminal cursor coordinates set during this frame, if any.
+    pub cursor_pos: Option<(u16, u16)>,
 }
 
 /// Rows the approval dialog may take even when that hides the composer.
@@ -215,7 +222,8 @@ pub fn render_oh_my_soup_frame_with_metrics(
     let mut metrics = FrameLayoutMetrics::default();
 
     if transcript_h > 0 {
-        let transcript_lines = render_visible_transcript(&theme, state, width, transcript_h);
+        let (transcript_lines, visible_links) =
+            render_visible_transcript(&theme, state, width, transcript_h);
         let transcript_rect = Rect::new(area.x, area.y, area.width, transcript_h as u16);
         metrics.transcript_rect = transcript_rect;
         metrics.visible_transcript_rows =
@@ -224,13 +232,40 @@ pub fn render_oh_my_soup_frame_with_metrics(
         if let Some(sel) = selection {
             apply_selection_highlight(frame.buffer_mut(), transcript_rect, sel);
         }
+        let mut scrollbar_col: Option<u16> = None;
         if state.chrome.mouse_capture {
             if let Some(max_scroll) = state.last_max_scroll() {
                 if let Some(bar) =
                     ScrollbarGeometry::compute(transcript_rect, state.scroll_offset, max_scroll)
                 {
                     paint_scrollbar(frame.buffer_mut(), &theme, bar);
+                    scrollbar_col = Some(bar.track_x);
                 }
+            }
+        }
+        let usable_right = scrollbar_col.unwrap_or_else(|| area.x.saturating_add(area.width));
+        for link in visible_links {
+            let link_width = display_width(&link.label);
+            if link_width == 0 || link.line_idx >= transcript_h {
+                continue;
+            }
+            let Ok(rel_col) = u16::try_from(link.col) else {
+                continue;
+            };
+            let Ok(label_cols) = u16::try_from(link_width) else {
+                continue;
+            };
+            let abs_col = transcript_rect.x.saturating_add(rel_col);
+            let abs_row = transcript_rect.y.saturating_add(link.line_idx as u16);
+            if abs_col.saturating_add(label_cols) <= usable_right {
+                metrics.hyperlinks.push(RenderedHyperlink {
+                    col: abs_col,
+                    row: abs_row,
+                    label: link.label,
+                    url: link.url,
+                    id: link.id,
+                    osc8: link.osc8,
+                });
             }
         }
     } else {
@@ -254,7 +289,9 @@ pub fn render_oh_my_soup_frame_with_metrics(
         render_raw_lines(frame.buffer_mut(), dock_rect, slice);
         if let Some((col, row)) = bottom.dock_cursor {
             if col < width && row < dock_h {
-                frame.set_cursor_position((dock_rect.x + col as u16, dock_rect.y + row as u16));
+                let pos = (dock_rect.x + col as u16, dock_rect.y + row as u16);
+                frame.set_cursor_position(pos);
+                metrics.cursor_pos = Some(pos);
             }
         }
         cur_y += dock_h as u16;
@@ -271,7 +308,9 @@ pub fn render_oh_my_soup_frame_with_metrics(
         if !awaiting_approval && !panel_open && active_host_ui.is_none() {
             if let Some((cx, cy)) = bottom.composer.cursor_pos {
                 if (cy as usize) < composer_h && cx < comp_rect.width {
-                    frame.set_cursor_position((comp_rect.x + cx, comp_rect.y + cy));
+                    let pos = (comp_rect.x + cx, comp_rect.y + cy);
+                    frame.set_cursor_position(pos);
+                    metrics.cursor_pos = Some(pos);
                 }
             }
         }
@@ -385,7 +424,9 @@ fn lay_out_composer_first(
     } else {
         Vec::new()
     };
-    if let Some(crate::overlay::Overlay::PtyConsole(pty)) = state.overlay() {
+    if let Some(pty) = state.background_pty() {
+        dock.extend(render_pty_console(theme, pty, width, 1).lines);
+    } else if let Some(crate::overlay::Overlay::PtyConsole(pty)) = state.overlay() {
         if pty.is_minimized() {
             dock.extend(render_pty_console(theme, pty, width, 1).lines);
         }

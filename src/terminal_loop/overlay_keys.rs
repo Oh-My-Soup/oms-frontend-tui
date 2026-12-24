@@ -193,9 +193,7 @@ fn dispatch_pty_console_key(state: &mut TuiAppState, key: KeyEvent) -> KeyDispat
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     if key.code == KeyCode::F(12) || (alt && !ctrl && matches!(key.code, KeyCode::Char('b' | 'B')))
     {
-        if let Some(Overlay::PtyConsole(pty)) = state.overlay_mut() {
-            pty.toggle_minimized();
-        }
+        state.minimize_pty_console();
         return KeyDispatchOutcome::None;
     }
     if key.code == KeyCode::PageUp {

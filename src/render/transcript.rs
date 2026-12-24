@@ -13,6 +13,7 @@ use super::{
         fingerprint_tool, fingerprint_user,
     },
     markdown::render_assistant_markdown_with_options,
+    markdown_inline::EntryHyperlink,
     tool_card::render_tool_card,
 };
 use crate::{
@@ -32,8 +33,8 @@ enum Section {
     Cached(usize),
 }
 
-/// Lay out the transcript and take the `height` rows that are visible. `state` learns how far it can
-/// scroll.
+/// Lay out the transcript and take the `height` rows that are visible alongside their visible
+/// viewport-relative OSC 8 hyperlinks. `state` learns how far it can scroll.
 ///
 /// Only visible rows are copied, because the transcript of a long session has many thousand rows
 /// and this runs for every frame.
@@ -42,7 +43,7 @@ pub(super) fn render_visible_transcript(
     state: &TuiAppState,
     width: usize,
     height: usize,
-) -> Vec<Line<'static>> {
+) -> (Vec<Line<'static>>, Vec<EntryHyperlink>) {
     // A panic while the cache was locked leaves entries that are missing, but none that are wrong.
     let mut guard = state
         .render_cache
@@ -55,7 +56,10 @@ pub(super) fn render_visible_transcript(
     let rows_of = |section: &Section| -> usize {
         match section {
             Section::Fresh(lines) => lines.len(),
-            Section::Cached(index) => cache.entries.get(index).map_or(0, |(_, lines)| lines.len()),
+            Section::Cached(index) => cache
+                .entries
+                .get(index)
+                .map_or(0, |entry| entry.lines.len()),
         }
     };
 
@@ -64,21 +68,42 @@ pub(super) fn render_visible_transcript(
     let offset = state.record_transcript_layout(max_scroll, has_same_rows);
     let mut skip = max_scroll.saturating_sub(offset);
     let mut lines = Vec::with_capacity(height.min(total));
+    let mut visible_links = Vec::new();
     for section in &sections {
-        let rows = match section {
-            Section::Fresh(rows) => rows.as_slice(),
+        let (rows, section_links): (&[Line<'static>], &[EntryHyperlink]) = match section {
+            Section::Fresh(rows) => (rows.as_slice(), &[]),
             Section::Cached(index) => cache
                 .entries
                 .get(index)
-                .map_or(&[][..], |(_, rows)| rows.as_slice()),
+                .map_or((&[][..], &[][..]), |entry| {
+                    (entry.lines.as_slice(), entry.hyperlinks.as_slice())
+                }),
         };
-        lines.extend(rows.iter().skip(skip).take(height - lines.len()).cloned());
+        let row_offset = lines.len();
+        let take_count = height.saturating_sub(row_offset);
+        let taken = rows.len().saturating_sub(skip).min(take_count);
+        if taken > 0 {
+            let section_end = skip.saturating_add(taken);
+            for link in section_links {
+                if link.line_idx >= skip && link.line_idx < section_end {
+                    visible_links.push(EntryHyperlink {
+                        line_idx: row_offset.saturating_add(link.line_idx.saturating_sub(skip)),
+                        col: link.col,
+                        label: link.label.clone(),
+                        url: link.url.clone(),
+                        id: link.id.clone(),
+                        osc8: link.osc8.clone(),
+                    });
+                }
+            }
+            lines.extend(rows.iter().skip(skip).take(taken).cloned());
+        }
         skip = skip.saturating_sub(rows.len());
         if lines.len() == height {
             break;
         }
     }
-    lines
+    (lines, visible_links)
 }
 
 /// Drop the rows of entries that are gone, or all rows if the layout has changed. Returns whether it is
@@ -151,7 +176,7 @@ fn lay_out_sections(
                 ensure_cached(cache, entry_index, fingerprint_user(text), || {
                     let mut rendered = render_user_bubble(theme, text, width);
                     rendered.push(Line::from(""));
-                    rendered
+                    (rendered, Vec::new())
                 });
             }
             TranscriptEntry::Assistant {
@@ -184,17 +209,24 @@ fn lay_out_sections(
                 let fp = fingerprint_assistant(*turn_id, text, visible_thought, *completed);
                 ensure_cached(cache, entry_index, fp, || {
                     let mut rendered = Vec::new();
+                    let mut hyperlinks = Vec::new();
                     if let Some(thinking) = visible_thought {
                         rendered.extend(render_expanded_thinking(theme, thinking, width));
                         rendered.push(Line::from(""));
                     }
                     if !text.is_empty() {
-                        rendered.extend(render_assistant_markdown_with_options(
+                        let md_offset = rendered.len();
+                        let (md_lines, md_hyperlinks) = render_assistant_markdown_with_options(
                             theme, text, width, *completed, show_hints,
-                        ));
+                        );
+                        rendered.extend(md_lines);
+                        for mut link in md_hyperlinks {
+                            link.line_idx = link.line_idx.saturating_add(md_offset);
+                            hyperlinks.push(link);
+                        }
                     }
                     rendered.push(Line::from(""));
-                    rendered
+                    (rendered, hyperlinks)
                 });
             }
             TranscriptEntry::Tool(tool) if tool.is_pending() => {
@@ -222,7 +254,7 @@ fn lay_out_sections(
                         width,
                     );
                     card.push(Line::from(""));
-                    card
+                    (card, Vec::new())
                 });
             }
             TranscriptEntry::Notice {
@@ -234,7 +266,7 @@ fn lay_out_sections(
                 ensure_cached(cache, entry_index, fp, || {
                     let mut rendered = render_notice_lines(theme, *level, code, message, width);
                     rendered.push(Line::from(""));
-                    rendered
+                    (rendered, Vec::new())
                 });
             }
         }

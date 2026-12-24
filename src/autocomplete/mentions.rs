@@ -212,6 +212,24 @@ impl MentionCatalog {
                 .collect(),
         }
     }
+
+    /// Cycle to the next populated mention scope after `current` (skipping empty scopes),
+    /// returning `None` (All scopes) once the last populated scope wraps around.
+    pub fn next_non_empty_scope(&self, current: Option<MentionScopeId>) -> Option<MentionScopeId> {
+        let start_idx = match current {
+            None => 0,
+            Some(scope) => MentionScopeId::ALL
+                .iter()
+                .position(|&cand| cand == scope)
+                .map_or(MentionScopeId::ALL.len(), |pos| pos.saturating_add(1)),
+        };
+        MentionScopeId::ALL
+            .get(start_idx..)
+            .unwrap_or(&[])
+            .iter()
+            .copied()
+            .find(|&scope| !self.scope_items(scope).is_empty())
+    }
 }
 
 /// Parsed `@` mention token located directly at the composer caret.

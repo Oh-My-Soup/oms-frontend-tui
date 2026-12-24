@@ -92,6 +92,29 @@ impl UndoStack {
         self.redo.len()
     }
 
+    /// Discard trailing undo snapshots matching `predicate`, keeping byte accounting exact.
+    pub(crate) fn discard_trailing_while(
+        &mut self,
+        mut predicate: impl FnMut(&UndoSnapshot) -> bool,
+    ) {
+        while self.undo.back().is_some_and(&mut predicate) {
+            if let Some(dropped) = self.undo.pop_back() {
+                self.total_bytes = self.total_bytes.saturating_sub(dropped.approx_bytes());
+            }
+        }
+    }
+
+    /// Pop the most recent undo snapshot if `predicate` holds, updating byte accounting.
+    pub(crate) fn pop_back_if(&mut self, predicate: impl FnOnce(&UndoSnapshot) -> bool) -> bool {
+        if self.undo.back().is_some_and(predicate) {
+            if let Some(dropped) = self.undo.pop_back() {
+                self.total_bytes = self.total_bytes.saturating_sub(dropped.approx_bytes());
+                return true;
+            }
+        }
+        false
+    }
+
     fn evict_if_over_budget(&mut self) {
         while self.undo.len() > MAX_UNDO_DEPTH
             || (self.total_bytes > MAX_UNDO_TOTAL_BYTES && self.undo.len() > 1)

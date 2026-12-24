@@ -242,6 +242,27 @@ impl TranscriptMouseController {
             return MouseDispatchOutcome::None;
         }
 
+        // Active modal overlays and visible HostUiRequest dialogs capture focus: never scroll or
+        // select the background transcript behind them.
+        if state.has_active_overlay() {
+            if let Some(crate::overlay::Overlay::PtyConsole(pty)) = state.overlay_mut() {
+                match event.kind {
+                    MouseEventKind::ScrollUp => pty.scroll_up(self.wheel.lines(-1, now_ms)),
+                    MouseEventKind::ScrollDown => pty.scroll_down(self.wheel.lines(1, now_ms)),
+                    _ => {}
+                }
+            }
+            self.clear_selection();
+            self.dragging_scrollbar = false;
+            return MouseDispatchOutcome::None;
+        }
+
+        if state.dock.pending_host_ui.is_some() && !state.host_ui_dialog.is_hidden() {
+            self.clear_selection();
+            self.dragging_scrollbar = false;
+            return MouseDispatchOutcome::None;
+        }
+
         let max_scroll = state.last_max_scroll().unwrap_or(0);
         match event.kind {
             MouseEventKind::ScrollUp => {

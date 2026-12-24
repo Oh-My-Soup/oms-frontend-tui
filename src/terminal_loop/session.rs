@@ -10,7 +10,7 @@ use std::{
 };
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use oms_contracts::RunId;
+use oms_contracts::{HostUiRequest, RunId};
 use ratatui::{Frame, Terminal, backend::CrosstermBackend};
 use thiserror::Error;
 use tokio::{
@@ -21,6 +21,7 @@ use tokio::{
 use super::{
     answer_guard::{AnswerGuard, SETTLE_TIME},
     clipboard,
+    external_editor::run_external_editor_blocking,
     guard::{TerminalGuard, env_lacks_true_color},
     input_pump::pump_terminal_input,
     keys::{KeyDispatchOutcome, dispatch_terminal_key_inner},
@@ -29,13 +30,17 @@ use super::{
     overlay_keys::{PanelEffect, effect_on_overlay, type_into_filter},
 };
 use crate::{
-    actions::TuiAction,
+    actions::{TuiAction, resolve_external_editor},
     app::{NoticeLevel, TuiAppState, UiChromeConfig},
     approval::{ApprovalChannelError, TrustedApprovalDriver, UntrustedFrontendUiHandle},
     composer::{ComposerEditor, PendingSecretPaste, scan_pasted_secrets},
-    overlay::{Overlay, SettingChange},
-    render::{reduce_to_256_colors, render_oh_my_soup_frame_with_metrics},
+    overlay::{HostUiDialogState, Overlay, SettingChange},
+    render::{
+        RenderedHyperlink, reduce_to_256_colors, render_oh_my_soup_frame_with_metrics,
+        write_osc8_hyperlinks,
+    },
     settings::SettingKey,
+    theme::OmsTheme,
     tsp::sanitize_terminal_text,
 };
 
@@ -62,6 +67,10 @@ pub fn sanitize_pasted_text(raw: &str) -> String {
     sanitized.replace('\t', "    ")
 }
 
+/// Callback writing visible OSC 8 hyperlinks directly to the host terminal after a frame draw.
+type TerminalHyperlinkWriter =
+    fn(&[RenderedHyperlink], &OmsTheme, bool, Option<(u16, u16)>) -> io::Result<()>;
+
 /// Interactive terminal controller binding `TuiAppState`, `TrustedApprovalDriver` (`R16`),
 /// background `PromptSubmit(String)` / `WorkerRequest` dispatch, and 30–60 FPS `EngineEvent` streaming.
 pub struct InteractiveTuiSession {
@@ -75,9 +84,17 @@ pub struct InteractiveTuiSession {
     clipboard_tx: Option<mpsc::Sender<String>>,
     /// Copies through the terminal, if the session has one.
     pub(super) terminal_clipboard: Option<fn(&str) -> io::Result<()>>,
+    /// Emits OSC 8 hyperlinks directly to the terminal after ratatui paints a frame.
+    pub(super) terminal_hyperlinks: Option<TerminalHyperlinkWriter>,
     frame_interval: Duration,
     /// Whether the terminal knows only 256 colors.
     reduced_colors: bool,
+    /// Whether the next frame must clear the terminal buffer (`Alt+L` or external editor resume).
+    needs_full_redraw: bool,
+    /// Whether this session owns `TerminalGuard` / stdin pumping and handles `Ctrl+G` suspend/resume.
+    owns_terminal_lifecycle: bool,
+    /// Draft captured when `Ctrl+G` requests suspending the terminal to invoke `$EDITOR`.
+    pending_external_editor: Option<String>,
     pub(super) answer_guard: AnswerGuard,
     /// Mouse controller for wheel velocity, drag/click selection, copy-on-select, and scrollbar.
     pub mouse: TranscriptMouseController,
@@ -89,6 +106,20 @@ struct BeforeKey {
     transcript_len: usize,
     scroll_offset: usize,
     overlay: Option<Overlay>,
+}
+
+/// Pending non-security `HostUiRequest` state captured before key dispatch so a full
+/// `UntrustedFrontendUiHandle` channel can restore the dialog cleanly without dropping responses.
+struct PendingHostUiSnapshot {
+    request: HostUiRequest,
+    dialog: HostUiDialogState,
+    status_label: String,
+}
+
+/// Reason [`InteractiveTuiSession::run_frames`] exited the active draw loop.
+enum FrameLoopExit {
+    Quit,
+    OpenExternalEditor(String),
 }
 
 impl InteractiveTuiSession {
@@ -118,8 +149,12 @@ impl InteractiveTuiSession {
             turn_cancel_tx: None,
             clipboard_tx: None,
             terminal_clipboard: None,
+            terminal_hyperlinks: None,
             frame_interval: Duration::from_millis(16), // ~60 FPS
             reduced_colors: false,
+            needs_full_redraw: false,
+            owns_terminal_lifecycle: false,
+            pending_external_editor: None,
             answer_guard: AnswerGuard::new(SETTLE_TIME),
             mouse: TranscriptMouseController::new(),
         }
@@ -201,6 +236,7 @@ impl InteractiveTuiSession {
                         data: clean.into_bytes(),
                     },
                     None,
+                    None,
                 );
             } else {
                 type_into_filter(&mut self.state, &clean);
@@ -257,24 +293,34 @@ impl InteractiveTuiSession {
                 if let MouseDispatchOutcome::CopySelection(selected) =
                     self.mouse.handle_mouse_event(&mut self.state, mouse, now)
                 {
-                    self.copy_text(selected);
+                    self.copy_selection(selected);
                 }
                 Ok(false)
             }
             TerminalInputEvent::Resize(cols, rows) => {
                 self.state.clamp_scroll_to_last_layout();
-                if let Some(Overlay::PtyConsole(pty)) = self.state.overlay_mut() {
+                let resize_action = if let Some(Overlay::PtyConsole(pty)) = self.state.overlay_mut()
+                {
                     let pty_id = pty.pty_id().to_owned();
-                    if let Some((next_cols, next_rows)) = pty.resize(cols, rows) {
-                        self.dispatch_tui_action(
-                            TuiAction::PtyResize {
-                                pty_id,
-                                cols: next_cols,
-                                rows: next_rows,
-                            },
-                            None,
-                        );
-                    }
+                    pty.resize(cols, rows)
+                        .map(|(next_cols, next_rows)| TuiAction::PtyResize {
+                            pty_id,
+                            cols: next_cols,
+                            rows: next_rows,
+                        })
+                } else if let Some(pty) = self.state.background_pty_mut() {
+                    let pty_id = pty.pty_id().to_owned();
+                    pty.resize(cols, rows)
+                        .map(|(next_cols, next_rows)| TuiAction::PtyResize {
+                            pty_id,
+                            cols: next_cols,
+                            rows: next_rows,
+                        })
+                } else {
+                    None
+                };
+                if let Some(action) = resize_action {
+                    self.dispatch_tui_action(action, None, None);
                 }
                 Ok(false)
             }
@@ -307,6 +353,16 @@ impl InteractiveTuiSession {
         });
 
         let open_prompt = self.state.approval_modal.clone();
+        let open_host_ui =
+            self.state
+                .dock
+                .pending_host_ui
+                .clone()
+                .map(|request| PendingHostUiSnapshot {
+                    request,
+                    dialog: self.state.host_ui_dialog.clone(),
+                    status_label: self.state.dock.status_label.clone(),
+                });
 
         match dispatch_terminal_key_inner(&mut self.state, key, has_runtime_cmd) {
             KeyDispatchOutcome::None => Ok(false),
@@ -380,7 +436,7 @@ impl InteractiveTuiSession {
                 }
             }
             KeyDispatchOutcome::Action(action) => {
-                self.dispatch_tui_action(action, before);
+                self.dispatch_tui_action(action, before, open_host_ui);
                 Ok(false)
             }
             KeyDispatchOutcome::ChangeSetting { key, change } => {
@@ -423,19 +479,83 @@ impl InteractiveTuiSession {
         }
     }
 
-    fn dispatch_tui_action(&mut self, action: TuiAction, before: Option<BeforeKey>) {
-        if let TuiAction::HostUiResponded(ref response) = action {
-            if let Some(handle) = &self.untrusted_ui_handle {
-                if handle
-                    .try_submit_host_ui_response(response.clone())
-                    .is_err()
-                {
+    /// Copy mouse-selected transcript text silently via system clipboard or OSC 52 without
+    /// appending a misleading "last answer" notice into the transcript.
+    fn copy_selection(&mut self, text: String) {
+        let undelivered = match &self.clipboard_tx {
+            Some(tx) => tx.try_send(text).err().map(|error| match error {
+                TrySendError::Full(text) | TrySendError::Closed(text) => text,
+            }),
+            None => Some(text),
+        };
+        if let Some(text) = undelivered {
+            if let Some(write) = self
+                .terminal_clipboard
+                .filter(|_| text.len() <= clipboard::MAX_TEXT_BYTES)
+            {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "best-effort silent OSC 52 copy-on-select without corrupting transcript"
+                )]
+                let _ = write(&text);
+            }
+        }
+    }
+
+    fn dispatch_tui_action(
+        &mut self,
+        action: TuiAction,
+        before: Option<BeforeKey>,
+        open_host_ui: Option<PendingHostUiSnapshot>,
+    ) {
+        // R16: HostUiResponded routes STRICTLY through UntrustedFrontendUiHandle and NEVER
+        // forwards or duplicates onto worker_request_tx.
+        if let TuiAction::HostUiResponded(response) = action {
+            match &self.untrusted_ui_handle {
+                Some(handle) => match handle.try_submit_host_ui_response(response) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        if let Some(prev) = open_host_ui {
+                            self.state.dock.pending_host_ui = Some(prev.request);
+                            self.state.host_ui_dialog = prev.dialog;
+                            self.state.dock.status_label = prev.status_label;
+                        }
+                        self.state.push_notice(
+                            NoticeLevel::Warning,
+                            "HOST_UI_QUEUE_FULL",
+                            "Host UI response channel is full; dialog retained. Retry your response.",
+                        );
+                    }
+                    Err(
+                        ApprovalChannelError::ChannelClosed
+                        | ApprovalChannelError::UntrustedChannelRejected,
+                    ) => {
+                        self.state.push_notice(
+                            NoticeLevel::Warning,
+                            "HOST_UI_CLOSED",
+                            "Host UI response channel is closed; response was not delivered.",
+                        );
+                    }
+                },
+                None => {
                     self.state.push_notice(
                         NoticeLevel::Warning,
-                        "HOST_UI_CLOSED",
-                        "Host UI response channel is closed; response was not delivered.",
+                        "HOST_UI_UNCONNECTED",
+                        "Host UI response channel is not connected; response was not delivered.",
                     );
                 }
+            }
+            return;
+        }
+        if matches!(action, TuiAction::RedrawScreen) {
+            self.state.invalidate_render_cache();
+            self.needs_full_redraw = true;
+            return;
+        }
+        if let TuiAction::OpenExternalEditor { ref draft } = action {
+            if self.owns_terminal_lifecycle {
+                self.pending_external_editor = Some(draft.clone());
+                return;
             }
         }
         let Some(tx) = &self.worker_request_tx else {
@@ -509,26 +629,69 @@ impl InteractiveTuiSession {
     }
 
     /// Run the interactive terminal session on the host TTY until `/quit` or `Ctrl+C`,
-    /// restoring raw mode and alternate screen automatically via [`TerminalGuard`].
+    /// restoring raw mode and alternate screen automatically via [`TerminalGuard`], and suspending
+    /// terminal ownership cleanly during `Ctrl+G` external `$EDITOR` invocations.
     pub async fn run_terminal(&mut self) -> Result<(), InteractiveSessionError> {
         self.reduced_colors = env_lacks_true_color();
         self.terminal_clipboard = Some(clipboard::write_to_terminal);
-        let mut guard = TerminalGuard::enter_with_mouse(self.state.chrome.mouse_capture)?;
-        let backend = CrosstermBackend::new(io::stdout());
-        let mut terminal: Terminal<CrosstermBackend<Stdout>> = Terminal::new(backend)?;
-        terminal.clear()?;
+        self.terminal_hyperlinks = Some(write_osc8_hyperlinks_to_stdout);
+        let prev_lifecycle = std::mem::replace(&mut self.owns_terminal_lifecycle, true);
 
-        let loop_res = self.event_loop(&mut terminal).await;
-        #[expect(
-            clippy::let_underscore_must_use,
-            reason = "best-effort; guard.restore() shows the cursor again and reports its result"
-        )]
-        let _ = terminal.show_cursor();
-        let restore_res = guard.restore();
+        let result = loop {
+            let mut guard = TerminalGuard::enter_with_mouse(self.state.chrome.mouse_capture)?;
+            let backend = CrosstermBackend::new(io::stdout());
+            let mut terminal: Terminal<CrosstermBackend<Stdout>> = Terminal::new(backend)?;
+            terminal.clear()?;
 
-        loop_res?;
-        restore_res?;
-        Ok(())
+            let loop_res = self.event_loop(&mut terminal).await;
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "best-effort; guard.restore() shows the cursor again and reports its result"
+            )]
+            let _ = terminal.show_cursor();
+            let restore_res = guard.restore();
+
+            match loop_res {
+                Ok(FrameLoopExit::Quit) => {
+                    restore_res?;
+                    break Ok(());
+                }
+                Ok(FrameLoopExit::OpenExternalEditor(draft)) => {
+                    restore_res?;
+                    let editor_cmd = resolve_external_editor();
+                    let edit_res = tokio::task::spawn_blocking(move || {
+                        run_external_editor_blocking(&editor_cmd, &draft)
+                    })
+                    .await
+                    .map_err(|err| {
+                        io::Error::other(format!("external editor task failed: {err}"))
+                    })?;
+                    match edit_res {
+                        Ok(edited) => self.state.composer.apply_external_edit(edited),
+                        Err(err) => {
+                            self.state.push_notice(
+                                NoticeLevel::Warning,
+                                "EDITOR",
+                                format!("External editor failed: {err}"),
+                            );
+                        }
+                    }
+                    self.state.invalidate_render_cache();
+                    self.needs_full_redraw = true;
+                }
+                Err(err) => {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "return the primary loop error after attempting terminal restore"
+                    )]
+                    let _ = restore_res;
+                    break Err(err);
+                }
+            }
+        };
+
+        self.owns_terminal_lifecycle = prev_lifecycle;
+        result
     }
 
     /// Drive the frame loop like [`Self::run_with_input_channel`], with keys as the only input.
@@ -537,8 +700,10 @@ impl InteractiveTuiSession {
         terminal: &mut Terminal<B>,
         key_rx: &mut mpsc::Receiver<io::Result<KeyEvent>>,
     ) -> Result<(), InteractiveSessionError> {
-        self.run_frames(terminal, key_rx, TerminalInputEvent::Key)
-            .await
+        let _ = self
+            .run_frames(terminal, key_rx, TerminalInputEvent::Key)
+            .await?;
+        Ok(())
     }
 
     /// Drive the non-blocking frame/input select loop against an explicit `Backend` and
@@ -552,8 +717,51 @@ impl InteractiveTuiSession {
         terminal: &mut Terminal<B>,
         input_rx: &mut mpsc::Receiver<io::Result<TerminalInputEvent>>,
     ) -> Result<(), InteractiveSessionError> {
-        self.run_frames(terminal, input_rx, std::convert::identity)
-            .await
+        let _ = self
+            .run_frames(terminal, input_rx, std::convert::identity)
+            .await?;
+        Ok(())
+    }
+
+    /// Drive the frame loop against an explicit `Backend` and input stream while handling `Ctrl+G`
+    /// external-editor suspend/edit/resume cycles via `suspend_and_edit`.
+    pub async fn run_with_external_editor_handler<B, F>(
+        &mut self,
+        terminal: &mut Terminal<B>,
+        input_rx: &mut mpsc::Receiver<io::Result<TerminalInputEvent>>,
+        mut suspend_and_edit: F,
+    ) -> Result<(), InteractiveSessionError>
+    where
+        B: ratatui::backend::Backend,
+        F: FnMut(String) -> io::Result<String>,
+    {
+        let prev_lifecycle = std::mem::replace(&mut self.owns_terminal_lifecycle, true);
+        let result = loop {
+            match self
+                .run_frames(terminal, input_rx, std::convert::identity)
+                .await
+            {
+                Ok(FrameLoopExit::Quit) => break Ok(()),
+                Ok(FrameLoopExit::OpenExternalEditor(draft)) => match suspend_and_edit(draft) {
+                    Ok(edited) => {
+                        self.state.composer.apply_external_edit(edited);
+                        self.state.invalidate_render_cache();
+                        self.needs_full_redraw = true;
+                    }
+                    Err(err) => {
+                        self.state.push_notice(
+                            NoticeLevel::Warning,
+                            "EDITOR",
+                            format!("External editor failed: {err}"),
+                        );
+                        self.needs_full_redraw = true;
+                    }
+                },
+                Err(err) => break Err(err),
+            }
+        };
+        self.owns_terminal_lifecycle = prev_lifecycle;
+        result
     }
 
     /// Selects between `tokio::time::interval(self.frame_interval)` and incoming events, draining
@@ -563,19 +771,33 @@ impl InteractiveTuiSession {
         terminal: &mut Terminal<B>,
         input_rx: &mut mpsc::Receiver<io::Result<E>>,
         to_event: fn(E) -> TerminalInputEvent,
-    ) -> Result<(), InteractiveSessionError> {
+    ) -> Result<FrameLoopExit, InteractiveSessionError> {
         let mut ticker = tokio::time::interval(self.frame_interval);
         ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
         loop {
             let now = wall_clock_ms();
             self.drain_pending_updates(now);
+            if std::mem::take(&mut self.needs_full_redraw) {
+                terminal.clear()?;
+            }
             let mut metrics = crate::render::FrameLayoutMetrics::default();
             let area = terminal
                 .draw(|frame| {
                     metrics = self.render_frame(frame);
                 })?
                 .area;
+            if self.mouse.selection().is_none() && !metrics.hyperlinks.is_empty() {
+                if let Some(emit_links) = self.terminal_hyperlinks {
+                    let theme = self.state.chrome.resolved_theme();
+                    emit_links(
+                        &metrics.hyperlinks,
+                        &theme,
+                        self.reduced_colors,
+                        metrics.cursor_pos,
+                    )?;
+                }
+            }
             self.mouse
                 .record_viewport(metrics.transcript_rect, metrics.visible_transcript_rows);
             self.state.clamp_scroll_to_last_layout();
@@ -585,12 +807,15 @@ impl InteractiveTuiSession {
                 _ = ticker.tick() => input_rx.try_recv().ok(),
                 received = input_rx.recv() => match received {
                     Some(item) => Some(item),
-                    None => return Ok(()),
+                    None => return Ok(FrameLoopExit::Quit),
                 },
             };
             while let Some(item) = next {
                 if self.receive(to_event(item?), Instant::now()).await? {
-                    return Ok(());
+                    return Ok(FrameLoopExit::Quit);
+                }
+                if let Some(draft) = self.pending_external_editor.take() {
+                    return Ok(FrameLoopExit::OpenExternalEditor(draft));
                 }
                 next = input_rx.try_recv().ok();
             }
@@ -609,7 +834,7 @@ impl InteractiveTuiSession {
     async fn event_loop(
         &mut self,
         terminal: &mut Terminal<CrosstermBackend<Stdout>>,
-    ) -> Result<(), InteractiveSessionError> {
+    ) -> Result<FrameLoopExit, InteractiveSessionError> {
         struct PumpStopGuard(Arc<AtomicBool>);
         impl Drop for PumpStopGuard {
             fn drop(&mut self) {
@@ -627,7 +852,9 @@ impl InteractiveTuiSession {
             pump_terminal_input(&pump_stop, poll_timeout, &input_tx);
         });
 
-        let loop_res = self.run_with_input_channel(terminal, &mut input_rx).await;
+        let loop_res = self
+            .run_frames(terminal, &mut input_rx, std::convert::identity)
+            .await;
 
         stop_flag.store(true, Ordering::Relaxed);
         drop(input_rx);
@@ -635,10 +862,20 @@ impl InteractiveTuiSession {
         let pumped = pump_handle
             .await
             .map_err(|error| io::Error::other(format!("reading the terminal failed: {error}")));
-        loop_res?;
+        let exit = loop_res?;
         pumped?;
-        Ok(())
+        Ok(exit)
     }
+}
+
+fn write_osc8_hyperlinks_to_stdout(
+    links: &[RenderedHyperlink],
+    theme: &OmsTheme,
+    reduced_colors: bool,
+    restore_cursor: Option<(u16, u16)>,
+) -> io::Result<()> {
+    let mut stdout = io::stdout().lock();
+    write_osc8_hyperlinks(&mut stdout, links, theme, reduced_colors, restore_cursor)
 }
 
 #[expect(

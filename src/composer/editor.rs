@@ -4,7 +4,7 @@
 use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
 
 use super::{
-    atom_doc::{AtomDocument, AtomKind},
+    atom_doc::{AtomDocument, AtomKind, MAX_ATOMS_PER_DOCUMENT},
     attachments::{ComposerAttachment, MAX_COMPOSER_ATTACHMENTS},
     editor_motion::{
         CharJumpDirection, find_char_backward, find_char_forward, line_display_col, move_down_line,
@@ -241,7 +241,8 @@ impl ComposerEditor {
     }
 
     /// Insert sanitized pasted text, auto-collapsing pastes `> 10` lines or `> 1,000` chars into
-    /// an inline `[Paste #N]` atomic chip unless `raw` is `true` (or `Ctrl+Shift+V` was armed).
+    /// an inline `[Paste #N]` atomic chip unless `raw` is `true` (or `Ctrl+Shift+V` was armed)
+    /// or [`MAX_ATOMS_PER_DOCUMENT`] has already been reached.
     ///
     /// Returns `Some(paste_number)` when collapsed into a chip, or `None` when inserted verbatim.
     pub fn insert_pasted_text(&mut self, clean_text: &str, raw: bool) -> Option<usize> {
@@ -249,14 +250,17 @@ impl ComposerEditor {
             return None;
         }
         let force_raw = raw || self.take_raw_paste_armed();
-        if !force_raw && AtomDocument::should_collapse_paste(clean_text) {
+        if !force_raw
+            && AtomDocument::should_collapse_paste(clean_text)
+            && self.doc.atoms().len() < MAX_ATOMS_PER_DOCUMENT
+        {
             self.record_undo();
             let idx = self.cursor_byte();
             let (new_cursor, paste_number) =
                 self.doc.insert_collapsed_paste(idx, clean_text.to_owned());
             self.cursor_byte = new_cursor;
             self.after_mutation(true);
-            return Some(paste_number);
+            return (paste_number > 0).then_some(paste_number);
         }
         self.insert_str(clean_text);
         None
@@ -484,6 +488,37 @@ impl ComposerEditor {
     pub fn undo(&mut self) -> bool {
         let current = self.snapshot();
         let Some(prev) = self.undo_stack.undo(current) else {
+            return false;
+        };
+        self.doc.restore_snapshot(prev.text, prev.atoms);
+        self.cursor_byte = self.clamped_grapheme_boundary(prev.cursor_byte);
+        self.after_mutation(true);
+        true
+    }
+
+    /// Execute the `#undo` prompt action: remove the typed `#...` token at `[token_start..token_end]`
+    /// without recording it in undo history, discard intermediate snapshots pushed while typing the
+    /// `#...` token, and undo the user's edit immediately preceding it.
+    pub fn undo_prompt_action(&mut self, token_start: usize, token_end: usize) -> bool {
+        let (start, _, _) = self.doc.replace_plain_range(token_start, token_end, "");
+        self.cursor_byte = self.clamped_grapheme_boundary(start);
+        let stripped = self.snapshot();
+        let prefix = stripped.text.get(..start).unwrap_or("");
+        let suffix = stripped.text.get(start..).unwrap_or("");
+
+        // Discard intermediate undo snapshots pushed while typing the `#...` token itself.
+        self.undo_stack.discard_trailing_while(|snap| {
+            snap.text
+                .strip_prefix(prefix)
+                .and_then(|rest| rest.strip_suffix(suffix))
+                .is_some_and(|mid| mid.starts_with('#') && !mid.chars().any(char::is_whitespace))
+        });
+        // Also drop the pre-`#` snapshot that equals the stripped state so undo steps to the edit before it.
+        self.undo_stack
+            .pop_back_if(|snap| snap.text == stripped.text && snap.atoms == stripped.atoms);
+
+        let Some(prev) = self.undo_stack.undo(stripped) else {
+            self.after_mutation(true);
             return false;
         };
         self.doc.restore_snapshot(prev.text, prev.atoms);
@@ -880,7 +915,10 @@ impl ComposerEditor {
     /// The last border between two grapheme clusters that is not behind `idx`.
     fn clamped_grapheme_boundary(&self, idx: usize) -> usize {
         let text = self.doc.text();
-        let clamped = idx.min(text.len());
+        let mut clamped = idx.min(text.len());
+        while clamped > 0 && !text.is_char_boundary(clamped) {
+            clamped -= 1;
+        }
         // Looks only at the text around the position, which can be far into a large paste.
         let mut cursor = GraphemeCursor::new(clamped, text.len(), true);
         let grapheme_pos = match cursor.is_boundary(text, 0) {

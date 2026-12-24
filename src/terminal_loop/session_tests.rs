@@ -537,3 +537,109 @@ async fn the_prompt_stays_open_if_the_answer_could_not_be_passed_on() {
     assert!(session.state.approval_modal.is_some());
     assert_eq!(session.state.transcript.len(), 1, "a notice");
 }
+
+#[tokio::test]
+async fn frame_loop_emits_osc8_hyperlinks_for_markdown_links_without_link_hints() {
+    use std::sync::Mutex;
+
+    static EMITTED_OSC8: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    fn capture_links(
+        links: &[crate::render::RenderedHyperlink],
+        _theme: &crate::theme::OmsTheme,
+        _reduced_colors: bool,
+        _restore_cursor: Option<(u16, u16)>,
+    ) -> std::io::Result<()> {
+        EMITTED_OSC8
+            .lock()
+            .map_err(|_| std::io::Error::other("lock poisoned"))?
+            .extend(links.iter().map(|link| link.osc8.clone()));
+        Ok(())
+    }
+
+    if let Ok(mut guard) = EMITTED_OSC8.lock() {
+        guard.clear();
+    }
+
+    let (mut session, _channel) = new_session(4);
+    session.state.chrome.show_welcome = false;
+    session.state.chrome.show_link_hints = false;
+    session.terminal_hyperlinks = Some(capture_links);
+    session.state.apply_event(&EngineEvent::AssistantTextDelta {
+        session_id: SessionId::initial(),
+        turn_id: TurnId::initial(),
+        delta: "Open [OMS Docs](https://oms.dev/guide)".to_owned(),
+    });
+
+    let (input_tx, mut input_rx) = mpsc::channel(4);
+    input_tx
+        .try_send(Ok(TerminalInputEvent::Key(KeyEvent::new(
+            KeyCode::Char('q'),
+            KeyModifiers::CONTROL,
+        ))))
+        .unwrap();
+    let mut terminal = Terminal::new(TestBackend::new(80, 12)).unwrap();
+    session
+        .run_with_input_channel(&mut terminal, &mut input_rx)
+        .await
+        .unwrap();
+
+    let captured = EMITTED_OSC8.lock().unwrap().clone();
+    assert!(
+        captured.iter().any(|seq| {
+            seq == "\x1b]8;id=oms-link-1;https://oms.dev/guide\x1b\\OMS Docs\x1b]8;;\x1b\\"
+        }),
+        "expected run_frames to emit OSC 8 sequence, got {captured:?}"
+    );
+}
+
+#[tokio::test]
+async fn mouse_copy_on_select_writes_osc52_silently_without_adding_transcript_notice() {
+    use std::sync::Mutex;
+
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+
+    static COPIED_OSC52: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    fn capture_osc52(text: &str) -> std::io::Result<()> {
+        COPIED_OSC52
+            .lock()
+            .map_err(|_| std::io::Error::other("lock poisoned"))?
+            .push(text.to_owned());
+        Ok(())
+    }
+
+    if let Ok(mut guard) = COPIED_OSC52.lock() {
+        guard.clear();
+    }
+
+    let (mut session, _channel) = new_session(4);
+    session.state.chrome.show_welcome = false;
+    session.terminal_clipboard = Some(capture_osc52);
+    session.state.push_user_message("select_me_cleanly");
+    let before_len = session.state.transcript.len();
+    session.mouse.record_viewport(
+        Rect::new(0, 0, 40, 4),
+        vec![" select_me_cleanly".to_owned()],
+    );
+
+    for (kind, col) in [
+        (MouseEventKind::Down(MouseButton::Left), 1),
+        (MouseEventKind::Drag(MouseButton::Left), 17),
+        (MouseEventKind::Up(MouseButton::Left), 17),
+    ] {
+        session
+            .handle_input_event(TerminalInputEvent::Mouse(MouseEvent {
+                kind,
+                column: col,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            }))
+            .await
+            .unwrap();
+    }
+
+    let captured = COPIED_OSC52.lock().unwrap().clone();
+    assert_eq!(captured, vec!["select_me_cleanly".to_owned()]);
+    assert_eq!(session.state.transcript.len(), before_len);
+}

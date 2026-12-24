@@ -103,9 +103,14 @@ impl AtomDocument {
             .any(|atom| atom.byte_start < to && atom.byte_end > from)
     }
 
-    /// Clamp a candidate cursor offset `next` (moving from `prev`) so it never lands inside a chip.
+    /// Clamp a candidate cursor offset `next` (moving from `prev`) so it lands on a valid
+    /// UTF-8 char boundary and never inside an atomic chip.
     pub fn clamp_cursor(&self, next: usize, prev: usize) -> usize {
-        let clamped = next.min(self.text.len());
+        let clamped = if next > prev {
+            self.ceil_char_boundary(next)
+        } else {
+            self.floor_char_boundary(next)
+        };
         for atom in &self.atoms {
             if clamped <= atom.byte_start {
                 break;
@@ -121,10 +126,15 @@ impl AtomDocument {
         clamped
     }
 
-    /// Snap a deletion range `[from..to]` outward to encompass any partially intersected chips.
+    /// Snap a deletion range `[from..to]` outward to valid UTF-8 char boundaries and to encompass
+    /// any partially intersected atomic chips.
     pub fn snap_range(&self, from: usize, to: usize) -> (usize, usize) {
-        let mut start = from.min(self.text.len());
-        let mut end = to.max(start).min(self.text.len());
+        let mut start = self.floor_char_boundary(from);
+        let mut end = if to <= from {
+            start
+        } else {
+            self.ceil_char_boundary(to).max(start)
+        };
         if start == end {
             return (start, end);
         }
@@ -141,6 +151,9 @@ impl AtomDocument {
     }
 
     /// Insert a new atomic chip at `cursor_byte`, returning `(new_cursor_byte, atom_id)`.
+    ///
+    /// When [`MAX_ATOMS_PER_DOCUMENT`] has already been reached, falls back to inserting the
+    /// full payload text verbatim (never dropping collapsed paste content) with `atom_id == 0`.
     pub fn insert_atom(
         &mut self,
         cursor_byte: usize,
@@ -150,8 +163,12 @@ impl AtomDocument {
         let insert_at = self.clamp_cursor(cursor_byte, cursor_byte);
         let label = label.into();
         if self.atoms.len() >= MAX_ATOMS_PER_DOCUMENT {
-            self.replace_plain_range(insert_at, insert_at, &label);
-            return (insert_at.saturating_add(label.len()), 0);
+            let fallback_text = match &kind {
+                AtomKind::Paste { content, .. } => content.as_str(),
+                AtomKind::Mention { .. } | AtomKind::Attachment(_) => label.as_str(),
+            };
+            let (_, new_cursor, _) = self.replace_plain_range(insert_at, insert_at, fallback_text);
+            return (new_cursor, 0);
         }
         self.next_atom_id = self.next_atom_id.saturating_add(1);
         let id = self.next_atom_id;
@@ -173,11 +190,18 @@ impl AtomDocument {
     }
 
     /// Collapse `content` into an inline `[Paste #N · ...]` chip at `cursor_byte`.
+    ///
+    /// If [`MAX_ATOMS_PER_DOCUMENT`] has been reached, inserts `content` verbatim as plain text
+    /// without dropping data and returns `(new_cursor, 0)`.
     pub fn insert_collapsed_paste(
         &mut self,
         cursor_byte: usize,
         content: String,
     ) -> (usize, usize) {
+        if self.atoms.len() >= MAX_ATOMS_PER_DOCUMENT {
+            let (_, new_cursor, _) = self.replace_plain_range(cursor_byte, cursor_byte, &content);
+            return (new_cursor, 0);
+        }
         self.next_paste_number = self.next_paste_number.saturating_add(1);
         let paste_number = self.next_paste_number;
         let line_count = content.split('\n').count();
@@ -319,6 +343,22 @@ impl AtomDocument {
                 AtomKind::Mention { .. } | AtomKind::Attachment(_) => None,
             }
         })
+    }
+
+    fn floor_char_boundary(&self, offset: usize) -> usize {
+        let mut idx = offset.min(self.text.len());
+        while idx > 0 && !self.text.is_char_boundary(idx) {
+            idx -= 1;
+        }
+        idx
+    }
+
+    fn ceil_char_boundary(&self, offset: usize) -> usize {
+        let mut idx = offset.min(self.text.len());
+        while idx < self.text.len() && !self.text.is_char_boundary(idx) {
+            idx += 1;
+        }
+        idx
     }
 
     fn shift_atoms_after(&mut self, at: usize, delta: usize) {

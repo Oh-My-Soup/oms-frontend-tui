@@ -7,10 +7,21 @@ use ratatui::{
 
 use crate::{text_layout::wrap_plain_text, theme::OmsTheme};
 
+/// Maximum recursion depth for nested LaTeX math constructs (`\frac`, `\sqrt`, `^`, `_`) (`CS-37`).
+pub const MAX_LATEX_MATH_DEPTH: usize = 32;
+
 /// Format a single LaTeX math expression into Unicode symbols, fractions, superscripts, and subscripts.
 pub fn format_latex_math(input: &str) -> String {
-    let chars: Vec<char> = input.trim().chars().collect();
-    let mut out = String::with_capacity(input.len());
+    format_latex_math_inner(input, 0)
+}
+
+fn format_latex_math_inner(input: &str, depth: usize) -> String {
+    let trimmed = input.trim();
+    if depth >= MAX_LATEX_MATH_DEPTH {
+        return trimmed.to_owned();
+    }
+    let chars: Vec<char> = trimmed.chars().collect();
+    let mut out = String::with_capacity(trimmed.len());
     let mut idx = 0usize;
 
     while let Some(&ch) = chars.get(idx) {
@@ -21,8 +32,8 @@ pub fn format_latex_math(input: &str) -> String {
                 let (num, after_num) = scan_group(&chars, idx);
                 let (den, after_den) = scan_group(&chars, after_num);
                 idx = after_den;
-                let num_fmt = format_latex_math(&num);
-                let den_fmt = format_latex_math(&den);
+                let num_fmt = format_latex_math_inner(&num, depth + 1);
+                let den_fmt = format_latex_math_inner(&den, depth + 1);
                 if let Some(vulgar) = vulgar_fraction(&num_fmt, &den_fmt) {
                     out.push(vulgar);
                 } else {
@@ -37,7 +48,7 @@ pub fn format_latex_math(input: &str) -> String {
                 idx = after_inner;
                 out.push('√');
                 out.push('(');
-                out.push_str(&format_latex_math(&inner));
+                out.push_str(&format_latex_math_inner(&inner, depth + 1));
                 out.push(')');
             } else if let Some(sym) = latex_symbol(&cmd) {
                 out.push_str(sym);
@@ -49,7 +60,7 @@ pub fn format_latex_math(input: &str) -> String {
         if ch == '^' {
             let (group, next_idx) = scan_group(&chars, idx + 1);
             idx = next_idx;
-            let formatted = format_latex_math(&group);
+            let formatted = format_latex_math_inner(&group, depth + 1);
             if let Some(sup) = to_superscript(&formatted) {
                 out.push_str(&sup);
             } else {
@@ -62,7 +73,7 @@ pub fn format_latex_math(input: &str) -> String {
         if ch == '_' {
             let (group, next_idx) = scan_group(&chars, idx + 1);
             idx = next_idx;
-            let formatted = format_latex_math(&group);
+            let formatted = format_latex_math_inner(&group, depth + 1);
             if let Some(sub) = to_subscript(&formatted) {
                 out.push_str(&sub);
             } else {
@@ -146,10 +157,10 @@ fn scan_group(chars: &[char], mut idx: usize) -> (String, usize) {
     while let Some(&ch) = chars.get(idx) {
         idx += 1;
         if ch == '{' {
-            depth += 1;
+            depth = depth.saturating_add(1);
             inner.push(ch);
         } else if ch == '}' {
-            depth -= 1;
+            depth = depth.saturating_sub(1);
             if depth == 0 {
                 break;
             }

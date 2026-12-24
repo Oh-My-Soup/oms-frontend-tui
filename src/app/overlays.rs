@@ -31,6 +31,28 @@ impl TuiAppState {
         }
     }
 
+    /// Whether an active (non-minimized) PTY console overlay is currently focused.
+    pub fn has_active_pty_console(&self) -> bool {
+        matches!(&self.overlay, Some(Overlay::PtyConsole(pty)) if !pty.is_minimized())
+    }
+
+    /// Whether a live (non-minimized, not yet exited) PTY console overlay is currently focused.
+    pub fn has_live_active_pty_console(&self) -> bool {
+        matches!(
+            &self.overlay,
+            Some(Overlay::PtyConsole(pty)) if !pty.is_minimized() && pty.exited().is_none()
+        )
+    }
+
+    /// Borrow a detached / minimized PTY session parked in the dock, if any.
+    pub fn background_pty(&self) -> Option<&PtyConsoleOverlay> {
+        self.background_pty.as_ref()
+    }
+
+    pub(crate) fn background_pty_mut(&mut self) -> Option<&mut PtyConsoleOverlay> {
+        self.background_pty.as_mut()
+    }
+
     pub(crate) fn overlay_mut(&mut self) -> Option<&mut Overlay> {
         self.overlay.as_mut()
     }
@@ -107,7 +129,68 @@ impl TuiAppState {
         rows: u16,
     ) {
         let console = PtyConsoleOverlay::new(pty_id, title, cols, rows);
+        if self
+            .background_pty
+            .as_ref()
+            .is_some_and(|bg| bg.pty_id() == console.pty_id())
+        {
+            self.background_pty = None;
+        }
         self.show_overlay(Overlay::PtyConsole(console));
+    }
+
+    /// Register a runtime PTY session in the dock without opening or clobbering any overlay (`R16`).
+    ///
+    /// The operator opens it interactively via `F12` or `Alt+B`. If an open PTY console already
+    /// tracks the same `pty_id`, its dimensions are updated in place.
+    pub fn register_background_pty(
+        &mut self,
+        pty_id: impl Into<String>,
+        title: impl AsRef<str>,
+        cols: u16,
+        rows: u16,
+    ) {
+        let mut console = PtyConsoleOverlay::new(pty_id, title, cols, rows);
+        if let Some(Overlay::PtyConsole(active)) = &mut self.overlay {
+            if active.pty_id() == console.pty_id() {
+                let _ = active.resize(cols, rows);
+                return;
+            }
+        }
+        console.set_minimized(true);
+        self.background_pty = Some(console);
+    }
+
+    /// Minimize the active PTY console overlay into the dock, returning keyboard focus to the TUI.
+    pub fn minimize_pty_console(&mut self) -> bool {
+        if matches!(self.overlay, Some(Overlay::PtyConsole(_))) {
+            if let Some(Overlay::PtyConsole(mut pty)) = self.overlay.take() {
+                pty.set_minimized(true);
+                self.background_pty = Some(pty);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Open or restore a minimized/docked PTY console overlay from keyboard input (`F12` / `Alt+B`).
+    pub fn restore_pty_console(&mut self) -> bool {
+        if let Some(Overlay::PtyConsole(pty)) = &mut self.overlay {
+            if pty.is_minimized() {
+                pty.set_minimized(false);
+                return true;
+            }
+            return false;
+        }
+        if self.overlay.is_some() {
+            return false;
+        }
+        if let Some(mut pty) = self.background_pty.take() {
+            pty.set_minimized(false);
+            self.show_overlay(Overlay::PtyConsole(pty));
+            return true;
+        }
+        false
     }
 
     /// Open the pasted-secret confirmation prompt (`P0-24`).
@@ -115,18 +198,30 @@ impl TuiAppState {
         self.show_overlay(Overlay::SecretPaste(SecretPasteOverlay::new(pending)));
     }
 
-    /// Push live output to the active PTY console overlay if `pty_id` matches.
+    /// Push live output to the matching active or docked PTY console if `pty_id` matches.
     pub fn push_pty_output(&mut self, pty_id: &str, chunk: &str) {
         if let Some(Overlay::PtyConsole(pty)) = &mut self.overlay {
+            if pty.pty_id() == pty_id {
+                pty.push_output(chunk);
+                return;
+            }
+        }
+        if let Some(pty) = &mut self.background_pty {
             if pty.pty_id() == pty_id {
                 pty.push_output(chunk);
             }
         }
     }
 
-    /// Mark the active PTY console overlay as exited if `pty_id` matches.
+    /// Mark the matching active or docked PTY console as exited if `pty_id` matches.
     pub fn mark_pty_exited(&mut self, pty_id: &str, exit_code: i32) {
         if let Some(Overlay::PtyConsole(pty)) = &mut self.overlay {
+            if pty.pty_id() == pty_id {
+                pty.mark_exited(exit_code);
+                return;
+            }
+        }
+        if let Some(pty) = &mut self.background_pty {
             if pty.pty_id() == pty_id {
                 pty.mark_exited(exit_code);
             }

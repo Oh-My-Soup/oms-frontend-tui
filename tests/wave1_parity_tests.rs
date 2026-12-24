@@ -1031,11 +1031,26 @@ async fn pty_console_overlay_passes_keys_resizes_and_minimizes_cleanly() {
         .unwrap();
     session.drain_pending_updates(1_000);
 
+    // R16 invariant: runtime PtyOpened registers in the dock without auto-opening a panel.
+    assert!(session.state.overlay().is_none());
+    assert!(!session.state.has_active_overlay());
+    let docked_snap = screen(&session.state, 90, 24);
+    assert!(
+        docked_snap.contains("press F12/Alt+B to restore"),
+        "{docked_snap}"
+    );
+
+    // Operator opens the docked PTY console interactively via F12.
+    session
+        .handle_key_event(press(KeyCode::F(12)))
+        .await
+        .unwrap();
+    assert!(session.state.has_active_overlay());
     let snap = screen(&session.state, 90, 24);
     assert!(snap.contains("PTY python3"), "{snap}");
     assert!(snap.contains(">>> "), "{snap}");
 
-    // Keys pass through as PtyInput
+    // Keys (including Ctrl+C -> 0x03 SIGINT) pass through as PtyInput without quitting TUI.
     session
         .handle_key_event(press(KeyCode::Char('1')))
         .await
@@ -1044,6 +1059,7 @@ async fn pty_console_overlay_passes_keys_resizes_and_minimizes_cleanly() {
         .handle_key_event(press(KeyCode::Enter))
         .await
         .unwrap();
+    assert!(!session.handle_key_event(ctrl('c')).await.unwrap());
     assert_eq!(
         worker_rx.try_recv().ok(),
         Some(WorkerRequest::Action(TuiAction::PtyInput {
@@ -1056,6 +1072,13 @@ async fn pty_console_overlay_passes_keys_resizes_and_minimizes_cleanly() {
         Some(WorkerRequest::Action(TuiAction::PtyInput {
             pty_id: "pty-9".to_owned(),
             data: b"\r".to_vec(),
+        }))
+    );
+    assert_eq!(
+        worker_rx.try_recv().ok(),
+        Some(WorkerRequest::Action(TuiAction::PtyInput {
+            pty_id: "pty-9".to_owned(),
+            data: vec![0x03],
         }))
     );
 

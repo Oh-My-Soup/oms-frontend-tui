@@ -3,19 +3,19 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use oms_contracts::{ExecutionContextScope, RunId};
 
-use super::{host_ui_keys::dispatch_host_ui_key, overlay_keys::dispatch_overlay_key};
+use super::{
+    host_ui_keys::dispatch_host_ui_key, overlay_keys::dispatch_overlay_key,
+    popup_keys::dispatch_completion_popup_key,
+};
 use crate::{
     actions::{ComposerSubmission, TuiAction, parse_composer_submission},
     app::{ApprovalModalSelection, NoticeLevel, SlashCommandEffect, TuiAppState},
     approval::ApprovalChoice,
-    autocomplete::{
-        ActiveCompletionPopup, AutocompleteSuggestion, CompletionPopupKind, MentionScopeId,
-        PromptActionKind, SuggestionKind, try_inline_emoji_replace,
-    },
-    composer::{AtomKind, CharJumpDirection},
-    overlay::{SelectionStep, SettingChange},
+    autocomplete::{parse_mention_at_cursor, try_inline_emoji_replace},
+    composer::CharJumpDirection,
+    overlay::SettingChange,
     settings::SettingKey,
-    slash::{PopupEntry, find_slash_command},
+    slash::find_slash_command,
 };
 
 /// Maximum interval (ms) between two idle `Esc` presses to trigger `/rewind`.
@@ -141,7 +141,24 @@ pub(super) fn dispatch_terminal_key_inner(
         state.last_idle_esc_ms = None;
     }
 
-    // 1. Global exit / draft-clear (`Ctrl+Q`, `Ctrl+C`), suspend (`Ctrl+Z`), and expand toggles
+    // 1. Active Dock Approval Dialog intercepts physical keyboard input (`R16`).
+    // Global quit chords (`Ctrl+Q`, `Ctrl+C`) still exit cleanly even during an approval modal.
+    if let Some(modal) = state.approval_modal.clone() {
+        if ctrl && matches!(key.code, KeyCode::Char('q' | 'Q' | 'c' | 'C')) {
+            return KeyDispatchOutcome::Quit;
+        }
+        return dispatch_approval_key(state, modal, key);
+    }
+
+    // 2. Live active PTY console captures raw terminal chords (`Ctrl+C` -> 0x03 SIGINT, `Ctrl+Q`,
+    // `Ctrl+O`, `Ctrl+Shift+O`) before global TUI bindings intercept them. `F12`/`Alt+B` minimizes.
+    if state.has_live_active_pty_console() {
+        if let Some(outcome) = dispatch_overlay_key(state, key) {
+            return outcome;
+        }
+    }
+
+    // 3. Global exit / draft-clear (`Ctrl+Q`, `Ctrl+C`) and expand toggles
     if ctrl && matches!(key.code, KeyCode::Char('q' | 'Q')) {
         return KeyDispatchOutcome::Quit;
     }
@@ -157,30 +174,22 @@ pub(super) fn dispatch_terminal_key_inner(
         return KeyDispatchOutcome::None;
     }
 
-    // 2. Active Dock Approval Dialog intercepts physical keyboard input (`R16`)
-    if let Some(modal) = state.approval_modal.clone() {
-        return dispatch_approval_key(state, modal, key);
-    }
-
-    // 3. The open panel takes every key that is left, so it never competes with an approval.
+    // 4. The open panel takes every key that is left, so it never competes with an approval.
     if let Some(outcome) = dispatch_overlay_key(state, key) {
         return outcome;
     }
 
-    // 3b. Active non-security HostUiRequest (`ask` dialog) cleanly isolated from R16 approval!
+    // 4b. Active non-security HostUiRequest (`ask` dialog) cleanly isolated from R16 approval!
     if let Some(outcome) = dispatch_host_ui_key(state, key) {
         return outcome;
     }
 
-    // 3c. Restore a minimized PTY console overlay (`F12` or `Alt+B`).
-    if key.code == KeyCode::F(12) || (alt && !ctrl && matches!(key.code, KeyCode::Char('b' | 'B')))
+    // 4c. Open or restore a docked/minimized PTY console overlay (`F12` or `Alt+B`).
+    if (key.code == KeyCode::F(12)
+        || (alt && !ctrl && matches!(key.code, KeyCode::Char('b' | 'B'))))
+        && state.restore_pty_console()
     {
-        if let Some(crate::overlay::Overlay::PtyConsole(pty)) = state.overlay_mut() {
-            if pty.is_minimized() {
-                pty.set_minimized(false);
-                return KeyDispatchOutcome::None;
-            }
-        }
+        return KeyDispatchOutcome::None;
     }
 
     // 4. Armed `Ctrl+]` character jump consumes the next printable char (or `Esc` cancels it).
@@ -226,6 +235,7 @@ fn handle_ctrl_c(state: &mut TuiAppState) -> KeyDispatchOutcome {
     // First `Ctrl+C` with a non-empty draft clears the draft instead of exiting (`P0-21`).
     if !state.composer.is_empty() {
         state.composer.clear();
+        state.mention_scope_lock = None;
         state.ctrl_c_cancel_sent = false;
         return KeyDispatchOutcome::None;
     }
@@ -332,6 +342,10 @@ fn dispatch_global_shortcut(
             visible,
         }));
     }
+    if alt && !ctrl && matches!(key.code, KeyCode::Char('t' | 'T')) {
+        state.open_thinking_selector();
+        return Some(KeyDispatchOutcome::Action(TuiAction::OpenThinkingSelector));
+    }
     if ctrl && !alt && matches!(key.code, KeyCode::Char('g' | 'G')) {
         return Some(KeyDispatchOutcome::Action(TuiAction::OpenExternalEditor {
             draft: state.composer.expanded_text(),
@@ -380,184 +394,34 @@ fn dispatch_global_shortcut(
     None
 }
 
-fn dispatch_completion_popup_key(
-    state: &mut TuiAppState,
-    popup: &ActiveCompletionPopup,
-    key: KeyEvent,
-    delegate_runtime_slash: bool,
-) -> Option<KeyDispatchOutcome> {
-    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-    let alt = key.modifiers.contains(KeyModifiers::ALT);
-    let shift = key.modifiers.contains(KeyModifiers::SHIFT);
-    let entries: Vec<PopupEntry> = popup
-        .items
-        .iter()
-        .map(AutocompleteSuggestion::to_popup_entry)
-        .collect();
-
-    match key.code {
-        KeyCode::Up => {
-            if popup.kind == CompletionPopupKind::Slash {
-                state.step_slash_popup_entries(&entries, SelectionStep::Previous);
-            } else {
-                state
-                    .composer
-                    .popup_step_items(&entries, SelectionStep::Previous, None);
-            }
-            Some(KeyDispatchOutcome::None)
-        }
-        KeyCode::Down => {
-            if popup.kind == CompletionPopupKind::Slash {
-                state.step_slash_popup_entries(&entries, SelectionStep::Next);
-            } else {
-                state
-                    .composer
-                    .popup_step_items(&entries, SelectionStep::Next, None);
-            }
-            Some(KeyDispatchOutcome::None)
-        }
-        KeyCode::Tab => {
-            if let CompletionPopupKind::Mention { active_scope } = popup.kind {
-                // On bare `@`, Tab cycles mention scopes; with typed query, Tab accepts selection.
-                let bare_at = popup
-                    .items
-                    .first()
-                    .is_some_and(|item| item.replace_end.saturating_sub(item.replace_start) <= 1);
-                if bare_at {
-                    let next_scope =
-                        active_scope.map_or(MentionScopeId::Files, MentionScopeId::next);
-                    state.mention_scope_lock = Some(next_scope);
-                    return Some(KeyDispatchOutcome::None);
-                }
-            }
-            if popup.kind == CompletionPopupKind::Slash {
-                if let Some(entry) = state
-                    .composer
-                    .highlighted(&entries)
-                    .and_then(|idx| entries.get(idx))
-                {
-                    state.composer.complete_draft(entry);
-                }
-                return Some(KeyDispatchOutcome::None);
-            }
-            accept_non_slash_suggestion(state, popup, &entries)
-        }
-        KeyCode::Esc => {
-            state.mention_scope_lock = None;
-            state.composer.dismiss_popup();
-            Some(KeyDispatchOutcome::None)
-        }
-        KeyCode::Enter if !shift && !alt => {
-            if popup.kind == CompletionPopupKind::Slash {
-                if let Some(resolved) = state.composer.popup_enter_accept_items(&entries) {
-                    state.slash_frecency.record_usage(&resolved);
-                    return Some(apply_submitted_text(
-                        state,
-                        resolved,
-                        delegate_runtime_slash,
-                    ));
-                }
-                return Some(KeyDispatchOutcome::None);
-            }
-            accept_non_slash_suggestion(state, popup, &entries)
-        }
-        KeyCode::Char('m' | 'M') if ctrl && !alt => {
-            if popup.kind == CompletionPopupKind::Slash {
-                if let Some(resolved) = state.composer.popup_enter_accept_items(&entries) {
-                    state.slash_frecency.record_usage(&resolved);
-                    return Some(apply_submitted_text(
-                        state,
-                        resolved,
-                        delegate_runtime_slash,
-                    ));
-                }
-                return Some(KeyDispatchOutcome::None);
-            }
-            accept_non_slash_suggestion(state, popup, &entries)
-        }
-        _ => None,
-    }
-}
-
-fn accept_non_slash_suggestion(
-    state: &mut TuiAppState,
-    popup: &ActiveCompletionPopup,
-    entries: &[PopupEntry],
-) -> Option<KeyDispatchOutcome> {
-    let idx = state.composer.highlighted(entries).unwrap_or(0);
-    let suggestion = popup.items.get(idx)?;
-    state.mention_scope_lock = None;
-    match &suggestion.kind {
-        SuggestionKind::Mention { scope, target } => {
-            let label = scope.format_token(target);
-            state
-                .composer
-                .replace_range(suggestion.replace_start, suggestion.replace_end, "");
-            state.composer.insert_atom(
-                label,
-                AtomKind::Mention {
-                    scope: scope.label().to_owned(),
-                    target: target.clone(),
-                },
-            );
-            state.composer.insert_char(' ');
-            Some(KeyDispatchOutcome::None)
-        }
-        SuggestionKind::PromptAction(action) => match action {
-            PromptActionKind::Copy => {
-                state
-                    .composer
-                    .replace_range(suggestion.replace_start, suggestion.replace_end, "");
-                let copied = state.composer.expanded_text();
-                Some(KeyDispatchOutcome::Copy(copied))
-            }
-            PromptActionKind::Undo => {
-                state
-                    .composer
-                    .replace_range(suggestion.replace_start, suggestion.replace_end, "");
-                // Undo twice: once to revert stripping `#undo`, once to undo the edit before typing it.
-                let _ = state.composer.undo();
-                let _ = state.composer.undo();
-                Some(KeyDispatchOutcome::None)
-            }
-            PromptActionKind::Start => {
-                state
-                    .composer
-                    .replace_range(suggestion.replace_start, suggestion.replace_end, "");
-                state.composer.move_doc_start();
-                Some(KeyDispatchOutcome::None)
-            }
-            PromptActionKind::End => {
-                state
-                    .composer
-                    .replace_range(suggestion.replace_start, suggestion.replace_end, "");
-                state.composer.move_doc_end();
-                Some(KeyDispatchOutcome::None)
-            }
-            PromptActionKind::Reference { .. } => {
-                state.composer.replace_range(
-                    suggestion.replace_start,
-                    suggestion.replace_end,
-                    &suggestion.completion,
-                );
-                Some(KeyDispatchOutcome::None)
-            }
-        },
-        SuggestionKind::Skill { .. } | SuggestionKind::Emoji { .. } | SuggestionKind::Slash => {
-            state.composer.replace_range(
-                suggestion.replace_start,
-                suggestion.replace_end,
-                &suggestion.completion,
-            );
-            Some(KeyDispatchOutcome::None)
-        }
-    }
-}
-
 fn dispatch_composer_key(
     state: &mut TuiAppState,
     key: KeyEvent,
     delegate_runtime_slash: bool,
+) -> KeyDispatchOutcome {
+    let outcome =
+        dispatch_composer_key_with_altgr(state, key, delegate_runtime_slash, ALTGR_IS_CTRL_ALT);
+    sync_mention_scope_lock(state);
+    outcome
+}
+
+fn sync_mention_scope_lock(state: &mut TuiAppState) {
+    if state.mention_scope_lock.is_none() {
+        return;
+    }
+    let still_implicit_mention =
+        parse_mention_at_cursor(state.composer.text(), state.composer.cursor_byte())
+            .is_some_and(|query| query.explicit_scope.is_none());
+    if !still_implicit_mention {
+        state.mention_scope_lock = None;
+    }
+}
+
+fn dispatch_composer_key_with_altgr(
+    state: &mut TuiAppState,
+    key: KeyEvent,
+    delegate_runtime_slash: bool,
+    altgr_is_ctrl_alt: bool,
 ) -> KeyDispatchOutcome {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let alt = key.modifiers.contains(KeyModifiers::ALT);
@@ -617,8 +481,8 @@ fn dispatch_composer_key(
             state.composer.redo();
             KeyDispatchOutcome::None
         }
-        KeyCode::Char(']') if ctrl => {
-            let dir = if alt {
+        KeyCode::Char(']') if ctrl && !is_altgr_text_for(']', key.modifiers, altgr_is_ctrl_alt) => {
+            let dir = if alt || shift {
                 CharJumpDirection::Backward
             } else {
                 CharJumpDirection::Forward
@@ -657,6 +521,10 @@ fn dispatch_composer_key(
         }
         KeyCode::Char('e' | 'E') if ctrl && !alt => {
             state.composer.move_end();
+            KeyDispatchOutcome::None
+        }
+        KeyCode::Char('e' | 'E') if alt && !ctrl => {
+            state.composer.expand_paste_at_cursor();
             KeyDispatchOutcome::None
         }
         KeyCode::Left if ctrl || alt => {
@@ -712,7 +580,9 @@ fn dispatch_composer_key(
             }
             KeyDispatchOutcome::None
         }
-        KeyCode::Char(ch) if (!ctrl && !alt) || is_altgr_text(ch, key.modifiers) => {
+        KeyCode::Char(ch)
+            if (!ctrl && !alt) || is_altgr_text_for(ch, key.modifiers, altgr_is_ctrl_alt) =>
+        {
             if !ch.is_control() {
                 state.composer.insert_char(ch);
                 if ch == ':' {
@@ -752,6 +622,7 @@ fn handle_composer_esc(state: &mut TuiAppState) -> KeyDispatchOutcome {
 }
 
 fn submit_composer(state: &mut TuiAppState, delegate_runtime_slash: bool) -> KeyDispatchOutcome {
+    state.mention_scope_lock = None;
     let submitted = state.composer.take_submission();
     if submitted.trim().is_empty() {
         KeyDispatchOutcome::None
@@ -762,7 +633,11 @@ fn submit_composer(state: &mut TuiAppState, delegate_runtime_slash: bool) -> Key
 
 /// Whether `ch` is text although `Ctrl` or `Alt` is held, because `AltGr` types it here.
 pub(super) fn is_altgr_text(ch: char, modifiers: KeyModifiers) -> bool {
-    ALTGR_IS_CTRL_ALT && is_altgr_character(ch, modifiers)
+    is_altgr_text_for(ch, modifiers, ALTGR_IS_CTRL_ALT)
+}
+
+fn is_altgr_text_for(ch: char, modifiers: KeyModifiers, altgr_is_ctrl_alt: bool) -> bool {
+    altgr_is_ctrl_alt && is_altgr_character(ch, modifiers)
 }
 
 /// Whether `ch` was typed with `AltGr`, if that is reported as `Ctrl` and `Alt` together.
@@ -773,7 +648,7 @@ fn is_altgr_character(ch: char, modifiers: KeyModifiers) -> bool {
     modifiers.contains(KeyModifiers::CONTROL | KeyModifiers::ALT) && !ch.is_ascii_alphanumeric()
 }
 
-fn apply_submitted_text(
+pub(super) fn apply_submitted_text(
     state: &mut TuiAppState,
     raw: String,
     delegate_runtime_slash: bool,
@@ -859,6 +734,9 @@ fn delegate_command(state: &mut TuiAppState, command: &str) -> KeyDispatchOutcom
     if command_name == Some("/resume") && !has_argument {
         state.open_session_picker(false);
     }
+    if command_name == Some("/effort") && !has_argument {
+        state.open_thinking_selector();
+    }
     if command_name == Some("/tree") {
         let mode = crate::overlay::TreeFilter::parse(argument).unwrap_or_default();
         state.open_tree_overlay(mode);
@@ -876,7 +754,7 @@ mod tests {
     #[test]
     fn altgr_characters_are_text_where_altgr_is_ctrl_and_alt() {
         let altgr = KeyModifiers::CONTROL | KeyModifiers::ALT;
-        for ch in ['@', '{', '[', '\\', '|', '€'] {
+        for ch in ['@', '{', '}', '[', ']', '\\', '|', '€'] {
             assert!(is_altgr_character(ch, altgr), "{ch}");
             assert!(is_altgr_character(ch, altgr | KeyModifiers::SHIFT), "{ch}");
             assert!(!is_altgr_character(ch, KeyModifiers::CONTROL), "{ch}");
@@ -888,5 +766,58 @@ mod tests {
             assert_eq!(typed == ch.to_string(), ALTGR_IS_CTRL_ALT, "{ch}: {typed}");
         }
         assert!(!is_altgr_character('b', altgr), "a shortcut");
+    }
+
+    #[test]
+    fn windows_altgr_right_bracket_types_literal_instead_of_arming_char_jump() {
+        let altgr = KeyModifiers::CONTROL | KeyModifiers::ALT;
+        let mut win_state = TuiAppState::oh_my_soup();
+        dispatch_composer_key_with_altgr(
+            &mut win_state,
+            KeyEvent::new(KeyCode::Char(']'), altgr),
+            false,
+            true,
+        );
+        assert_eq!(win_state.composer.text(), "]");
+        assert_eq!(win_state.composer.pending_char_jump(), None);
+
+        // Ctrl+] still arms forward jump and Ctrl+Shift+] arms backward jump on Windows.
+        dispatch_composer_key_with_altgr(
+            &mut win_state,
+            KeyEvent::new(KeyCode::Char(']'), KeyModifiers::CONTROL),
+            false,
+            true,
+        );
+        assert_eq!(
+            win_state.composer.pending_char_jump(),
+            Some(CharJumpDirection::Forward)
+        );
+        dispatch_composer_key_with_altgr(
+            &mut win_state,
+            KeyEvent::new(
+                KeyCode::Char(']'),
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+            ),
+            false,
+            true,
+        );
+        assert_eq!(
+            win_state.composer.pending_char_jump(),
+            Some(CharJumpDirection::Backward)
+        );
+
+        // On non-Windows (AltGr != Ctrl+Alt), Ctrl+Alt+] still arms backward jump.
+        let mut unix_state = TuiAppState::oh_my_soup();
+        dispatch_composer_key_with_altgr(
+            &mut unix_state,
+            KeyEvent::new(KeyCode::Char(']'), altgr),
+            false,
+            false,
+        );
+        assert_eq!(unix_state.composer.text(), "");
+        assert_eq!(
+            unix_state.composer.pending_char_jump(),
+            Some(CharJumpDirection::Backward)
+        );
     }
 }

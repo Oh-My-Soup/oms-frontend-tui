@@ -34,7 +34,8 @@ use crate::{
     },
     composer::{ComposerEditor, ComposerShapeId},
     overlay::{
-        HostUiDialogState, ModelPickerEntry, Overlay, PendingChanges, RewindEntry, TreeNodeEntry,
+        HostUiDialogState, ModelPickerEntry, Overlay, PendingChanges, PtyConsoleOverlay,
+        RewindEntry, TreeNodeEntry,
     },
     settings::{ApprovalIndicator, SettingsSnapshot},
     slash::{FrecencyTracker, SkillCompletionEntry, SlashBadgeContext},
@@ -345,6 +346,14 @@ impl Clone for ApprovalViewport {
     }
 }
 
+/// One cached transcript entry's rendered lines and line-relative OSC 8 hyperlinks.
+#[derive(Debug, Clone)]
+pub(crate) struct CachedTranscriptEntry {
+    pub fingerprint: u64,
+    pub lines: Vec<Line<'static>>,
+    pub hyperlinks: Vec<crate::render::EntryHyperlink>,
+}
+
 /// The rendered rows of every [`TranscriptEntry`] that does not change with the time.
 #[derive(Debug, Default)]
 pub(crate) struct TranscriptRenderCacheInner {
@@ -354,7 +363,7 @@ pub(crate) struct TranscriptRenderCacheInner {
     pub show_thinking: bool,
     pub tool_visibility: ToolOutputVisibility,
     pub show_link_hints: bool,
-    pub entries: HashMap<usize, (u64, Vec<Line<'static>>)>,
+    pub entries: HashMap<usize, CachedTranscriptEntry>,
     pub hits: u64,
     pub misses: u64,
 }
@@ -411,6 +420,9 @@ pub struct TuiAppState {
     /// The panel that a key has opened. While an approval prompt is open, it is hidden and gets no
     /// keys.
     overlay: Option<Overlay>,
+    /// Detached / minimized PTY console parked in the dock. Runtime `PtyOpened` updates register
+    /// here without ever opening an overlay or clobbering an active user panel (`R16`).
+    background_pty: Option<PtyConsoleOverlay>,
     /// How many panels were opened.
     overlays_opened: u64,
     settings: SettingsSnapshot,
