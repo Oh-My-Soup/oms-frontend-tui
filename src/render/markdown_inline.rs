@@ -167,17 +167,20 @@ fn ratatui_to_crossterm_color(color: Color) -> CColor {
     }
 }
 
-/// Counter tracking inline link indices for both OSC 8 IDs and `Alt+O` numbered link hints.
+/// Counter tracking inline link indices for both entry-scoped OSC 8 IDs and `Alt+O` numbered
+/// link hints.
 #[derive(Debug, Default)]
 pub(super) struct InlineLinkContext {
     pub(super) show_hints: bool,
+    entry_index: usize,
     next_index: usize,
 }
 
 impl InlineLinkContext {
-    pub(super) const fn new(show_hints: bool) -> Self {
+    pub(super) const fn new(show_hints: bool, entry_index: usize) -> Self {
         Self {
             show_hints,
+            entry_index,
             next_index: 0,
         }
     }
@@ -185,6 +188,10 @@ impl InlineLinkContext {
     fn next_link_index(&mut self) -> usize {
         self.next_index = self.next_index.saturating_add(1);
         self.next_index
+    }
+
+    fn format_link_id(&self, link_num: usize) -> String {
+        format!("oms-link-e{}-{link_num}", self.entry_index)
     }
 }
 
@@ -265,7 +272,7 @@ pub(super) fn parse_inline_markdown_with_links(
             if let Some((label, url, consumed)) = parse_markdown_link(rest) {
                 flush_plain(&mut plain_buf, &mut cur_col, &mut spans);
                 let link_num = links.next_link_index();
-                let link_id = format!("oms-link-{link_num}");
+                let link_id = links.format_link_id(link_num);
                 let osc8 = encode_osc8_hyperlink(label, url, Some(&link_id));
                 rendered_links.push(LineHyperlink {
                     col: cur_col,
@@ -412,7 +419,7 @@ mod tests {
     #[test]
     fn inline_markdown_parses_italic_strike_links_and_inline_math() {
         let theme = OmsTheme::dark();
-        let mut ctx = InlineLinkContext::new(true);
+        let mut ctx = InlineLinkContext::new(true, 0);
         let spans = parse_inline_markdown_spans(
             &theme,
             "See *italic*, ~~old~~, [OMS](https://oms.dev), and $\\alpha^2$",
@@ -438,5 +445,33 @@ mod tests {
                 .iter()
                 .any(|span| span.style.add_modifier.contains(Modifier::UNDERLINED))
         );
+    }
+
+    #[test]
+    fn inline_link_context_scopes_osc8_ids_uniquely_per_entry() {
+        let theme = OmsTheme::dark();
+        let mut first_ctx = InlineLinkContext::new(false, 0);
+        let mut second_ctx = InlineLinkContext::new(false, 2);
+
+        let (_, first_links) = parse_inline_markdown_with_links(
+            &theme,
+            "Read [Docs](https://oms.dev/docs) and [API](https://oms.dev/api)",
+            2,
+            &mut first_ctx,
+        );
+        let (_, second_links) = parse_inline_markdown_with_links(
+            &theme,
+            "Open [Guide](https://oms.dev/guide)",
+            2,
+            &mut second_ctx,
+        );
+
+        assert_eq!(first_links.len(), 2);
+        assert_eq!(second_links.len(), 1);
+        assert_eq!(first_links[0].id, "oms-link-e0-1");
+        assert_eq!(first_links[1].id, "oms-link-e0-2");
+        assert_eq!(second_links[0].id, "oms-link-e2-1");
+        assert_ne!(first_links[0].id, second_links[0].id);
+        assert!(second_links[0].osc8.contains("id=oms-link-e2-1;"));
     }
 }

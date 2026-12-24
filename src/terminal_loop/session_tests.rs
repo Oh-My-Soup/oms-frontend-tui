@@ -587,9 +587,75 @@ async fn frame_loop_emits_osc8_hyperlinks_for_markdown_links_without_link_hints(
     let captured = EMITTED_OSC8.lock().unwrap().clone();
     assert!(
         captured.iter().any(|seq| {
-            seq == "\x1b]8;id=oms-link-1;https://oms.dev/guide\x1b\\OMS Docs\x1b]8;;\x1b\\"
+            seq == "\x1b]8;id=oms-link-e0-1;https://oms.dev/guide\x1b\\OMS Docs\x1b]8;;\x1b\\"
         }),
         "expected run_frames to emit OSC 8 sequence, got {captured:?}"
+    );
+}
+
+#[tokio::test]
+async fn frame_loop_emits_distinct_osc8_hyperlink_ids_across_assistant_messages() {
+    use std::sync::Mutex;
+
+    static MULTI_EMITTED_OSC8: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    fn capture_links(
+        links: &[crate::render::RenderedHyperlink],
+        _theme: &crate::theme::OmsTheme,
+        _reduced_colors: bool,
+        _restore_cursor: Option<(u16, u16)>,
+    ) -> std::io::Result<()> {
+        MULTI_EMITTED_OSC8
+            .lock()
+            .map_err(|_| std::io::Error::other("lock poisoned"))?
+            .extend(links.iter().map(|link| link.osc8.clone()));
+        Ok(())
+    }
+
+    if let Ok(mut guard) = MULTI_EMITTED_OSC8.lock() {
+        guard.clear();
+    }
+
+    let (mut session, _channel) = new_session(4);
+    session.state.chrome.show_welcome = false;
+    session.state.chrome.show_link_hints = false;
+    session.terminal_hyperlinks = Some(capture_links);
+    session.state.apply_event(&EngineEvent::AssistantTextDelta {
+        session_id: SessionId::initial(),
+        turn_id: TurnId::initial(),
+        delta: "First [Docs](https://oms.dev/docs)".to_owned(),
+    });
+    session.state.apply_event(&EngineEvent::AssistantTextDelta {
+        session_id: SessionId::initial(),
+        turn_id: TurnId::new(2),
+        delta: "Second [Guide](https://oms.dev/guide)".to_owned(),
+    });
+
+    let (input_tx, mut input_rx) = mpsc::channel(4);
+    input_tx
+        .try_send(Ok(TerminalInputEvent::Key(KeyEvent::new(
+            KeyCode::Char('q'),
+            KeyModifiers::CONTROL,
+        ))))
+        .unwrap();
+    let mut terminal = Terminal::new(TestBackend::new(80, 16)).unwrap();
+    session
+        .run_with_input_channel(&mut terminal, &mut input_rx)
+        .await
+        .unwrap();
+
+    let captured = MULTI_EMITTED_OSC8.lock().unwrap().clone();
+    assert!(
+        captured.iter().any(|seq| {
+            seq == "\x1b]8;id=oms-link-e0-1;https://oms.dev/docs\x1b\\Docs\x1b]8;;\x1b\\"
+        }),
+        "expected first assistant message OSC 8 sequence, got {captured:?}"
+    );
+    assert!(
+        captured.iter().any(|seq| {
+            seq == "\x1b]8;id=oms-link-e1-1;https://oms.dev/guide\x1b\\Guide\x1b]8;;\x1b\\"
+        }),
+        "expected second assistant message OSC 8 sequence with distinct id, got {captured:?}"
     );
 }
 

@@ -740,9 +740,10 @@ fn markdown_links_populate_osc8_hyperlinks_without_link_hints_and_format_latex_b
     let link = &metrics.hyperlinks[0];
     assert_eq!(link.label, "OMS Docs");
     assert_eq!(link.url, "https://oms.dev/docs");
+    assert_eq!(link.id, "oms-link-e0-1");
     assert_eq!(
         link.osc8,
-        "\x1b]8;id=oms-link-1;https://oms.dev/docs\x1b\\OMS Docs\x1b]8;;\x1b\\"
+        "\x1b]8;id=oms-link-e0-1;https://oms.dev/docs\x1b\\OMS Docs\x1b]8;;\x1b\\"
     );
 
     let mut wire = Vec::new();
@@ -767,6 +768,122 @@ fn markdown_links_populate_osc8_hyperlinks_without_link_hints_and_format_latex_b
         let formatted = format_latex_math(expr);
         assert_ne!(formatted, "");
     }
+}
+
+#[test]
+fn multiple_visible_assistant_messages_emit_distinct_osc8_hyperlink_ids() {
+    use std::collections::HashSet;
+
+    let mut state = TuiAppState::oh_my_soup();
+    state.chrome.show_welcome = false;
+    state.chrome.show_link_hints = false;
+    let sid = SessionId::initial();
+    let first_turn = TurnId::initial();
+    let second_turn = TurnId::new(2);
+
+    // Entry 0: user prompt
+    state.push_user_message("Show the references.");
+    // Entry 1: first assistant message with two distinct links
+    state.apply_event(&EngineEvent::AssistantTextDelta {
+        session_id: sid,
+        turn_id: first_turn,
+        delta: "See [Docs](https://oms.dev/docs) and [Specs](https://oms.dev/specs).".to_owned(),
+    });
+    state.apply_event(&EngineEvent::TurnCompleted {
+        session_id: sid,
+        run_id: RunId::initial(),
+        turn_id: first_turn,
+        finish_reason: ProviderFinishReason::Stop,
+    });
+    // Entry 2: second user prompt
+    state.push_user_message("And the guide?");
+    // Entry 3: second assistant message with a different URI
+    state.apply_event(&EngineEvent::AssistantTextDelta {
+        session_id: sid,
+        turn_id: second_turn,
+        delta: "Open [Guide](https://oms.dev/guide) next.".to_owned(),
+    });
+    state.apply_event(&EngineEvent::TurnCompleted {
+        session_id: sid,
+        run_id: RunId::initial(),
+        turn_id: second_turn,
+        finish_reason: ProviderFinishReason::Stop,
+    });
+    // Entry 4: third assistant message sharing `second_turn` and identical label/URI
+    state.transcript.push(TranscriptEntry::Assistant {
+        turn_id: second_turn,
+        text: "Repeat [Guide](https://oms.dev/guide) link.".to_owned(),
+        completed: true,
+        finish_reason: Some(ProviderFinishReason::Stop),
+    });
+
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    let mut metrics = FrameLayoutMetrics::default();
+    terminal
+        .draw(|frame| {
+            metrics = render_oh_my_soup_frame_with_metrics(frame, &state, None);
+        })
+        .unwrap();
+
+    assert_eq!(metrics.hyperlinks.len(), 4);
+    let ids: Vec<&str> = metrics
+        .hyperlinks
+        .iter()
+        .map(|link| link.id.as_str())
+        .collect();
+    assert_eq!(
+        ids,
+        vec![
+            "oms-link-e1-1",
+            "oms-link-e1-2",
+            "oms-link-e3-1",
+            "oms-link-e4-1"
+        ]
+    );
+    let unique_ids: HashSet<&str> = ids.iter().copied().collect();
+    assert_eq!(unique_ids.len(), metrics.hyperlinks.len());
+
+    let mut wire = Vec::new();
+    let theme = state.chrome.resolved_theme();
+    write_osc8_hyperlinks(
+        &mut wire,
+        &metrics.hyperlinks,
+        &theme,
+        false,
+        metrics.cursor_pos,
+    )
+    .unwrap();
+    let emitted = String::from_utf8(wire).unwrap();
+    for expected in [
+        "\x1b]8;id=oms-link-e1-1;https://oms.dev/docs\x1b\\Docs\x1b]8;;\x1b\\",
+        "\x1b]8;id=oms-link-e1-2;https://oms.dev/specs\x1b\\Specs\x1b]8;;\x1b\\",
+        "\x1b]8;id=oms-link-e3-1;https://oms.dev/guide\x1b\\Guide\x1b]8;;\x1b\\",
+        "\x1b]8;id=oms-link-e4-1;https://oms.dev/guide\x1b\\Guide\x1b]8;;\x1b\\",
+    ] {
+        assert!(emitted.contains(expected), "{emitted:?}");
+    }
+
+    // Shifting transcript entries updates cached entry-scoped IDs without collisions.
+    state.transcript.remove(0);
+    terminal
+        .draw(|frame| {
+            metrics = render_oh_my_soup_frame_with_metrics(frame, &state, None);
+        })
+        .unwrap();
+    let shifted_ids: Vec<&str> = metrics
+        .hyperlinks
+        .iter()
+        .map(|link| link.id.as_str())
+        .collect();
+    assert_eq!(
+        shifted_ids,
+        vec![
+            "oms-link-e0-1",
+            "oms-link-e0-2",
+            "oms-link-e2-1",
+            "oms-link-e3-1"
+        ]
+    );
 }
 
 #[tokio::test]

@@ -23,14 +23,21 @@ use crate::{
     theme::{OmsTheme, SymbolPreset},
 };
 
-/// Render assistant Markdown prose with explicit streaming completion and link-hints flags,
-/// returning both styled lines and line-relative OSC 8 hyperlink metadata.
+/// Options controlling assistant Markdown layout and entry-scoped OSC 8 hyperlink IDs.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct MarkdownRenderOptions {
+    pub(super) entry_index: usize,
+    pub(super) completed: bool,
+    pub(super) show_link_hints: bool,
+}
+
+/// Render assistant Markdown prose with explicit streaming completion, link-hints flags, and
+/// transcript entry identity, returning both styled lines and entry-scoped OSC 8 hyperlinks.
 pub(super) fn render_assistant_markdown_with_options(
     theme: &OmsTheme,
     text: &str,
     width: usize,
-    completed: bool,
-    show_link_hints: bool,
+    options: MarkdownRenderOptions,
 ) -> (Vec<Line<'static>>, Vec<EntryHyperlink>) {
     let sym = theme.symbols();
     let is_ascii = theme.symbol_preset == SymbolPreset::Ascii;
@@ -66,7 +73,7 @@ pub(super) fn render_assistant_markdown_with_options(
     let raw_lines: Vec<&str> = expanded.split('\n').collect();
     let mut out: Vec<Line<'static>> = Vec::new();
     let mut entry_links: Vec<EntryHyperlink> = Vec::new();
-    let mut links = InlineLinkContext::new(show_link_hints);
+    let mut links = InlineLinkContext::new(options.show_link_hints, options.entry_index);
 
     let push_links =
         |dest: &mut Vec<EntryHyperlink>, line_idx: usize, found: Vec<LineHyperlink>| {
@@ -194,8 +201,8 @@ pub(super) fn render_assistant_markdown_with_options(
             continue;
         }
 
-        // 3. Fitted GFM tables (with streaming row hold when `!completed`)
-        if let Some((table, next_idx)) = parse_markdown_table(&raw_lines, idx, completed) {
+        // 3. Fitted GFM tables (with streaming row hold when `!options.completed`)
+        if let Some((table, next_idx)) = parse_markdown_table(&raw_lines, idx, options.completed) {
             out.extend(render_markdown_table(theme, &table, inset, width));
             idx = next_idx;
             continue;

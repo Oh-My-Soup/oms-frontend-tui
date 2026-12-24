@@ -12,7 +12,7 @@ use super::{
         ensure_cached, fingerprint_assistant, fingerprint_notice, fingerprint_theme,
         fingerprint_tool, fingerprint_user,
     },
-    markdown::render_assistant_markdown_with_options,
+    markdown::{MarkdownRenderOptions, render_assistant_markdown_with_options},
     markdown_inline::EntryHyperlink,
     tool_card::render_tool_card,
 };
@@ -217,7 +217,14 @@ fn lay_out_sections(
                     if !text.is_empty() {
                         let md_offset = rendered.len();
                         let (md_lines, md_hyperlinks) = render_assistant_markdown_with_options(
-                            theme, text, width, *completed, show_hints,
+                            theme,
+                            text,
+                            width,
+                            MarkdownRenderOptions {
+                                entry_index,
+                                completed: *completed,
+                                show_link_hints: show_hints,
+                            },
                         );
                         rendered.extend(md_lines);
                         for mut link in md_hyperlinks {
