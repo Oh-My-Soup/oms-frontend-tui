@@ -175,6 +175,14 @@ pub(crate) fn sanitize_approval_text(input: &str) -> String {
     sanitize_terminal_text(&printable)
 }
 
+/// Sanitize text that has to fit into one line, such as a title or a path.
+pub(crate) fn sanitize_single_line(input: &str) -> String {
+    sanitize_terminal_text(input)
+        .replace(['\n', '\t'], " ")
+        .trim()
+        .to_owned()
+}
+
 /// Recursively sanitize every string value and object key in a JSON value with
 /// [`sanitize_terminal_text`].
 pub fn sanitize_json_value(value: &Value) -> Value {

@@ -10,6 +10,7 @@ use ratatui::{
 use unicode_width::UnicodeWidthStr;
 
 use crate::{
+    settings::ApprovalIndicator,
     text_layout::{clip_to_cols, display_width},
     theme::{OmsTheme, RgbColor, SymbolTable, ThinkingEffort},
     tsp::sanitize_terminal_text,
@@ -43,6 +44,8 @@ pub struct StatusBarInput<'a> {
     pub context_window_tokens: u64,
     pub turn_running: bool,
     pub awaiting_approval: bool,
+    /// How permission requests are answered.
+    pub approval: ApprovalIndicator,
     pub elapsed_secs: u64,
     pub now_ms: u64,
     pub unused_gauge_color: RgbColor,
@@ -330,7 +333,21 @@ fn build_left_group_spans(
         (vec![Span::styled(sym.oms.to_owned(), pad_style)], w)
     };
 
-    // 2. Effort pie + model piece
+    // 2. How permission requests are answered, unless it is the default
+    let badge = input.approval.label().map(|label| {
+        let color = if input.approval.is_unattended() {
+            theme.error
+        } else {
+            theme.warning
+        };
+        let style = Style::default()
+            .fg(theme.terminal_bg.to_ratatui())
+            .bg(color.to_ratatui())
+            .add_modifier(Modifier::BOLD);
+        (format!(" {label} "), style)
+    });
+
+    // 3. Effort pie + model piece
     let pie = sym.effort_pie(input.thinking_effort);
     let clean_model = sanitize_terminal_text(input.model_label).replace(['\n', '\t'], " ");
     let model_full = format!("{pie} {}", clean_model.trim());
@@ -339,7 +356,7 @@ fn build_left_group_spans(
         .fg(theme.status_line_model.to_ratatui())
         .bg(bg);
 
-    // 3. Workspace + optional git piece
+    // 4. Workspace + optional git piece
     let (cwd_icon, short_cwd) = format_workspace_cwd(input.cwd_display, input.home_dir, sym);
     let cwd_text = format!("{cwd_icon} {short_cwd}");
     let cwd_w = display_width(&cwd_text);
@@ -366,12 +383,25 @@ fn build_left_group_spans(
     // Assemble pieces that fit within `budget` (outer leading/trailing spaces take 2 cols).
     let mut out = Vec::new();
     let mut total = 2 + brand_w;
+    if let Some((text, style)) = &badge {
+        // Nobody may overlook the badge, so everything else has to give way to it.
+        if total + 1 + display_width(text) > budget {
+            let clipped = clip_to_cols(text, budget);
+            let clipped_w = display_width(&clipped);
+            return (vec![Span::styled(clipped, *style)], clipped_w);
+        }
+    }
     if total > budget {
         return (Vec::new(), 0);
     }
 
     out.push(Span::styled(" ".to_owned(), pad_style));
     out.extend(brand_spans);
+    if let Some((text, style)) = badge {
+        total += 1 + display_width(&text);
+        out.push(Span::styled(" ".to_owned(), pad_style));
+        out.push(Span::styled(text, style));
+    }
 
     if total + sep_w + model_w <= budget {
         out.push(Span::styled(sep_str.clone(), sep_style));

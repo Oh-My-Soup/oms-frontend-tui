@@ -5,7 +5,7 @@ use oms_contracts::{
     SessionId, ToolOutcome, ToolOutput, ToolResultBlock, TurnId,
 };
 use oms_frontend_tui::{
-    TranscriptEntry, TuiAppState, buffer_to_string, render_oh_my_soup_to_test_buffer,
+    NoticeLevel, TranscriptEntry, TuiAppState, buffer_to_string, render_oh_my_soup_to_test_buffer,
 };
 use serde_json::json;
 
@@ -279,4 +279,38 @@ fn text_that_somebody_reads_stays_while_the_turn_goes_on() {
     assert!(screen(&state, 60, 20).contains("five"));
     assistant_text(&mut state, 1, "six\n");
     assert!(screen(&state, 60, 20).contains("six"), "follows the end");
+}
+
+/// Subagents can write while the main agent answers.
+#[test]
+fn a_notice_in_the_middle_of_an_answer_does_not_cut_it() {
+    let mut state = new_state();
+    assistant_text(&mut state, 1, "```rust\nlet par");
+    state.push_notice(NoticeLevel::Info, "SWARM", "Scout: found it");
+    assistant_text(&mut state, 1, "ser = 1;\n```");
+    let snap = screen(&state, 60, 20);
+    assert!(snap.contains("let parser = 1;"), "{snap}");
+    assert!(snap.contains("Scout: found it"), "{snap}");
+    assert_eq!(state.last_answer(), Some("```rust\nlet parser = 1;\n```"));
+
+    // The next answer, and one behind a tool call, stand below everything before them.
+    assistant_text(&mut state, 2, "second");
+    state.push_notice(NoticeLevel::Info, "SWARM", "Scout: finished");
+    tool_status(&mut state, EffectLifecycleState::Completed);
+    assistant_text(&mut state, 2, "third");
+    let kinds: Vec<&str> = state
+        .transcript
+        .iter()
+        .map(|entry| match entry {
+            TranscriptEntry::Assistant { text, .. } if text.len() < 10 => text.as_str(),
+            TranscriptEntry::Assistant { .. } => "first",
+            TranscriptEntry::Notice { .. } => "notice",
+            TranscriptEntry::Tool(_) => "tool",
+            TranscriptEntry::User { .. } => "user",
+        })
+        .collect();
+    assert_eq!(
+        kinds,
+        ["first", "notice", "second", "notice", "tool", "third"]
+    );
 }

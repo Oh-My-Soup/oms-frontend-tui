@@ -24,7 +24,8 @@ pub struct TerminalGuard {
 
 impl TerminalGuard {
     /// Enter raw mode, switch `stdout` to the alternate screen buffer, enable bracketed paste,
-    /// and push `DISAMBIGUATE_ESCAPE_CODES` when the terminal advertises keyboard enhancement.
+    /// and ask for unambiguous keys and marked repeats when the terminal advertises keyboard
+    /// enhancement.
     #[expect(
         clippy::let_underscore_must_use,
         reason = "best-effort cleanup; the original setup error is the one returned"
@@ -45,7 +46,10 @@ impl TerminalGuard {
         let keyboard_enhanced = if env_supports_kitty_keyboard_enhancement() {
             execute!(
                 stdout,
-                PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+                PushKeyboardEnhancementFlags(
+                    KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+                        | KeyboardEnhancementFlags::REPORT_EVENT_TYPES
+                )
             )
             .is_ok()
         } else {
@@ -122,8 +126,8 @@ fn lacks_true_color(term_program: Option<&str>, color_term: Option<&str>) -> boo
     term_program == Some("Apple_Terminal") && !matches!(color_term, Some("truecolor" | "24bit"))
 }
 
-/// Non-blocking check for terminal emulators known to support Kitty keyboard enhancement
-/// (`DISAMBIGUATE_ESCAPE_CODES`). Avoids `crossterm::terminal::supports_keyboard_enhancement()`,
+/// Non-blocking check for terminal emulators known to support the Kitty keyboard protocol.
+/// Avoids `crossterm::terminal::supports_keyboard_enhancement()`,
 /// which issues a synchronous `CSI ? u` probe that stalls startup for ~2s and consumes early
 /// keystrokes on PTYs, SSH sessions, and terminals that do not answer DA1/Kitty queries.
 fn env_supports_kitty_keyboard_enhancement() -> bool {

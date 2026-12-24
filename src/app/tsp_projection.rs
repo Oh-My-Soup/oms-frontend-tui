@@ -4,7 +4,10 @@ use oms_contracts::{BranchId, LeaseEpoch, SessionId};
 use serde_json::{Value, json};
 
 use super::{TranscriptEntry, TuiAppState};
-use crate::tsp::{SurfaceRegion, TspFrame, TspVerb, sanitize_approval_text};
+use crate::{
+    overlay::Overlay,
+    tsp::{SurfaceRegion, TspFrame, TspVerb, sanitize_approval_text},
+};
 
 impl TuiAppState {
     /// Project the current TUI state into Tern Surface Protocol frames covering all
@@ -71,6 +74,7 @@ impl TuiAppState {
                 "branch_id": self.dock.branch_id.map(BranchId::as_u64),
                 "lease_epoch": self.dock.lease_epoch.map(LeaseEpoch::as_u64),
                 "status": self.dock.status_label,
+                "approval_mode": self.chrome.approval.label(),
                 "credits": self.dock.tsp_credits_available,
             }),
         ));
@@ -89,8 +93,63 @@ impl TuiAppState {
                     "lease_epoch": modal.request.binding.lease_epoch.as_u64(),
                 }),
             ));
+        } else if let Some(overlay) = self.overlay() {
+            frames.push(TspFrame::for_region(
+                TspVerb::Frame,
+                SurfaceRegion::Layer,
+                self.project_panel(surface_id, overlay),
+            ));
         }
 
         frames
+    }
+
+    fn project_panel(&self, surface_id: &str, overlay: &Overlay) -> Value {
+        match overlay {
+            Overlay::Sessions(picker) => {
+                let sessions: Vec<Value> = picker
+                    .visible()
+                    .into_iter()
+                    .map(|session| {
+                        json!({
+                            "session_id": session.session_id.as_u64(),
+                            "branch_id": session.branch_id.as_u64(),
+                            "headline": session.headline(),
+                            "turns": session.turn_count,
+                            "is_current": session.is_current,
+                        })
+                    })
+                    .collect();
+                json!({
+                    "surface_id": surface_id,
+                    "modal": "session_picker",
+                    "filter": picker.filter().text(),
+                    "selected": picker.selected_index(),
+                    "sessions": sessions,
+                })
+            }
+            Overlay::Settings(panel) => {
+                let rows = self.settings_rows();
+                let settings: Vec<Value> = panel
+                    .visible(&rows)
+                    .into_iter()
+                    .map(|row| {
+                        json!({
+                            "name": row.key.name(),
+                            "value": self.pending_settings().shown_value(row),
+                            "is_editable": row.is_editable(),
+                            "is_pending": self.pending_settings().value(row.key).is_some(),
+                        })
+                    })
+                    .collect();
+                json!({
+                    "surface_id": surface_id,
+                    "modal": "settings",
+                    "filter": panel.filter().text(),
+                    "selected": panel.selected_index(),
+                    "settings": settings,
+                })
+            }
+        }
     }
 }

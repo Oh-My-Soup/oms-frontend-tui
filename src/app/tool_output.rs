@@ -6,15 +6,19 @@ use oms_contracts::{ContentBlock, EffectLifecycleState, ToolOutcome, ToolOutput}
 use serde_json::Value;
 
 use super::ToolExecutionView;
-use crate::tsp::{sanitize_json_value, sanitize_terminal_text};
+use crate::tsp::sanitize_terminal_text;
 
-pub(super) fn apply_tool_outcome(view: &mut ToolExecutionView, outcome: &ToolOutcome) {
+pub(super) fn apply_tool_outcome(
+    view: &mut ToolExecutionView,
+    outcome: &ToolOutcome,
+    detail_limit: DetailLimit,
+) {
     match outcome {
         ToolOutcome::Completed { output } => {
             view.state = EffectLifecycleState::Completed;
             view.is_error = output.is_error;
             view.output_text = extract_sanitized_content_blocks(output);
-            view.details_lines = format_structured_details(&output.details_json);
+            view.details_lines = format_details_within(&output.details_json, detail_limit);
             view.artifacts = output
                 .artifacts
                 .iter()
@@ -145,39 +149,108 @@ fn extract_sanitized_content_blocks(output: &ToolOutput) -> Vec<String> {
 ///
 /// Guarantees tools can never smuggle ANSI escape sequences through `details_json`.
 pub fn format_structured_details(details: &Value) -> Vec<String> {
-    let clean = sanitize_json_value(details);
-    let mut lines = Vec::new();
-    format_value_lines(&clean, "", &mut lines);
-    lines
+    format_details_within(details, DetailLimit::NONE)
 }
 
-fn format_value_lines(value: &Value, prefix: &str, out: &mut Vec<String>) {
-    match value {
-        Value::Null => {}
-        Value::Bool(flag) => out.push(format!("{prefix}{flag}")),
-        Value::Number(number) => out.push(format!("{prefix}{number}")),
-        Value::String(text) => out.push(format!("{prefix}{text}")),
-        Value::Array(items) => {
-            for (idx, item) in items.iter().enumerate() {
-                match item {
-                    Value::Object(_) | Value::Array(_) => {
-                        out.push(format!("{prefix}[{idx}]:"));
-                        format_value_lines(item, &format!("{prefix}  "), out);
+/// How much of structured details is shown for one call.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct DetailLimit {
+    pub(super) bytes: usize,
+    pub(super) lines: usize,
+}
+
+impl DetailLimit {
+    pub(super) const NONE: Self = Self {
+        bytes: usize::MAX,
+        lines: usize::MAX,
+    };
+}
+
+/// Format details up to `limit`, and say so if there is more. Stops there: a few bytes of JSON can
+/// become many lines with a deep indentation.
+pub(super) fn format_details_within(details: &Value, limit: DetailLimit) -> Vec<String> {
+    const NOTE: &str = "… more details are stored but not shown.";
+    // The note counts too. If there is no room for it, there is none for details either.
+    let bytes_for_text = limit.bytes.saturating_sub(NOTE.len());
+    let mut details_lines = DetailLines {
+        lines: Vec::new(),
+        bytes_left: bytes_for_text,
+        lines_left: limit.lines.saturating_sub(1),
+        is_cut: false,
+    };
+    details_lines.add_value(details, "");
+    if details_lines.is_cut && bytes_for_text > 0 {
+        details_lines.lines.push(NOTE.to_owned());
+    }
+    details_lines.lines
+}
+
+struct DetailLines {
+    lines: Vec<String>,
+    bytes_left: usize,
+    lines_left: usize,
+    /// Whether something was left out.
+    is_cut: bool,
+}
+
+impl DetailLines {
+    /// Whether there is room for another line. If not, that line is left out.
+    fn has_room(&mut self) -> bool {
+        let has_room = self.bytes_left > 0 && self.lines_left > 0;
+        self.is_cut |= !has_room;
+        has_room
+    }
+
+    fn add_line(&mut self, mut line: String) {
+        if !self.has_room() {
+            return;
+        }
+        if line.len() > self.bytes_left {
+            line.truncate(line.floor_char_boundary(self.bytes_left));
+            self.is_cut = true;
+            self.bytes_left = 0;
+        } else {
+            self.bytes_left -= line.len();
+        }
+        self.lines_left -= 1;
+        self.lines.push(line);
+    }
+
+    fn add_value(&mut self, value: &Value, prefix: &str) {
+        match value {
+            Value::Null => {}
+            Value::Bool(_) | Value::Number(_) | Value::String(_) => {
+                self.add_line(format!("{prefix}{}", scalar_display(value)));
+            }
+            Value::Array(items) => {
+                for (idx, item) in items.iter().enumerate() {
+                    if !self.has_room() {
+                        return;
                     }
-                    _ => out.push(format!("{prefix}- {}", scalar_display(item))),
+                    match item {
+                        Value::Object(_) | Value::Array(_) => {
+                            self.add_line(format!("{prefix}[{idx}]:"));
+                            self.add_value(item, &format!("{prefix}  "));
+                        }
+                        _ => self.add_line(format!("{prefix}- {}", scalar_display(item))),
+                    }
                 }
             }
-        }
-        Value::Object(map) => {
-            // Collect into BTreeMap for deterministic key ordering in snapshots.
-            let ordered: BTreeMap<&String, &Value> = map.iter().collect();
-            for (key, child) in ordered {
-                match child {
-                    Value::Object(_) | Value::Array(_) => {
-                        out.push(format!("{prefix}{key}:"));
-                        format_value_lines(child, &format!("{prefix}  "), out);
+            Value::Object(map) => {
+                // Collect into BTreeMap for deterministic key ordering in snapshots.
+                let ordered: BTreeMap<&String, &Value> = map.iter().collect();
+                for (key, child) in ordered {
+                    if !self.has_room() {
+                        return;
                     }
-                    _ => out.push(format!("{prefix}{key}: {}", scalar_display(child))),
+                    let key = sanitize_terminal_text(key);
+                    match child {
+                        Value::Object(_) | Value::Array(_) => {
+                            self.add_line(format!("{prefix}{key}:"));
+                            self.add_value(child, &format!("{prefix}  "));
+                        }
+                        _ => self.add_line(format!("{prefix}{key}: {}", scalar_display(child))),
+                    }
                 }
             }
         }
@@ -186,10 +259,7 @@ fn format_value_lines(value: &Value, prefix: &str, out: &mut Vec<String>) {
 
 fn scalar_display(value: &Value) -> String {
     match value {
-        Value::Null => "null".to_owned(),
-        Value::Bool(flag) => flag.to_string(),
-        Value::Number(number) => number.to_string(),
-        Value::String(text) => text.clone(),
+        Value::String(text) => sanitize_terminal_text(text),
         other => other.to_string(),
     }
 }

@@ -19,6 +19,7 @@ oms-next tui
 - Chatting needs a provider module and its credentials. The TUI still opens without them.
 - `--theme` takes `dark`, `light`, `alabaster` or `amethyst`. The config key is `theme`.
 - `--shape` sets the input box style: `band`, `box`, `claude`, `pi`, `borderless`, `rule`, `field` or `rail`. The config key is `composer_shape`.
+- `/settings` changes these and other settings while the TUI runs, and `/resume` goes back to a saved session.
 
 See the [TUI guide](https://github.com/Oh-My-Soup/oms-next/blob/main/docs/tui.md) for commands and shortcuts.
 

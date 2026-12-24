@@ -3,9 +3,13 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use oms_contracts::{ExecutionContextScope, RunId};
 
+use super::overlay_keys::dispatch_overlay_key;
 use crate::{
-    app::{ApprovalModalSelection, SlashCommandEffect, TuiAppState},
+    app::{ApprovalModalSelection, NoticeLevel, SlashCommandEffect, TuiAppState},
     approval::ApprovalChoice,
+    overlay::{SelectionStep, SettingChange},
+    settings::SettingKey,
+    slash::find_slash_command,
 };
 
 /// Action produced by translating a physical terminal [`KeyEvent`].
@@ -24,6 +28,14 @@ pub enum KeyDispatchOutcome {
     },
     /// Operator pressed `Esc` to cancel this run.
     CancelTurn(RunId),
+    /// Operator chose another value for a setting. One of the interface itself is applied already,
+    /// and the host only saves it.
+    ChangeSetting {
+        key: SettingKey,
+        change: SettingChange,
+    },
+    /// Operator wants this text in the clipboard.
+    Copy(String),
     /// Operator requested session exit (`Ctrl+C`, `Ctrl+Q`, or `/quit`).
     Quit,
 }
@@ -32,6 +44,61 @@ pub enum KeyDispatchOutcome {
 pub(super) fn ends_session(key: KeyEvent) -> bool {
     key.modifiers.contains(KeyModifiers::CONTROL)
         && matches!(key.code, KeyCode::Char('c' | 'C' | 'q' | 'Q'))
+}
+
+/// What a key means in an approval prompt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PromptKey {
+    SelectPrevious,
+    SelectNext,
+    PageUp,
+    PageDown,
+    ApproveOnce,
+    ApproveForScope,
+    Deny,
+    /// Answer with the selected choice.
+    Accept,
+}
+
+impl PromptKey {
+    pub(super) const fn is_answer(self) -> bool {
+        matches!(
+            self,
+            Self::ApproveOnce | Self::ApproveForScope | Self::Deny | Self::Accept
+        )
+    }
+}
+
+/// What `key` means in an approval prompt. `None` if the prompt has no use for it.
+///
+/// Somebody with a draft may be about to type on, so of the letters only `n` works then.
+pub(super) fn prompt_key(key: KeyEvent, has_draft: bool) -> Option<PromptKey> {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    Some(match key.code {
+        KeyCode::Up if !ctrl => PromptKey::SelectPrevious,
+        KeyCode::Down if !ctrl => PromptKey::SelectNext,
+        KeyCode::Char('k') if !ctrl && !has_draft => PromptKey::SelectPrevious,
+        KeyCode::Char('j') if !ctrl && !has_draft => PromptKey::SelectNext,
+        KeyCode::PageUp => PromptKey::PageUp,
+        KeyCode::PageDown => PromptKey::PageDown,
+        // With `Alt` or `Ctrl` it is no answer: terminals report control characters like that.
+        KeyCode::Char('y' | 'Y') if !ctrl && !alt && !has_draft => PromptKey::ApproveOnce,
+        KeyCode::Char('s' | 'S') if !ctrl && !alt && !has_draft => PromptKey::ApproveForScope,
+        KeyCode::Char('n' | 'N') if !ctrl && !alt => PromptKey::Deny,
+        KeyCode::Esc => PromptKey::Deny,
+        KeyCode::Enter => PromptKey::Accept,
+        KeyCode::Char('m' | 'M') if ctrl && !alt => PromptKey::Accept,
+        _ => return None,
+    })
+}
+
+/// Whether a key with this code moves in an approval prompt and is never part of typed text.
+pub(super) const fn is_navigation(code: KeyCode) -> bool {
+    matches!(
+        code,
+        KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown
+    )
 }
 
 /// Whether the terminal reports `AltGr` as `Ctrl` and `Alt` together.
@@ -68,79 +135,60 @@ pub(super) fn dispatch_terminal_key_inner(
 
     // 2. Active Dock Approval Dialog intercepts physical keyboard input (`R16`)
     if let Some(modal) = state.approval_modal.clone() {
-        let approval_id = modal.request.approval_id.clone();
+        let Some(meaning) = prompt_key(key, !state.composer.is_empty()) else {
+            return KeyDispatchOutcome::None;
+        };
         let scope = ExecutionContextScope::Session {
             session_id: modal.request.binding.session_id,
             branch_id: modal.request.binding.branch_id,
         };
-        match key.code {
-            KeyCode::Up | KeyCode::Char('k') if !ctrl => {
+        let choice = match meaning {
+            PromptKey::SelectPrevious => {
                 state.approval_select_prev();
                 return KeyDispatchOutcome::None;
             }
-            KeyCode::Down | KeyCode::Char('j') if !ctrl => {
+            PromptKey::SelectNext => {
                 state.approval_select_next();
                 return KeyDispatchOutcome::None;
             }
-            KeyCode::PageUp => {
+            PromptKey::PageUp => {
                 state.approval_page_up();
                 return KeyDispatchOutcome::None;
             }
-            KeyCode::PageDown => {
+            PromptKey::PageDown => {
                 state.approval_page_down();
                 return KeyDispatchOutcome::None;
             }
-            // With `Alt` or `Ctrl` it is no answer: terminals report control characters like that.
-            KeyCode::Char('y' | 'Y') if !ctrl && !alt => {
-                state.clear_approval_modal();
-                return KeyDispatchOutcome::TrustedApproval {
-                    approval_id,
-                    choice: ApprovalChoice::ApproveOnce,
-                };
-            }
-            KeyCode::Char('s' | 'S') if !ctrl && !alt => {
-                state.clear_approval_modal();
-                return KeyDispatchOutcome::TrustedApproval {
-                    approval_id,
-                    choice: ApprovalChoice::ApproveForScope { scope },
-                };
-            }
-            KeyCode::Char('n' | 'N') | KeyCode::Esc
-                if key.code == KeyCode::Esc || (!ctrl && !alt) =>
-            {
-                state.clear_approval_modal();
-                return KeyDispatchOutcome::TrustedApproval {
-                    approval_id,
-                    choice: ApprovalChoice::Deny {
-                        reason: "operator denied in interactive TUI".to_owned(),
-                        hard_denial: false,
-                    },
-                };
-            }
-            KeyCode::Enter | KeyCode::Char('m' | 'M')
-                if key.code == KeyCode::Enter || (ctrl && !alt) =>
-            {
-                let choice = match modal.selected {
-                    ApprovalModalSelection::ApproveOnce => ApprovalChoice::ApproveOnce,
-                    ApprovalModalSelection::ApproveForScope => {
-                        ApprovalChoice::ApproveForScope { scope }
-                    }
-                    ApprovalModalSelection::Deny => ApprovalChoice::Deny {
-                        reason: "operator selected Deny in interactive TUI".to_owned(),
-                        hard_denial: false,
-                    },
-                };
-                state.clear_approval_modal();
-                return KeyDispatchOutcome::TrustedApproval {
-                    approval_id,
-                    choice,
-                };
-            }
-            _ => return KeyDispatchOutcome::None,
-        }
+            PromptKey::ApproveOnce => ApprovalChoice::ApproveOnce,
+            PromptKey::ApproveForScope => ApprovalChoice::ApproveForScope { scope },
+            PromptKey::Deny => ApprovalChoice::Deny {
+                reason: "operator denied in interactive TUI".to_owned(),
+                hard_denial: false,
+            },
+            PromptKey::Accept => match modal.selected {
+                ApprovalModalSelection::ApproveOnce => ApprovalChoice::ApproveOnce,
+                ApprovalModalSelection::ApproveForScope => {
+                    ApprovalChoice::ApproveForScope { scope }
+                }
+                ApprovalModalSelection::Deny => ApprovalChoice::Deny {
+                    reason: "operator selected Deny in interactive TUI".to_owned(),
+                    hard_denial: false,
+                },
+            },
+        };
+        state.clear_approval_modal();
+        return KeyDispatchOutcome::TrustedApproval {
+            approval_id: modal.request.approval_id,
+            choice,
+        };
     }
 
-    // 3. Global effort cycling & transcript scrolling
+    // 3. The open panel takes every key that is left, so it never competes with an approval.
+    if let Some(outcome) = dispatch_overlay_key(state, key) {
+        return outcome;
+    }
+
+    // 4. Global effort cycling & transcript scrolling
     if key.code == KeyCode::BackTab {
         let next = state.chrome.thinking_effort.cycle_next();
         if delegate_runtime_slash {
@@ -158,15 +206,15 @@ pub(super) fn dispatch_terminal_key_inner(
         return KeyDispatchOutcome::None;
     }
 
-    // 4. Active `/` Slash-Command Completion Popup navigation
+    // 5. Active `/` Slash-Command Completion Popup navigation
     if state.composer.is_slash_popup_open() {
         match key.code {
             KeyCode::Up => {
-                state.composer.popup_up();
+                state.step_slash_popup(SelectionStep::Previous);
                 return KeyDispatchOutcome::None;
             }
             KeyCode::Down => {
-                state.composer.popup_down();
+                state.step_slash_popup(SelectionStep::Next);
                 return KeyDispatchOutcome::None;
             }
             KeyCode::Tab => {
@@ -193,7 +241,7 @@ pub(super) fn dispatch_terminal_key_inner(
         }
     }
 
-    // 5. Multi-line Composer editing & submission
+    // 6. Multi-line Composer editing & submission
     match key.code {
         KeyCode::Enter if shift || alt => {
             state.composer.insert_newline();
@@ -290,9 +338,7 @@ pub(super) fn dispatch_terminal_key_inner(
             state.composer.history_next();
             KeyDispatchOutcome::None
         }
-        KeyCode::Char(ch)
-            if (!ctrl && !alt) || (ALTGR_IS_CTRL_ALT && is_altgr_character(ch, key.modifiers)) =>
-        {
+        KeyCode::Char(ch) if (!ctrl && !alt) || is_altgr_text(ch, key.modifiers) => {
             if !ch.is_control() {
                 state.composer.insert_char(ch);
             }
@@ -300,6 +346,11 @@ pub(super) fn dispatch_terminal_key_inner(
         }
         _ => KeyDispatchOutcome::None,
     }
+}
+
+/// Whether `ch` is text although `Ctrl` or `Alt` is held, because `AltGr` types it here.
+pub(super) fn is_altgr_text(ch: char, modifiers: KeyModifiers) -> bool {
+    ALTGR_IS_CTRL_ALT && is_altgr_character(ch, modifiers)
 }
 
 /// Whether `ch` was typed with `AltGr`, if that is reported as `Ctrl` and `Alt` together.
@@ -317,48 +368,49 @@ fn apply_submitted_text(
 ) -> KeyDispatchOutcome {
     let trimmed = raw.trim();
     if trimmed.starts_with('/') {
-        if delegate_runtime_slash {
-            if TuiAppState::is_runtime_handled_slash_command(trimmed) {
-                state.scroll_offset = 0;
-                return KeyDispatchOutcome::RuntimeCommand(trimmed.to_owned());
-            }
-            // Also notify runtime on `/theme` and `/shape` after applying locally so user
-            // preferences can be persisted cleanly.
-            let cmd = trimmed
-                .split_whitespace()
-                .next()
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            let effect = state.execute_slash_command(&raw);
-            return match effect {
-                SlashCommandEffect::Quit => KeyDispatchOutcome::Quit,
-                SlashCommandEffect::Handled => {
-                    if matches!(cmd.as_str(), "/theme" | "/shape") {
-                        KeyDispatchOutcome::RuntimeCommand(format!(
-                            "__pref:{}:{}",
-                            state.chrome.theme_name,
-                            state.chrome.composer_shape.as_str()
-                        ))
-                    } else {
-                        KeyDispatchOutcome::None
-                    }
-                }
-                SlashCommandEffect::NotASlashCommand => {
-                    state.push_user_message(&raw);
-                    state.scroll_offset = 0;
-                    KeyDispatchOutcome::PromptSubmit(raw)
-                }
-            };
+        if delegate_runtime_slash && TuiAppState::is_runtime_handled_slash_command(trimmed) {
+            return delegate_command(state, trimmed);
         }
         match state.execute_slash_command(&raw) {
             SlashCommandEffect::Quit => return KeyDispatchOutcome::Quit,
-            SlashCommandEffect::Handled => return KeyDispatchOutcome::None,
+            SlashCommandEffect::Copy(text) => return KeyDispatchOutcome::Copy(text),
+            SlashCommandEffect::SettingChanged { key, value } if delegate_runtime_slash => {
+                let change = state.new_setting_change(key, &value);
+                return KeyDispatchOutcome::ChangeSetting { key, change };
+            }
+            SlashCommandEffect::Handled | SlashCommandEffect::SettingChanged { .. } => {
+                return KeyDispatchOutcome::None;
+            }
             SlashCommandEffect::NotASlashCommand => {}
         }
     }
     state.push_user_message(&raw);
     state.scroll_offset = 0;
     KeyDispatchOutcome::PromptSubmit(raw)
+}
+
+/// Pass a command on to the runtime worker. The session picker opens at once and gets its content
+/// later, because the worker is busy while a turn runs.
+fn delegate_command(state: &mut TuiAppState, command: &str) -> KeyDispatchOutcome {
+    state.scroll_offset = 0;
+    let (name, argument) = command
+        .split_once(char::is_whitespace)
+        .unwrap_or((command, ""));
+    let command_name = find_slash_command(name).map(|spec| spec.command);
+    let has_argument = !argument.trim().is_empty();
+    if command_name == Some("/new") && has_argument {
+        state.composer.take_back_submission();
+        state.push_notice(
+            NoticeLevel::Warning,
+            "NEW",
+            "`/new` takes no text, so nothing was done. Run `/new` alone, then send the text as a prompt.",
+        );
+        return KeyDispatchOutcome::None;
+    }
+    if command_name == Some("/resume") && !has_argument {
+        state.open_session_picker(false);
+    }
+    KeyDispatchOutcome::RuntimeCommand(command.to_owned())
 }
 
 #[cfg(test)]

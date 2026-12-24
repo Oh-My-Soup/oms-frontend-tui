@@ -3,21 +3,48 @@
 use ratatui::{Frame, buffer::Buffer, layout::Rect, style::Style, text::Line};
 
 use super::{
-    approval_dialog::render_dock_approval_dialog, contract_view::render_phase2_contract_frame,
-    transcript::render_visible_transcript, working_row::render_dock_working_row,
+    approval_dialog::render_dock_approval_dialog,
+    contract_view::render_phase2_contract_frame,
+    panel::{PanelRows, render_panel},
+    transcript::render_visible_transcript,
+    working_row::render_dock_working_row,
 };
 use crate::{
     app::TuiAppState,
-    composer::{composer_border_color, render_composer_in_height, render_slash_popup},
+    composer::{
+        RenderedComposer, composer_border_color, render_composer_in_height, render_slash_popup,
+    },
     status_bar::StatusBarInput,
+    theme::OmsTheme,
     tsp::sanitize_terminal_text,
 };
 
 /// Rows the approval dialog may take even when that hides the composer.
 const APPROVAL_MIN_ROWS: usize = 8;
 
-/// Most rows a long draft can keep from the approval dialog. The composer takes no input then.
-const APPROVAL_COMPOSER_ROWS: usize = 4;
+/// Rows a panel may take even when that hides the composer.
+const PANEL_MIN_ROWS: usize = 10;
+
+/// On a tall terminal, a panel leaves a third of the rows to the transcript once it has this many.
+const PANEL_COMFORTABLE_ROWS: usize = 26;
+
+/// Most rows a long draft can keep from the approval dialog or a panel. The composer takes no
+/// input then.
+const IDLE_COMPOSER_ROWS: usize = 4;
+
+/// The rows below the transcript.
+struct BottomRows {
+    popup: Vec<Line<'static>>,
+    dock: Vec<Line<'static>>,
+    /// How many rows of `dock` are drawn. An approval dialog or a panel keeps its first rows, the
+    /// progress row its last ones.
+    dock_height: usize,
+    keeps_first_rows: bool,
+    /// Column and row of the cursor in the dock.
+    dock_cursor: Option<(usize, usize)>,
+    composer: RenderedComposer,
+    composer_height: usize,
+}
 
 /// Render [`TuiAppState`] onto a `ratatui::Frame`.
 ///
@@ -33,7 +60,7 @@ pub fn render_frame(frame: &mut Frame<'_>, state: &TuiAppState) {
 
 /// Explicitly render [`TuiAppState`] using the 1:1 `oh-my-soup` graphical `AppFrame`:
 /// - `Shell` transcript at top (Welcome Card + `#221d1a` user bubbles + assistant thinking/markdown + rounded tool cards)
-/// - `Dock` region above composer (`Working…` 3-tier shimmer row or rounded `ApprovalDialog`)
+/// - `Dock` region above composer (rounded `ApprovalDialog`, open panel or `Working…` 3-tier shimmer row)
 /// - `Composer` anchored at bottom (all 8 shapes + powerline top-border status bar & context gauge)
 /// - Optional `/` Slash-Command Completion Popup directly underneath the composer.
 #[expect(
@@ -88,96 +115,51 @@ pub fn render_oh_my_soup_frame(frame: &mut Frame<'_>, state: &TuiAppState) {
         context_window_tokens: state.chrome.context_window_tokens,
         turn_running,
         awaiting_approval,
+        approval: state.chrome.approval,
         elapsed_secs,
         now_ms: state.chrome.now_ms,
         unused_gauge_color: border_rgb,
     };
 
-    let (popup_lines, popup_h, dock_lines, dock_h, composer_out, composer_h) = if awaiting_approval
-    {
+    let panel_open = state.overlay().is_some();
+    let bottom = if awaiting_approval {
         // R16 security invariant: when an Approval Dialog is active and capturing
-        // physical keyboard shortcuts (`y`/`s`/`n`/`Enter`/`Esc`), reserve dock
-        // height BEFORE allocating composer rows so tiny terminals (e.g. 4x4)
-        // never hide the active approval prompt behind the composer or slash popup.
-        let composer_want = render_composer_in_height(
+        // physical keyboard shortcuts (`y`/`s`/`n`/`Enter`/`Esc`), it is the only thing in the
+        // dock, and its height is reserved BEFORE the composer rows so tiny terminals (e.g. 4x4)
+        // never hide the active approval prompt behind a panel, the composer or slash popup.
+        lay_out_dock_first(
             &theme,
-            state.chrome.composer_shape,
-            &state.composer,
+            state,
             &status_input,
-            width,
-            Some(APPROVAL_COMPOSER_ROWS),
+            [width, total_height],
+            APPROVAL_MIN_ROWS,
+            |budget| PanelRows {
+                lines: render_dock_approval_dialog(&theme, state, width, budget),
+                cursor: None,
+            },
         )
-        .lines
-        .len();
-        let dock_budget = total_height
-            .saturating_sub(composer_want)
-            .max(total_height.min(APPROVAL_MIN_ROWS));
-        let dock_lines = render_dock_approval_dialog(&theme, state, width, dock_budget);
-        let dock_h = dock_lines.len().min(total_height);
-        let composer_budget = total_height.saturating_sub(dock_h);
-        let composer_out = render_composer_in_height(
+    } else if panel_open {
+        let comfortable = (total_height * 2 / 3).max(PANEL_COMFORTABLE_ROWS);
+        lay_out_dock_first(
             &theme,
-            state.chrome.composer_shape,
-            &state.composer,
+            state,
             &status_input,
-            width,
-            Some(composer_budget),
-        );
-        let composer_h = composer_out.lines.len().min(composer_budget);
-        (
-            Vec::new(),
-            0usize,
-            dock_lines,
-            dock_h,
-            composer_out,
-            composer_h,
+            [width, total_height],
+            PANEL_MIN_ROWS,
+            |budget| render_panel(&theme, state, width, budget.min(comfortable)),
         )
     } else {
-        // 1. Slash popup (under composer when active)
-        let max_popup = total_height.saturating_sub(4).min(8);
-        let popup_lines = if state.composer.is_slash_popup_open() && max_popup > 0 {
-            render_slash_popup(&theme, &state.composer, width, max_popup)
-        } else {
-            Vec::new()
-        };
-        let popup_h = popup_lines.len().min(total_height);
-
-        // 2. Dock (Working shimmer row) — reserve its height when room allows so long drafts
-        //    scroll cleanly inside the composer without hiding the active dock indicator.
-        let dock_lines = if turn_running {
-            render_dock_working_row(&theme, state, width)
-        } else {
-            Vec::new()
-        };
-        let dock_reserve = if total_height >= popup_h + dock_lines.len() + 3 {
-            dock_lines.len()
-        } else {
-            0
-        };
-
-        // 3. Composer with caret-tracking viewport
-        let composer_budget = total_height.saturating_sub(popup_h + dock_reserve);
-        let composer_out = render_composer_in_height(
+        lay_out_composer_first(
             &theme,
-            state.chrome.composer_shape,
-            &state.composer,
+            state,
             &status_input,
-            width,
-            Some(composer_budget),
-        );
-        let composer_h = composer_out.lines.len().min(composer_budget);
-
-        let dock_budget = total_height.saturating_sub(popup_h + composer_h);
-        let dock_h = dock_lines.len().min(dock_budget);
-        (
-            popup_lines,
-            popup_h,
-            dock_lines,
-            dock_h,
-            composer_out,
-            composer_h,
+            [width, total_height],
+            turn_running,
         )
     };
+    let popup_h = bottom.popup.len().min(total_height);
+    let dock_h = bottom.dock_height;
+    let composer_h = bottom.composer_height;
 
     // 4. Shell transcript takes remaining top rows
     let transcript_h = total_height.saturating_sub(popup_h + composer_h + dock_h);
@@ -196,15 +178,20 @@ pub fn render_oh_my_soup_frame(frame: &mut Frame<'_>, state: &TuiAppState) {
         let dock_rect = Rect::new(area.x, cur_y, area.width, dock_h as u16);
         #[expect(
             clippy::indexing_slicing,
-            reason = "dock_h is capped at dock_lines.len() and start never exceeds it"
+            reason = "dock_h is capped at bottom.dock.len() and start never exceeds it"
         )]
-        let slice = if awaiting_approval {
-            &dock_lines[..dock_h]
+        let slice = if bottom.keeps_first_rows {
+            &bottom.dock[..dock_h]
         } else {
-            let start = dock_lines.len().saturating_sub(dock_h);
-            &dock_lines[start..]
+            let start = bottom.dock.len().saturating_sub(dock_h);
+            &bottom.dock[start..]
         };
         render_raw_lines(frame.buffer_mut(), dock_rect, slice);
+        if let Some((col, row)) = bottom.dock_cursor {
+            if col < width && row < dock_h {
+                frame.set_cursor_position((dock_rect.x + col as u16, dock_rect.y + row as u16));
+            }
+        }
         cur_y += dock_h as u16;
     }
 
@@ -212,12 +199,12 @@ pub fn render_oh_my_soup_frame(frame: &mut Frame<'_>, state: &TuiAppState) {
         let comp_rect = Rect::new(area.x, cur_y, area.width, composer_h as u16);
         #[expect(
             clippy::indexing_slicing,
-            reason = "composer_h is capped at composer_out.lines.len()"
+            reason = "composer_h is capped at bottom.composer.lines.len()"
         )]
-        let comp_lines = &composer_out.lines[..composer_h];
+        let comp_lines = &bottom.composer.lines[..composer_h];
         render_raw_lines(frame.buffer_mut(), comp_rect, comp_lines);
-        if !awaiting_approval {
-            if let Some((cx, cy)) = composer_out.cursor_pos {
+        if !awaiting_approval && !panel_open {
+            if let Some((cx, cy)) = bottom.composer.cursor_pos {
                 if (cy as usize) < composer_h && cx < comp_rect.width {
                     frame.set_cursor_position((comp_rect.x + cx, comp_rect.y + cy));
                 }
@@ -230,10 +217,101 @@ pub fn render_oh_my_soup_frame(frame: &mut Frame<'_>, state: &TuiAppState) {
         let popup_rect = Rect::new(area.x, cur_y, area.width, popup_h as u16);
         #[expect(
             clippy::indexing_slicing,
-            reason = "popup_h is capped at popup_lines.len()"
+            reason = "popup_h is capped at bottom.popup.len()"
         )]
-        let popup_slice = &popup_lines[..popup_h];
+        let popup_slice = &bottom.popup[..popup_h];
         render_raw_lines(frame.buffer_mut(), popup_rect, popup_slice);
+    }
+}
+
+/// Give the dock the rows that it needs, and the composer the rest. The draft gets no keys then.
+fn lay_out_dock_first(
+    theme: &OmsTheme,
+    state: &TuiAppState,
+    status_input: &StatusBarInput<'_>,
+    [width, height]: [usize; 2],
+    min_dock_rows: usize,
+    draw_dock: impl FnOnce(usize) -> PanelRows,
+) -> BottomRows {
+    let draw_composer = |budget: usize| {
+        render_composer_in_height(
+            theme,
+            state.chrome.composer_shape,
+            &state.composer,
+            status_input,
+            width,
+            Some(budget),
+        )
+    };
+    let wanted_by_composer = draw_composer(IDLE_COMPOSER_ROWS).lines.len();
+    let dock_budget = height
+        .saturating_sub(wanted_by_composer)
+        .max(height.min(min_dock_rows));
+    let dock = draw_dock(dock_budget);
+    let dock_height = dock.lines.len().min(height);
+    let composer_budget = height.saturating_sub(dock_height);
+    let composer = draw_composer(composer_budget);
+    BottomRows {
+        popup: Vec::new(),
+        dock: dock.lines,
+        dock_height,
+        keeps_first_rows: true,
+        dock_cursor: dock.cursor,
+        composer_height: composer.lines.len().min(composer_budget),
+        composer,
+    }
+}
+
+/// Give the composer the rows that its draft needs, next to the popup and the progress row.
+fn lay_out_composer_first(
+    theme: &OmsTheme,
+    state: &TuiAppState,
+    status_input: &StatusBarInput<'_>,
+    [width, height]: [usize; 2],
+    turn_running: bool,
+) -> BottomRows {
+    // 1. Slash popup (under composer when active)
+    let max_popup = height.saturating_sub(4).min(8);
+    let popup = if state.composer.is_slash_popup_open() && max_popup > 0 {
+        render_slash_popup(theme, &state.composer, width, max_popup)
+    } else {
+        Vec::new()
+    };
+    let popup_h = popup.len().min(height);
+
+    // 2. Dock (Working shimmer row) — reserve its height when room allows so long drafts
+    //    scroll cleanly inside the composer without hiding the active dock indicator.
+    let dock = if turn_running {
+        render_dock_working_row(theme, state, width)
+    } else {
+        Vec::new()
+    };
+    let dock_reserve = if height >= popup_h + dock.len() + 3 {
+        dock.len()
+    } else {
+        0
+    };
+
+    // 3. Composer with caret-tracking viewport
+    let composer_budget = height.saturating_sub(popup_h + dock_reserve);
+    let composer = render_composer_in_height(
+        theme,
+        state.chrome.composer_shape,
+        &state.composer,
+        status_input,
+        width,
+        Some(composer_budget),
+    );
+    let composer_height = composer.lines.len().min(composer_budget);
+    let dock_budget = height.saturating_sub(popup_h + composer_height);
+    BottomRows {
+        popup,
+        dock_height: dock.len().min(dock_budget),
+        dock,
+        keeps_first_rows: false,
+        dock_cursor: None,
+        composer,
+        composer_height,
     }
 }
 
