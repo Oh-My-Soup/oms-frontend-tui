@@ -98,6 +98,10 @@ pub(super) fn render_secret_paste_prompt(
         ),
         border_style,
     )));
+    // Without enough rows, the selected choice stays visible, because `Enter` confirms it.
+    let selected_row = 2 + prompt.selected_index();
+    let hidden_rows = (selected_row + 1).saturating_sub(max_height);
+    lines.drain(..hidden_rows);
     lines.truncate(max_height);
     PanelRows {
         lines,

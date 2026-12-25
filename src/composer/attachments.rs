@@ -146,7 +146,8 @@ impl ComposerAttachment {
                 byte_size: None, ..
             } => String::new(),
         };
-        format!("[{icon} {}{suffix}]", self.label)
+        // A deserialized attachment did not come through the constructors.
+        format!("[{icon} {}{suffix}]", sanitize_single_line(&self.label))
     }
 }
 
@@ -189,5 +190,14 @@ mod tests {
 
         let file = ComposerAttachment::file(3, "lib.rs", "src/lib.rs", Some(512), None);
         assert_eq!(file.display_chip(false), "[📎 lib.rs · 512B]");
+    }
+
+    #[test]
+    fn the_chip_of_a_deserialized_attachment_shows_no_control_sequences() {
+        let mut file = ComposerAttachment::file(3, "lib.rs", "src/lib.rs", None, None);
+        file.label = "lib\x1b]52;c;cHduZWQ=\x07.rs\n\u{202E}".to_owned();
+        let json = serde_json::to_string(&file).unwrap();
+        let restored: ComposerAttachment = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.display_chip(true), "[FILE lib.rs]");
     }
 }

@@ -46,15 +46,15 @@ impl UndoStack {
 
     /// Record the state BEFORE an edit and clear any invalidated redo branch.
     pub(crate) fn record(&mut self, snapshot: UndoSnapshot) {
+        for dropped in self.redo.drain(..) {
+            self.total_bytes = self.total_bytes.saturating_sub(dropped.approx_bytes());
+        }
         if self
             .undo
             .back()
             .is_some_and(|last| last.text == snapshot.text && last.atoms == snapshot.atoms)
         {
             return;
-        }
-        for dropped in self.redo.drain(..) {
-            self.total_bytes = self.total_bytes.saturating_sub(dropped.approx_bytes());
         }
         let added = snapshot.approx_bytes();
         self.undo.push_back(snapshot);

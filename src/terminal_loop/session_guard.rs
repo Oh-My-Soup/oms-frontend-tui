@@ -8,7 +8,7 @@ use ratatui::layout::Rect;
 use super::{
     answer_guard::Question,
     host_ui_keys::{HostUiKey, HostUiKeyKind, host_ui_key},
-    keys::{ends_session, is_navigation, prompt_key},
+    keys::{ends_session, is_interrupt, is_navigation, prompt_key},
     messages::TerminalInputEvent,
     overlay_keys::{PanelEffect, effect_on_overlay},
     session::{InteractiveSessionError, InteractiveTuiSession},
@@ -18,10 +18,15 @@ impl InteractiveTuiSession {
     /// What a key would answer now. An approval prompt comes before a panel, which comes before a
     /// non-security `HostUiRequest` dialog.
     pub(super) fn open_question(&self) -> Option<Question> {
+        let as_panel = if self.state.overlay_asks_to_confirm() {
+            Question::Confirmation
+        } else {
+            Question::Panel
+        };
         self.state
             .open_approval_prompt()
             .map(Question::Approval)
-            .or_else(|| self.state.open_overlay_number().map(Question::Panel))
+            .or_else(|| self.state.open_overlay_number().map(as_panel))
             .or_else(|| self.state.open_host_ui_dialog().map(Question::HostUiDialog))
     }
 
@@ -66,6 +71,9 @@ impl InteractiveTuiSession {
         if let Some(dialog @ Question::HostUiDialog(_)) = question {
             return self.is_early_for_host_ui(dialog, event, now);
         }
+        if let Some(confirmation @ Question::Confirmation(_)) = question {
+            return self.is_early_for_confirmation(confirmation, event, now);
+        }
         let (key, is_typed) = match event {
             TerminalInputEvent::Key(key) | TerminalInputEvent::BurstKey(key) => (*key, true),
             TerminalInputEvent::PastedKey(key) => (*key, false),
@@ -90,10 +98,50 @@ impl InteractiveTuiSession {
                 PanelEffect::Harmless => false,
             },
             Some(_) => false,
+            // While it is held down, `Esc` would also cancel the turn or open the rewind list.
             None => {
                 key.code == KeyCode::Esc
-                    && self.state.run_cancelled_by_esc().is_some()
+                    && self.state.composer.is_empty()
                     && (key.kind == KeyEventKind::Repeat || !self.answer_guard.accepts_esc(now))
+            }
+        }
+    }
+
+    /// Whether `event` must not reach a panel that asks to confirm something. Input that was not
+    /// meant for the question starts the time again in which it takes no answer.
+    fn is_early_for_confirmation(
+        &mut self,
+        question: Question,
+        event: &TerminalInputEvent,
+        now: Instant,
+    ) -> bool {
+        let key = match event {
+            TerminalInputEvent::Resize(_, _) => return false,
+            TerminalInputEvent::Key(key) => *key,
+            TerminalInputEvent::PastedKey(_)
+            | TerminalInputEvent::BurstKey(_)
+            | TerminalInputEvent::Paste(_) => {
+                self.answer_guard.restart(question, now);
+                return false;
+            }
+        };
+        if key.kind == KeyEventKind::Release || ends_session(key) {
+            return false;
+        }
+        match effect_on_overlay(&self.state, key) {
+            PanelEffect::Act if key.kind == KeyEventKind::Repeat => {
+                self.answer_guard.restart(question, now);
+                true
+            }
+            PanelEffect::Act => !self.answer_guard.accepts_key(question, now),
+            PanelEffect::Look => {
+                // Moves at once, but only starts the time again if it is not over yet.
+                let _ = self.answer_guard.accepts_key(question, now);
+                false
+            }
+            PanelEffect::Harmless => {
+                self.answer_guard.restart(question, now);
+                false
             }
         }
     }
@@ -121,13 +169,20 @@ impl InteractiveTuiSession {
                 return false;
             }
         };
-        if key.kind == KeyEventKind::Release || ends_session(key) {
+        // With a draft, `Ctrl+C` is for what is in front of it, so here it closes the dialog.
+        let closes_dialog = is_interrupt(key) && !self.state.composer.is_empty();
+        if key.kind == KeyEventKind::Release || (ends_session(key) && !closes_dialog) {
             return false;
         }
         let Some(request) = self.state.dock.pending_host_ui.as_ref() else {
             return false;
         };
-        match host_ui_key(request, key).map(HostUiKey::kind) {
+        let kind = if closes_dialog {
+            Some(HostUiKeyKind::Answer)
+        } else {
+            host_ui_key(request, key).map(HostUiKey::kind)
+        };
+        match kind {
             Some(HostUiKeyKind::ToggleHide) => false,
             Some(HostUiKeyKind::Navigate) => {
                 if is_pasted_key || is_burst_key {

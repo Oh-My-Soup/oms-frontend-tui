@@ -112,10 +112,12 @@ pub(super) fn render_latex_block(
     let inner = width.saturating_sub(inset.len() + 3).max(1);
     let bar = theme.symbols().quote_border;
 
+    // A group can begin on one line and end on another, so the block is formatted as a whole.
+    let source: Vec<&str> = lines.iter().map(|line| line.trim()).collect();
+    let formatted = format_latex_math(&source.join("\n"));
     let mut out = Vec::new();
-    for raw in lines {
-        let formatted = format_latex_math(raw);
-        for part in wrap_plain_text(&formatted, inner) {
+    for line in formatted.split('\n') {
+        for part in wrap_plain_text(line, inner) {
             out.push(Line::from(vec![
                 Span::styled(format!("{inset}{bar} "), border_style),
                 Span::styled(part, math_style),
@@ -347,5 +349,16 @@ mod tests {
             "∑ᵢ₌₁ⁿ xᵢ ≤ ∞"
         );
         assert_eq!(format_latex_math(r"\sqrt{x^2 + 1}"), "√(x² + 1)");
+    }
+
+    #[test]
+    fn a_group_can_go_over_several_lines_of_a_block() {
+        let lines = [r"a = \frac{1}{", "2}", "b = 3"].map(str::to_owned);
+        let rendered = render_latex_block(&OmsTheme::dark(), &lines, "", 40);
+        let texts: Vec<_> = rendered
+            .iter()
+            .map(|line| line.spans[1].content.as_ref())
+            .collect();
+        assert_eq!(texts, ["a = ½", "b = 3"]);
     }
 }

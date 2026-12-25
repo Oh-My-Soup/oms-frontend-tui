@@ -113,7 +113,9 @@ pub(super) fn parse_markdown_table(
         }
         raw_lines.push(raw.to_owned());
         let mut cells = split_table_row(raw);
-        cells.resize(col_count, String::new());
+        // Missing cells are drawn as empty ones. Storing them would let a small text with many
+        // columns and rows take up a lot of memory.
+        cells.truncate(col_count);
         rows.push(cells);
         idx += 1;
     }
@@ -187,7 +189,12 @@ pub(super) fn render_markdown_table(
         table.rows.len()
     };
 
-    let mut natural: Vec<usize> = table.headers.iter().map(|hdr| display_width(hdr)).collect();
+    // An empty column still takes one cell.
+    let mut natural: Vec<usize> = table
+        .headers
+        .iter()
+        .map(|hdr| display_width(hdr).max(1))
+        .collect();
     let mut words: Vec<usize> = table
         .headers
         .iter()
@@ -436,14 +443,28 @@ pub(super) fn fit_columns(natural: &[usize], words: &[usize], available: usize) 
     widths
 }
 
+/// The cells of a row. A pipe behind a backslash is part of the text.
 fn split_table_row(line: &str) -> Vec<String> {
     let trimmed = line.trim();
-    let stripped = trimmed.strip_prefix('|').unwrap_or(trimmed);
-    let stripped = stripped.strip_suffix('|').unwrap_or(stripped);
-    stripped
-        .split('|')
-        .map(|cell| cell.trim().to_owned())
-        .collect()
+    let mut chars = trimmed
+        .strip_prefix('|')
+        .unwrap_or(trimmed)
+        .chars()
+        .peekable();
+    let mut cells = Vec::new();
+    let mut cell = String::new();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' if chars.next_if_eq(&'|').is_some() => cell.push('|'),
+            '|' => cells.push(std::mem::take(&mut cell).trim().to_owned()),
+            other => cell.push(other),
+        }
+    }
+    // The last pipe only ends the row.
+    if !cell.is_empty() || cells.is_empty() {
+        cells.push(cell.trim().to_owned());
+    }
+    cells
 }
 
 fn parse_alignment_row(line: &str) -> Option<Vec<ColumnAlign>> {
@@ -499,5 +520,40 @@ mod tests {
             text.contains("…"),
             "streaming row should hold with ellipsis:\n{text}"
         );
+    }
+
+    #[test]
+    fn empty_columns_do_not_make_a_table_wider_than_its_space() {
+        let lines = vec!["| Name |  |  |", "|---|---|---|", "| Rust |  |  |"];
+        let (table, _) = parse_markdown_table(&lines, 0, true).expect("table");
+        for width in 15..24 {
+            for line in render_markdown_table(&OmsTheme::dark(), &table, "  ", width) {
+                assert!(line.width() <= width, "{width}: {line}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_escaped_pipe_is_part_of_its_cell() {
+        assert_eq!(split_table_row(r"| x\|y | z |"), ["x|y", "z"]);
+        assert_eq!(split_table_row(r"a | b\|"), ["a", "b|"]);
+        assert_eq!(split_table_row("| a | |"), ["a", ""]);
+        assert_eq!(split_table_row("|"), [""]);
+    }
+
+    /// A wide table with many short rows would take up memory for each missing cell.
+    #[test]
+    fn missing_cells_are_not_stored() {
+        let lines = vec![
+            "| A | B | C |",
+            "|---|---|---|",
+            "| 1 |",
+            "| 1 | 2 | 3 | 4 |",
+        ];
+        let (table, _) = parse_markdown_table(&lines, 0, true).expect("table");
+        let lengths: Vec<_> = table.rows.iter().map(Vec::len).collect();
+        assert_eq!(lengths, [1, 3]);
+        let rendered = render_markdown_table(&OmsTheme::dark(), &table, "", 40);
+        assert!(rendered.iter().all(|line| line.width() == 13));
     }
 }

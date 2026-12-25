@@ -927,21 +927,22 @@ fn enhanced_resume_picker_supports_tab_scope_fuzzy_pin_and_delete() {
     let snap = screen(&state, 96, 24);
     assert!(snap.contains("★ Other Workspace"), "{snap}");
 
-    // First Delete arms confirmation without removing the row or emitting DeleteSession.
+    // First Delete arms confirmation without removing the row or emitting DeleteSession. It is
+    // about the session that was pinned, which stays selected at its new place.
     assert_eq!(
         dispatch_terminal_key(&mut state, press(KeyCode::Delete)),
         KeyDispatchOutcome::None
     );
     let confirm_snap = screen(&state, 96, 24);
     assert!(
-        confirm_snap.contains("Delete session #1?"),
+        confirm_snap.contains("Delete session #2?"),
         "{confirm_snap}"
     );
     // Explicit confirmation emits DeleteSession while keeping the row until host refresh.
     assert_eq!(
         dispatch_terminal_key(&mut state, press(KeyCode::Char('y'))),
         KeyDispatchOutcome::Action(TuiAction::DeleteSession {
-            session_id: SessionId::new(1),
+            session_id: SessionId::new(2),
         })
     );
     if let Some(Overlay::Sessions(picker)) = state.overlay() {

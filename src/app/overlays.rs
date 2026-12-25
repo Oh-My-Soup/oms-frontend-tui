@@ -31,9 +31,30 @@ impl TuiAppState {
         self.overlay.as_mut()
     }
 
-    /// The number of the panel that is open now.
+    /// The number of the panel that is open now, or of the question that it asks.
     pub(crate) fn open_overlay_number(&self) -> Option<u64> {
         self.has_active_overlay().then_some(self.overlays_opened)
+    }
+
+    /// Whether the open panel asks to confirm something that cannot be taken back: to insert a
+    /// pasted secret, or to delete a session.
+    pub(crate) fn overlay_asks_to_confirm(&self) -> bool {
+        match &self.overlay {
+            Some(Overlay::SecretPaste(_)) => true,
+            Some(Overlay::Sessions(picker)) => picker.pending_delete().is_some(),
+            _ => false,
+        }
+    }
+
+    /// Ask whether to delete the selected session. Each time is a question of its own, because it
+    /// can be about another session than the one before.
+    pub(crate) fn ask_to_delete_session(&mut self) {
+        let Some(Overlay::Sessions(picker)) = &mut self.overlay else {
+            return;
+        };
+        if picker.request_delete_selected().is_some() {
+            self.overlays_opened = self.overlays_opened.saturating_add(1);
+        }
     }
 
     /// Open the settings with what the host has reported last.

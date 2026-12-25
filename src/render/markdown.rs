@@ -235,7 +235,7 @@ pub(super) fn render_assistant_markdown_with_options(
         // 6. Blockquotes (including nested `> > `)
         if let Some((quote_depth, quote_text)) = parse_blockquote(trimmed) {
             let bar_prefix = format!("{} ", sym.quote_border).repeat(quote_depth.min(4));
-            let text_budget = inner.saturating_sub(bar_prefix.len()).max(1);
+            let text_budget = inner.saturating_sub(display_width(&bar_prefix)).max(1);
             for part in wrap_plain_text(quote_text, text_budget) {
                 out.push(Line::from(vec![
                     Span::styled(format!("{inset}{bar_prefix}"), quote_border_style),
@@ -261,7 +261,9 @@ pub(super) fn render_assistant_markdown_with_options(
             } else {
                 bullet_style
             };
-            let item_budget = inner.saturating_sub(pad.len() + glyph.len()).max(1);
+            let item_budget = inner
+                .saturating_sub(pad.len() + display_width(glyph))
+                .max(1);
             for (wrap_idx, part) in wrap_plain_text(item_text, item_budget)
                 .into_iter()
                 .enumerate()
@@ -465,4 +467,26 @@ fn parse_ordered_item(raw_line: &str) -> Option<(usize, &str, &str)> {
         .strip_prefix(". ")
         .or_else(|| after.strip_prefix(") "))?;
     Some((indent, digits, rest))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quotes_and_tasks_use_the_whole_width() {
+        let options = MarkdownRenderOptions {
+            entry_index: 0,
+            completed: true,
+            show_link_hints: false,
+        };
+        // Both markers are two columns wide, next to a margin of two columns on each side.
+        let text = "x".repeat(30 - 4 - 2);
+        for marker in ["> ", "- [x] "] {
+            let source = format!("{marker}{text}");
+            let (lines, _) =
+                render_assistant_markdown_with_options(&OmsTheme::dark(), &source, 30, options);
+            assert_eq!(lines.len(), 1, "{marker}: {lines:?}");
+        }
+    }
 }

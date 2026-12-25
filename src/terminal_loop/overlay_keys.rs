@@ -125,6 +125,13 @@ pub(super) fn effect_on_overlay(state: &TuiAppState, key: KeyEvent) -> PanelEffe
     let Some(overlay) = state.overlay().filter(|_| state.has_active_overlay()) else {
         return PanelEffect::Harmless;
     };
+    if matches!(overlay, Overlay::SecretPaste(_)) {
+        return match secret_paste_key(key) {
+            Some(SecretPasteKey::Confirm) => PanelEffect::Act,
+            Some(SecretPasteKey::Select(_)) => PanelEffect::Look,
+            Some(SecretPasteKey::Discard) | None => PanelEffect::Harmless,
+        };
+    }
     if let Overlay::Sessions(picker) = overlay {
         if picker.pending_delete().is_some() {
             return match session_delete_confirm_key(key) {
@@ -135,14 +142,16 @@ pub(super) fn effect_on_overlay(state: &TuiAppState, key: KeyEvent) -> PanelEffe
     }
     let meaning = panel_key(overlay, key);
     match meaning {
-        Some(PanelKey::Accept | PanelKey::ChangeValue(_) | PanelKey::DeleteAction) => {
-            PanelEffect::Act
-        }
+        Some(
+            PanelKey::Accept
+            | PanelKey::ChangeValue(_)
+            | PanelKey::PinAction
+            | PanelKey::DeleteAction,
+        ) => PanelEffect::Act,
         Some(PanelKey::Select(_)) => PanelEffect::Look,
         Some(
             PanelKey::Close
             | PanelKey::TabAction
-            | PanelKey::PinAction
             | PanelKey::LabelEditAction
             | PanelKey::Type(_)
             | PanelKey::DeleteLast
@@ -211,21 +220,36 @@ pub(super) fn dispatch_overlay_key(
     })
 }
 
-fn dispatch_secret_paste_key(state: &mut TuiAppState, key: KeyEvent) -> KeyDispatchOutcome {
+/// What a key means while the prompt about a pasted secret is open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SecretPasteKey {
+    Select(SelectionStep),
+    Confirm,
+    Discard,
+}
+
+/// Single source of truth for the keys of the secret prompt, shared by [`effect_on_overlay`] and
+/// [`dispatch_secret_paste_key`].
+fn secret_paste_key(key: KeyEvent) -> Option<SecretPasteKey> {
     match key.code {
-        KeyCode::Up => {
-            if let Some(Overlay::SecretPaste(prompt)) = state.overlay_mut() {
-                prompt.move_selection(SelectionStep::Previous);
-            }
+        KeyCode::Up => Some(SecretPasteKey::Select(SelectionStep::Previous)),
+        KeyCode::Down => Some(SecretPasteKey::Select(SelectionStep::Next)),
+        KeyCode::Enter if key.modifiers.is_empty() => Some(SecretPasteKey::Confirm),
+        KeyCode::Esc => Some(SecretPasteKey::Discard),
+        _ => None,
+    }
+}
+
+fn dispatch_secret_paste_key(state: &mut TuiAppState, key: KeyEvent) -> KeyDispatchOutcome {
+    let Some(meaning) = secret_paste_key(key) else {
+        return KeyDispatchOutcome::None;
+    };
+    match meaning {
+        SecretPasteKey::Select(step) => {
+            move_overlay_selection(state, step);
             KeyDispatchOutcome::None
         }
-        KeyCode::Down => {
-            if let Some(Overlay::SecretPaste(prompt)) = state.overlay_mut() {
-                prompt.move_selection(SelectionStep::Next);
-            }
-            KeyDispatchOutcome::None
-        }
-        KeyCode::Esc => {
+        SecretPasteKey::Discard => {
             let kind = match state.overlay() {
                 Some(Overlay::SecretPaste(prompt)) => prompt.pending().detected_kinds().join(", "),
                 _ => String::new(),
@@ -236,7 +260,7 @@ fn dispatch_secret_paste_key(state: &mut TuiAppState, key: KeyEvent) -> KeyDispa
                 allow_paste: false,
             })
         }
-        KeyCode::Enter if key.modifiers.is_empty() => {
+        SecretPasteKey::Confirm => {
             let Some(Overlay::SecretPaste(prompt)) = state.overlay().cloned() else {
                 return KeyDispatchOutcome::None;
             };
@@ -272,7 +296,6 @@ fn dispatch_secret_paste_key(state: &mut TuiAppState, key: KeyEvent) -> KeyDispa
                 }
             }
         }
-        _ => KeyDispatchOutcome::None,
     }
 }
 
@@ -377,14 +400,31 @@ fn dispatch_session_delete_confirm_key(
 }
 
 fn handle_delete_action(state: &mut TuiAppState) -> KeyDispatchOutcome {
-    if let Some(Overlay::Sessions(picker)) = state.overlay_mut() {
-        let _ = picker.request_delete_selected();
-    }
+    state.ask_to_delete_session();
     KeyDispatchOutcome::None
 }
 
+/// Add pasted text to what the open panel edits. A panel that asks to confirm something has no use
+/// for it.
+pub(super) fn paste_into_overlay(state: &mut TuiAppState, text: &str) {
+    if state.overlay_asks_to_confirm() {
+        return;
+    }
+    let Some(Overlay::Tree(tree)) = state.overlay_mut() else {
+        type_into_filter(state, text);
+        return;
+    };
+    if tree.editing_label().is_none() {
+        type_into_filter(state, text);
+        return;
+    }
+    for ch in text.chars() {
+        tree.push_label_char(if ch == '\n' { ' ' } else { ch });
+    }
+}
+
 /// Add text to the filter of the open panel.
-pub(super) fn type_into_filter(state: &mut TuiAppState, text: &str) {
+fn type_into_filter(state: &mut TuiAppState, text: &str) {
     edit_filter(state, |filter| filter.push_str(text));
 }
 

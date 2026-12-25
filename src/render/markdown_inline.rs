@@ -8,31 +8,26 @@ use crossterm::{
     queue,
     style::{Attribute, Color as CColor, Colors, Print, SetAttribute, SetColors},
 };
+use oms_sdk::is_bidi_control;
 use ratatui::{
     style::{Color, Modifier, Style},
     text::Span,
 };
 
 use super::{markdown_math::format_latex_math, palette::closest_256_color};
-use crate::{text_layout::display_width, theme::OmsTheme};
+use crate::{text_layout::display_width, theme::OmsTheme, tsp::sanitize_terminal_text};
 
 const OSC8_PREFIX: &str = "\x1b]8;";
 const OSC_ST: &str = "\x1b\\";
+/// How the links start that can be clicked.
+const CLICKABLE_SCHEMES: [&str; 3] = ["http://", "https://", "mailto:"];
 
 /// Encode `text` as an ST-terminated OSC 8 terminal hyperlink (`ESC ] 8 ; id=<id> ; <uri> ESC \`).
 ///
-/// Rejects URIs or IDs containing unsafe C0/C1 control bytes fail-closed by returning plain `text`.
+/// Only `http`, `https` and `mailto` links are encoded. For any other `uri`, and if a part has
+/// control or direction characters, the result is the sanitized `text` without a link.
 pub fn encode_osc8_hyperlink(text: &str, uri: &str, id: Option<&str>) -> String {
-    if text.contains(OSC8_PREFIX) || has_unsafe_osc_bytes(uri) {
-        return text.to_owned();
-    }
-    if let Some(link_id) = id {
-        if has_unsafe_osc_bytes(link_id) || link_id.contains(':') || link_id.contains(';') {
-            return text.to_owned();
-        }
-    }
-    let params = id.map_or_else(String::new, |link_id| format!("id={link_id}"));
-    format!("{OSC8_PREFIX}{params};{uri}{OSC_ST}{text}{OSC8_PREFIX};{OSC_ST}")
+    hyperlink_sequence(text, uri, id).unwrap_or_else(|| sanitize_terminal_text(text))
 }
 
 /// Strip all OSC 8 hyperlink markers from `text`, keeping the visible linked text intact.
@@ -47,23 +42,46 @@ pub fn strip_osc8_hyperlinks(text: &str) -> String {
             out.push_str(before);
         }
         let after = rest.get(start + OSC8_PREFIX.len()..).unwrap_or("");
-        if let Some(st_pos) = after.find(OSC_ST) {
-            rest = after.get(st_pos + OSC_ST.len()..).unwrap_or("");
-        } else if let Some(bel_pos) = after.find('\x07') {
-            rest = after.get(bel_pos + 1..).unwrap_or("");
-        } else {
+        let marker_end = [OSC_ST, "\x07"]
+            .into_iter()
+            .filter_map(|terminator| Some(after.find(terminator)? + terminator.len()))
+            .min();
+        let Some(marker_end) = marker_end else {
             return out;
-        }
+        };
+        rest = after.get(marker_end..).unwrap_or("");
     }
     out.push_str(rest);
     out
 }
 
-fn has_unsafe_osc_bytes(text: &str) -> bool {
-    text.chars().any(|ch| {
-        let code = ch as u32;
-        code < 0x20 || code == 0x7f || (0x80..=0x9f).contains(&code)
-    })
+/// The terminal sequence for a link, or `None` if a part of it could do harm.
+fn hyperlink_sequence(text: &str, uri: &str, id: Option<&str>) -> Option<String> {
+    let has_safe_id =
+        id.is_none_or(|link_id| !has_unsafe_osc_chars(link_id) && !link_id.contains([':', ';']));
+    if !has_safe_id || has_unsafe_osc_chars(text) || !is_clickable_uri(uri) {
+        return None;
+    }
+    let params = id.map_or_else(String::new, |link_id| format!("id={link_id}"));
+    Some(format!(
+        "{OSC8_PREFIX}{params};{uri}{OSC_ST}{text}{OSC8_PREFIX};{OSC_ST}"
+    ))
+}
+
+/// Whether a click on `uri` can only open a web page or a mail. The text comes from a model, and the
+/// system starts whatever program belongs to the scheme.
+fn is_clickable_uri(uri: &str) -> bool {
+    let has_known_scheme = CLICKABLE_SCHEMES.iter().any(|scheme| {
+        uri.get(..scheme.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(scheme))
+    });
+    has_known_scheme && !has_unsafe_osc_chars(uri) && !uri.contains(char::is_whitespace)
+}
+
+/// Whether `text` has control characters, or characters that turn the reading direction around.
+fn has_unsafe_osc_chars(text: &str) -> bool {
+    text.chars()
+        .any(|ch| ch.is_control() || is_bidi_control(ch))
 }
 
 /// One visible Markdown hyperlink painted in the transcript viewport, carrying its validated
@@ -132,7 +150,9 @@ pub fn write_osc8_hyperlinks<W: Write>(
     let colors = Colors::new(fg, bg);
     let mut emitted = false;
     for link in links {
-        if link.osc8 == link.label || !link.osc8.contains(OSC8_PREFIX) {
+        // The fields are public, and nothing behind this looks at what the terminal gets.
+        let expected = hyperlink_sequence(&link.label, &link.url, Some(&link.id));
+        if expected.as_ref() != Some(&link.osc8) {
             continue;
         }
         queue!(
@@ -267,20 +287,20 @@ pub(super) fn parse_inline_markdown_with_links(
             }
         }
 
-        // 2. Markdown link `[label](url)` — always emits OSC 8 metadata even when link hints are off
+        // 2. Markdown link `[label](url)`: a click works even when link hints are off
         if rest.starts_with('[') {
             if let Some((label, url, consumed)) = parse_markdown_link(rest) {
                 flush_plain(&mut plain_buf, &mut cur_col, &mut spans);
                 let link_num = links.next_link_index();
                 let link_id = links.format_link_id(link_num);
-                let osc8 = encode_osc8_hyperlink(label, url, Some(&link_id));
-                rendered_links.push(LineHyperlink {
+                let sequence = hyperlink_sequence(label, url, Some(&link_id));
+                rendered_links.extend(sequence.map(|osc8| LineHyperlink {
                     col: cur_col,
                     label: label.to_owned(),
                     url: url.to_owned(),
                     id: link_id,
                     osc8,
-                });
+                }));
                 cur_col = cur_col.saturating_add(display_width(label));
                 spans.push(Span::styled(label.to_owned(), link_style));
                 if links.show_hints {
@@ -389,6 +409,20 @@ pub(super) fn parse_inline_markdown_with_links(
     (spans, rendered_links)
 }
 
+/// The position of the `)` that ends a link address, which can have pairs of parentheses itself.
+fn find_closing_paren(text: &str) -> Option<usize> {
+    let mut open = 0usize;
+    for (idx, ch) in text.char_indices() {
+        match ch {
+            '(' => open += 1,
+            ')' if open == 0 => return Some(idx),
+            ')' => open -= 1,
+            _ => {}
+        }
+    }
+    None
+}
+
 fn parse_markdown_link(rest: &str) -> Option<(&str, &str, usize)> {
     let after_open = rest.strip_prefix('[')?;
     let close_bracket = after_open.find("](")?;
@@ -397,9 +431,9 @@ fn parse_markdown_link(rest: &str) -> Option<(&str, &str, usize)> {
         return None;
     }
     let after_paren = after_open.get(close_bracket + 2..)?;
-    let close_paren = after_paren.find(')')?;
+    let close_paren = find_closing_paren(after_paren)?;
     let url = after_paren.get(..close_paren)?;
-    if url.is_empty() || has_unsafe_osc_bytes(url) {
+    if url.is_empty() || has_unsafe_osc_chars(url) {
         return None;
     }
     let consumed = 1 + close_bracket + 2 + close_paren + 1;
@@ -423,6 +457,78 @@ mod tests {
             encode_osc8_hyperlink("docs", "https://evil\x07.com", None),
             "docs"
         );
+    }
+
+    #[test]
+    fn only_web_and_mail_links_can_be_clicked() {
+        for uri in ["https://oms.dev", "HTTP://oms.dev/a", "mailto:hi@oms.dev"] {
+            let link = encode_osc8_hyperlink("docs", uri, None);
+            assert_eq!(link, format!("\x1b]8;;{uri}\x1b\\docs\x1b]8;;\x1b\\"));
+        }
+        for uri in [
+            "file:///etc/passwd",
+            "smb://host/share/run.exe",
+            "javascript:alert(1)",
+            "src/lib.rs",
+            "https:/oms.dev",
+            "https://oms.dev/a b",
+            "https://oms.dev/\u{202E}gpj.exe",
+        ] {
+            assert_eq!(encode_osc8_hyperlink("docs", uri, Some("k1")), "docs");
+        }
+
+        let mut ctx = InlineLinkContext::new(false, 0);
+        let (spans, links) = parse_inline_markdown_with_links(
+            &OmsTheme::dark(),
+            "[Open](file:///etc/passwd) or [Docs](https://oms.dev)",
+            0,
+            &mut ctx,
+        );
+        let shown: String = spans.iter().map(|span| span.content.as_ref()).collect();
+        assert_eq!(shown, "Open or Docs");
+        let urls: Vec<_> = links.iter().map(|link| link.url.as_str()).collect();
+        assert_eq!(urls, ["https://oms.dev"]);
+    }
+
+    #[test]
+    fn the_text_of_a_hyperlink_cannot_control_the_terminal() {
+        let url = "https://oms.dev";
+        let label = "x\x1b]52;c;cHduZWQ=\x07y";
+        assert_eq!(encode_osc8_hyperlink(label, url, None), "xy");
+        assert_eq!(encode_osc8_hyperlink("a\u{202E}b", url, None), "ab");
+
+        // The fields are public, so the sequence can come from somewhere else.
+        let link = RenderedHyperlink {
+            col: 0,
+            row: 0,
+            label: label.to_owned(),
+            url: url.to_owned(),
+            id: "k1".to_owned(),
+            osc8: format!("\x1b]8;id=k1;{url}\x1b\\{label}\x1b]8;;\x1b\\"),
+        };
+        let mut wire = Vec::new();
+        write_osc8_hyperlinks(&mut wire, &[link], &OmsTheme::dark(), false, None).unwrap();
+        assert_eq!(String::from_utf8(wire).unwrap(), "");
+    }
+
+    #[test]
+    fn a_link_can_have_parentheses_in_its_address() {
+        let mut ctx = InlineLinkContext::new(false, 0);
+        let (spans, links) = parse_inline_markdown_with_links(
+            &OmsTheme::dark(),
+            "([wiki](https://oms.dev/Function_(math)))",
+            0,
+            &mut ctx,
+        );
+        let shown: String = spans.iter().map(|span| span.content.as_ref()).collect();
+        assert_eq!(shown, "(wiki)");
+        assert_eq!(links[0].url, "https://oms.dev/Function_(math)");
+    }
+
+    #[test]
+    fn a_marker_ends_at_its_first_terminator() {
+        let link = "\x1b]8;;https://oms.dev\x07Docs\x1b]8;;\x1b\\";
+        assert_eq!(strip_osc8_hyperlinks(link), "Docs");
     }
 
     #[test]

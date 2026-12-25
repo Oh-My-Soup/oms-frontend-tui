@@ -288,6 +288,10 @@ impl AtomDocument {
                 } if num == paste_number
             )
         })?;
+        self.expand_paste_atom(idx)
+    }
+
+    fn expand_paste_atom(&mut self, idx: usize) -> Option<usize> {
         let atom = self.atoms.remove(idx);
         let AtomKind::Paste { content, .. } = atom.kind else {
             return None;
@@ -509,19 +513,15 @@ impl AtomDocument {
         expanded
     }
 
-    /// Find the paste chip immediately before or under `cursor_byte`, if any.
-    pub fn paste_chip_at_or_before(&self, cursor_byte: usize) -> Option<usize> {
-        self.atoms.iter().find_map(|atom| {
-            let touches = cursor_byte == atom.byte_end
-                || (cursor_byte >= atom.byte_start && cursor_byte < atom.byte_end);
-            if !touches {
-                return None;
-            }
-            match atom.kind {
-                AtomKind::Paste { paste_number, .. } => Some(paste_number),
-                AtomKind::Attachment(_) => None,
-            }
-        })
+    /// Expand the paste chip immediately before or under `cursor_byte` like
+    /// [`Self::expand_paste_chip`]. Several chips can have the same number, because the kill ring
+    /// can insert one again.
+    pub(crate) fn expand_paste_at(&mut self, cursor_byte: usize) -> Option<usize> {
+        let idx = self.atoms.iter().position(|atom| {
+            (atom.byte_start..=atom.byte_end).contains(&cursor_byte)
+                && matches!(atom.kind, AtomKind::Paste { .. })
+        })?;
+        self.expand_paste_atom(idx)
     }
 
     fn floor_char_boundary(&self, offset: usize) -> usize {

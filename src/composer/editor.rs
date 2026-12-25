@@ -278,24 +278,28 @@ impl ComposerEditor {
 
     /// Expand a collapsed `[Paste #N]` chip back into editable raw text.
     pub fn expand_paste_chip(&mut self, paste_number: usize) -> bool {
-        let snapshot = self.snapshot();
-        if let Some(new_cursor) = self.doc.expand_paste_chip(paste_number) {
-            self.undo_stack.record(snapshot);
-            self.cursor_byte = new_cursor;
-            self.after_mutation(true);
-            true
-        } else {
-            false
-        }
+        self.expand_paste_with(|doc| doc.expand_paste_chip(paste_number))
     }
 
     /// Expand any collapsed `[Paste #N]` chip touching the cursor.
     pub fn expand_paste_at_cursor(&mut self) -> bool {
         let cur = self.cursor_byte();
-        let Some(paste_number) = self.doc.paste_chip_at_or_before(cur) else {
+        self.expand_paste_with(|doc| doc.expand_paste_at(cur))
+    }
+
+    /// Run `expand`, which returns the new cursor if it has expanded a chip.
+    fn expand_paste_with(
+        &mut self,
+        expand: impl FnOnce(&mut AtomDocument) -> Option<usize>,
+    ) -> bool {
+        let snapshot = self.snapshot();
+        let Some(new_cursor) = expand(&mut self.doc) else {
             return false;
         };
-        self.expand_paste_chip(paste_number)
+        self.undo_stack.record(snapshot);
+        self.cursor_byte = new_cursor;
+        self.after_mutation(true);
+        true
     }
 
     /// Replace byte range `[start..end]` with `replacement`, placing cursor at end of replacement.
@@ -345,11 +349,7 @@ impl ComposerEditor {
         let end = idx.saturating_add(grapheme_len);
         let (start, _, _) = self.doc.replace_plain_range(idx, end, "");
         self.cursor_byte = start;
-        self.preferred_col = None;
-        self.popup_selected = None;
-        self.kill_ring.break_chain();
-        self.pending_char_jump = None;
-        self.detach_history();
+        self.after_mutation(true);
     }
 
     /// Delete the preceding word (or newline) before the cursor using Unicode grapheme clusters

@@ -159,7 +159,6 @@ pub(super) fn render_mermaid_diagram(
 fn parse_flowchart(lines: &[String]) -> (BTreeMap<String, String>, Vec<FlowEdge>) {
     let mut nodes: BTreeMap<String, String> = BTreeMap::new();
     let mut edges: Vec<FlowEdge> = Vec::new();
-    let connectors = ["-->", "-.->", "==>", "---"];
 
     for raw in lines {
         let trimmed = raw.trim();
@@ -170,35 +169,54 @@ fn parse_flowchart(lines: &[String]) -> (BTreeMap<String, String>, Vec<FlowEdge>
         {
             continue;
         }
-        for connector in connectors {
-            if let Some((left, right)) = trimmed.split_once(connector) {
-                let (from_id, from_label) = parse_node_spec(left.trim());
-                let (edge_label, target_raw) = parse_edge_label(right.trim());
-                let (to_id, to_label) = parse_node_spec(target_raw.trim());
-                if !from_id.is_empty() && !to_id.is_empty() {
-                    if let Some(lbl) = from_label {
-                        nodes.insert(from_id.clone(), lbl);
-                    } else {
-                        nodes
-                            .entry(from_id.clone())
-                            .or_insert_with(|| from_id.clone());
-                    }
-                    if let Some(lbl) = to_label {
-                        nodes.insert(to_id.clone(), lbl);
-                    } else {
-                        nodes.entry(to_id.clone()).or_insert_with(|| to_id.clone());
-                    }
-                    edges.push(FlowEdge {
-                        from_id,
-                        to_id,
-                        label: edge_label,
-                    });
-                }
-                break;
-            }
-        }
+        parse_flow_line(trimmed, &mut nodes, &mut edges);
     }
     (nodes, edges)
+}
+
+/// Add what one line declares: a node with its label, or a chain such as `A --> B --> C`.
+fn parse_flow_line(line: &str, nodes: &mut BTreeMap<String, String>, edges: &mut Vec<FlowEdge>) {
+    let (first, mut rest) = split_at_connector(line);
+    let (mut from_id, first_label) = parse_node_spec(first);
+    if rest.is_some() || first_label.is_some() {
+        add_node(nodes, &from_id, first_label);
+    }
+    while let Some(after) = rest {
+        let (edge_label, target) = parse_edge_label(after.trim());
+        let (spec, next) = split_at_connector(target);
+        rest = next;
+        let (to_id, to_label) = parse_node_spec(spec);
+        add_node(nodes, &to_id, to_label);
+        if !from_id.is_empty() && !to_id.is_empty() {
+            edges.push(FlowEdge {
+                from_id,
+                to_id: to_id.clone(),
+                label: edge_label,
+            });
+        }
+        from_id = to_id;
+    }
+}
+
+/// The text in front of the first connector, and the text behind it if there is one.
+fn split_at_connector(text: &str) -> (&str, Option<&str>) {
+    ["-->", "-.->", "==>", "---"]
+        .into_iter()
+        .filter_map(|connector| text.split_once(connector))
+        .min_by_key(|(before, _)| before.len())
+        .map_or((text, None), |(before, after)| (before, Some(after)))
+}
+
+/// A node without a label shows its ID, until a label is found.
+fn add_node(nodes: &mut BTreeMap<String, String>, id: &str, label: Option<String>) {
+    if id.is_empty() {
+        return;
+    }
+    if let Some(label) = label {
+        nodes.insert(id.to_owned(), label);
+    } else {
+        nodes.entry(id.to_owned()).or_insert_with(|| id.to_owned());
+    }
 }
 
 fn parse_edge_label(rest: &str) -> (Option<String>, &str) {
@@ -407,5 +425,21 @@ mod tests {
         assert!(text_lr.contains("Client"), "{text_lr}");
         assert!(text_lr.contains("──▶"), "{text_lr}");
         assert!(text_lr.contains("Tool"), "{text_lr}");
+    }
+
+    #[test]
+    fn a_flowchart_keeps_all_nodes_of_a_chain_and_their_labels() {
+        for source in [
+            "flowchart LR\nA[Client] --> B[Kernel] -.-> C[Tool]",
+            "flowchart LR\nA[Client]\nB[Kernel]\nA --> B --> C\nC[Tool]",
+        ] {
+            let lines: Vec<String> = source.lines().map(str::to_owned).collect();
+            let rendered = render_mermaid_diagram(&OmsTheme::dark(), &lines, "  ", 80);
+            assert_eq!(rendered.len(), 3, "{rendered:?}");
+            assert_eq!(
+                rendered[1].to_string().trim(),
+                "│ Client │ ──▶ │ Kernel │ ──▶ │ Tool │"
+            );
+        }
     }
 }

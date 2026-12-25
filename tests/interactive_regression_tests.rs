@@ -19,11 +19,12 @@ use oms_contracts::{
 use oms_frontend_tui::{
     AtomDocument, AtomKind, ComposerAttachment, ComposerEditor, FrameLayoutMetrics,
     InteractiveRuntimeUpdate, InteractiveTuiSession, KeyDispatchOutcome, MAX_ATOMS_PER_DOCUMENT,
-    ModelPickerEntry, NoticeLevel, Overlay, RewindEntry, SessionEntry, TerminalInputEvent,
-    ThinkingEffort, TranscriptEntry, TreeFilter, TreeNodeEntry, TreeNodeRole,
+    ModelPickerEntry, NoticeLevel, Overlay, PendingSecretPaste, RewindEntry, SessionEntry,
+    TerminalInputEvent, ThinkingEffort, TranscriptEntry, TreeFilter, TreeNodeEntry, TreeNodeRole,
     TrustedTuiApprovalChannel, TuiAction, TuiAppState, UiChromeConfig, UntrustedFrontendUiHandle,
     WorkerRequest, buffer_to_string, dispatch_terminal_key, format_latex_math,
-    render_oh_my_soup_frame_with_metrics, render_oh_my_soup_to_test_buffer, write_osc8_hyperlinks,
+    render_oh_my_soup_frame_with_metrics, render_oh_my_soup_to_test_buffer, scan_pasted_secrets,
+    write_osc8_hyperlinks,
 };
 use ratatui::{
     Terminal,
@@ -2012,4 +2013,94 @@ async fn kill_ring_keeps_oversized_collapsed_paste_in_full_for_ctrl_u_and_ctrl_y
     assert_eq!(session.state.composer.text(), "[Paste #1 · 1200 lines]");
     assert_eq!(session.state.composer.document().atoms().len(), 1);
     assert_eq!(session.state.composer.expanded_text(), oversized);
+}
+
+#[test]
+fn alt_e_expands_the_second_of_two_equal_paste_chips() {
+    let mut state = TuiAppState::oh_my_soup();
+    let pasted = ["line"; 11].join("\n");
+    let _ = state.composer.insert_pasted_text(&pasted, false);
+    let chip = state.composer.text().to_owned();
+    for key in [ctrl('u'), ctrl('y'), ctrl('y'), alt('e')] {
+        dispatch_terminal_key(&mut state, key);
+    }
+    assert_eq!(state.composer.text(), format!("{chip}{pasted}"));
+}
+
+#[test]
+fn an_edit_of_a_recalled_prompt_ends_redo() {
+    let mut editor = ComposerEditor::new();
+    editor.seed_history(vec!["A".to_owned()]);
+    editor.set_text("A");
+    editor.insert_char('B');
+    editor.insert_char('C');
+    assert!(editor.undo());
+    editor.history_prev();
+    editor.insert_char('X');
+    assert!(!editor.redo());
+    assert_eq!(editor.text(), "AX");
+}
+
+#[test]
+fn accepting_a_command_in_the_popup_counts_as_one_use() {
+    for accept in [press(KeyCode::Enter), ctrl('m')] {
+        let mut state = TuiAppState::oh_my_soup();
+        type_str(&mut state, "/help");
+        assert!(state.active_completion_popup().is_some());
+        dispatch_terminal_key(&mut state, accept);
+        assert_eq!(state.slash_frecency.uses("/help"), 1);
+    }
+}
+
+#[test]
+fn a_page_key_goes_on_from_the_entry_that_a_search_has_shown() {
+    let mut state = TuiAppState::oh_my_soup();
+    state.chrome.show_welcome = false;
+    for index in 0..60 {
+        state.push_user_message(format!("message {index:02}"));
+    }
+    let screen =
+        |state: &TuiAppState| buffer_to_string(&render_oh_my_soup_to_test_buffer(state, 80, 24));
+    let _ = screen(&state);
+    state.scroll_to_transcript_entry(10);
+    assert!(screen(&state).contains("message 10"));
+    dispatch_terminal_key(&mut state, press(KeyCode::PageDown));
+    let after = screen(&state);
+    assert!(after.contains("message 14"), "{after}");
+    assert!(!after.contains("message 59"), "{after}");
+}
+
+#[test]
+fn a_transcript_search_ends_when_another_session_is_shown() {
+    let mut state = TuiAppState::oh_my_soup();
+    state.push_user_message("before");
+    state.open_transcript_search();
+    state.hydrate_transcript(&[], 0);
+    assert!(state.overlay().is_none());
+}
+
+#[test]
+fn thinking_can_be_hidden_while_tool_output_is_expanded() {
+    let mut state = TuiAppState::oh_my_soup();
+    state.push_assistant_thinking(TurnId::initial(), "SECRET_PLAN", 3);
+    let shows_thinking = |state: &TuiAppState| {
+        buffer_to_string(&render_oh_my_soup_to_test_buffer(state, 80, 24)).contains("SECRET_PLAN")
+    };
+    dispatch_terminal_key(&mut state, ctrl('o'));
+    assert!(shows_thinking(&state));
+    dispatch_terminal_key(&mut state, ctrl('t'));
+    assert!(!shows_thinking(&state));
+}
+
+#[test]
+fn a_short_terminal_shows_the_chosen_answer_about_a_pasted_secret() {
+    let mut state = TuiAppState::oh_my_soup();
+    let secret = "sk-ant-api03-SECRETTOKENVALUE9876543210abcdef";
+    let hits = scan_pasted_secrets(secret);
+    state.open_secret_paste_prompt(PendingSecretPaste::new(secret.to_owned(), false, hits));
+    for label in ["redacted", "Discard", "anyway"] {
+        let screen = buffer_to_string(&render_oh_my_soup_to_test_buffer(&state, 80, 4));
+        assert!(screen.contains(label), "{label}:\n{screen}");
+        dispatch_terminal_key(&mut state, press(KeyCode::Down));
+    }
 }

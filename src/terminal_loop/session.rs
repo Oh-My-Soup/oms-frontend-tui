@@ -19,7 +19,7 @@ use tokio::{
 };
 
 use super::{
-    answer_guard::{AnswerGuard, SETTLE_TIME},
+    answer_guard::{AnswerGuard, Question, SETTLE_TIME},
     clipboard,
     external_editor::{
         EditorSignalShield, ExternalEditorActiveGuard, ExternalEditorTracker,
@@ -30,7 +30,7 @@ use super::{
     input_pump::pump_terminal_input,
     keys::{KeyDispatchOutcome, dispatch_terminal_key_inner},
     messages::{InteractiveRuntimeUpdate, TerminalInputEvent, WorkerRequest},
-    overlay_keys::{PanelEffect, effect_on_overlay, type_into_filter},
+    overlay_keys::{PanelEffect, effect_on_overlay, paste_into_overlay},
 };
 use crate::{
     actions::{TuiAction, resolve_external_editor},
@@ -225,7 +225,8 @@ impl InteractiveTuiSession {
     /// the composer without ever submitting on newlines or driving an active approval modal.
     ///
     /// - Pastes while an approval modal is active are dropped (`R16`).
-    /// - Pastes while a filterable panel is open go into its filter.
+    /// - Pastes while a filterable panel is open go into its filter, or into the label that is
+    ///   being edited. A panel that asks to confirm something ignores them.
     /// - Pastes containing detected secrets open the redacted confirmation prompt.
     /// - Large pastes (`> 10` lines or `> 1,000` chars) auto-collapse into editable `[Paste #N]`
     ///   chips unless `Ctrl+Shift+V` armed raw paste.
@@ -236,7 +237,7 @@ impl InteractiveTuiSession {
         self.state.enable_oh_my_soup();
         let clean = sanitize_pasted_text(text);
         if self.state.has_active_overlay() {
-            type_into_filter(&mut self.state, &clean);
+            paste_into_overlay(&mut self.state, &clean);
             return;
         }
         if self.state.open_host_ui_dialog().is_some() {
@@ -274,17 +275,13 @@ impl InteractiveTuiSession {
             TerminalInputEvent::Key(key) => self.handle_key_event(key).await,
             TerminalInputEvent::PastedKey(key) => {
                 let acts = effect_on_overlay(&self.state, key) == PanelEffect::Act;
-                let blocked_host_ui =
-                    self.state.open_host_ui_dialog().is_some() && !self.is_host_ui_input_key(key);
-                if self.state.approval_modal.is_some() || acts || blocked_host_ui {
+                if acts || self.refuses_pasted_key(key) {
                     return Ok(false);
                 }
                 self.handle_key_event(key).await
             }
             TerminalInputEvent::BurstKey(key) => {
-                let blocked_host_ui =
-                    self.state.open_host_ui_dialog().is_some() && !self.is_host_ui_input_key(key);
-                if self.state.approval_modal.is_some() || blocked_host_ui {
+                if self.refuses_pasted_key(key) {
                     return Ok(false);
                 }
                 self.handle_key_event(key).await
@@ -297,6 +294,16 @@ impl InteractiveTuiSession {
                 self.state.clamp_scroll_to_last_layout();
                 Ok(false)
             }
+        }
+    }
+
+    /// Whether what gets the keys now takes no `key` that came with other input, because it asks
+    /// something that only a deliberate key may answer.
+    fn refuses_pasted_key(&self, key: KeyEvent) -> bool {
+        match self.open_question() {
+            Some(Question::Approval(_) | Question::Confirmation(_)) => true,
+            Some(Question::HostUiDialog(_)) => !self.is_host_ui_input_key(key),
+            Some(Question::Panel(_)) | None => false,
         }
     }
 
@@ -619,16 +626,36 @@ impl InteractiveTuiSession {
     /// restoring raw mode and alternate screen automatically via [`TerminalGuard`], and suspending
     /// terminal ownership cleanly during `Ctrl+G` external `$EDITOR` invocations.
     pub async fn run_terminal(&mut self) -> Result<(), InteractiveSessionError> {
+        self.run_terminal_from(TerminalGuard::enter).await
+    }
+
+    /// [`Self::run_terminal`] on the terminal that `enter` takes over, at the start and after each
+    /// external editor.
+    pub(super) async fn run_terminal_from(
+        &mut self,
+        enter: fn() -> io::Result<TerminalGuard>,
+    ) -> Result<(), InteractiveSessionError> {
         self.reduced_colors = env_lacks_true_color();
         self.terminal_clipboard = Some(clipboard::write_to_terminal);
         self.terminal_hyperlinks = Some(write_osc8_hyperlinks_to_stdout);
         let prev_lifecycle = std::mem::replace(&mut self.owns_terminal_lifecycle, true);
+        let result = self.alternate_with_editor(enter).await;
+        self.external_editor_tracker.clear_now();
+        self.owns_terminal_lifecycle = prev_lifecycle;
+        result
+    }
 
+    /// Hold the terminal until the session ends, except while an external editor runs. It can return
+    /// early with an error, so the caller resets what it has set for this time.
+    async fn alternate_with_editor(
+        &mut self,
+        enter: fn() -> io::Result<TerminalGuard>,
+    ) -> Result<(), InteractiveSessionError> {
         let mut editor_guard: Option<ExternalEditorActiveGuard> = None;
         let mut signal_shield: Option<EditorSignalShield> = None;
 
-        let result = loop {
-            let mut guard = TerminalGuard::enter()?;
+        loop {
+            let mut guard = enter()?;
             // Raw mode is restored: drop the editor guard to start the post-exit grace window
             // and release the signal shield.
             drop(editor_guard.take());
@@ -700,13 +727,7 @@ impl InteractiveTuiSession {
                     break Err(err);
                 }
             }
-        };
-
-        drop(editor_guard);
-        let _ = signal_shield.take();
-        self.external_editor_tracker.clear_now();
-        self.owns_terminal_lifecycle = prev_lifecycle;
-        result
+        }
     }
 
     /// Drive the frame loop like [`Self::run_with_input_channel`], with keys as the only input.
