@@ -12,7 +12,7 @@ use crate::{
     app::ToolExecutionView,
     render::COLLAPSED_TOOL_BODY_LIMIT,
     theme::{OmsTheme, SymbolPreset},
-    tsp::sanitize_single_line,
+    tsp::{sanitize_single_line, sanitize_terminal_text},
 };
 
 /// Canonical names of all 40 built-in per-tool presenters.
@@ -502,20 +502,38 @@ pub(super) fn collect_body_lines(
     default_kind: ToolLineKind,
 ) -> Vec<PresentedToolLine> {
     let mut lines = Vec::new();
+    let progress_suffix = match (tool.bytes_processed, tool.total_bytes) {
+        (Some(done), Some(total)) => format!(" ({done}/{total} bytes)"),
+        (Some(done), None) => format!(" ({done} bytes)"),
+        _ => String::new(),
+    };
     for msg in &tool.progress_messages {
-        for part in msg.split('\n') {
-            lines.push(PresentedToolLine::new(part.to_owned(), ToolLineKind::Dim));
+        let clean = sanitize_terminal_text(msg);
+        let start_len = lines.len();
+        for part in clean.split('\n') {
+            lines.push(PresentedToolLine::new(
+                part.replace('\r', ""),
+                ToolLineKind::Dim,
+            ));
+        }
+        if !progress_suffix.is_empty() && lines.len() > start_len {
+            if let Some(last) = lines.last_mut() {
+                last.text.push_str(&progress_suffix);
+            }
         }
     }
     for block in tool.output_text.iter().chain(&tool.details_lines) {
-        for part in block.split('\n') {
-            let kind = classify_output_line(part, default_kind);
-            lines.push(PresentedToolLine::new(part.to_owned(), kind));
+        let clean = sanitize_terminal_text(block);
+        for part in clean.split('\n') {
+            let line_text = part.replace('\r', "");
+            let kind = classify_output_line(&line_text, default_kind);
+            lines.push(PresentedToolLine::new(line_text, kind));
         }
     }
     for art in &tool.artifacts {
+        let clean_art = sanitize_single_line(art);
         lines.push(PresentedToolLine::new(
-            format!("artifact: {art}"),
+            format!("artifact: {clean_art}"),
             ToolLineKind::Accent,
         ));
     }
@@ -565,9 +583,14 @@ pub(super) fn build_standard_card(
     let spec = spec_for(name);
     let subtitle = detail_value(tool, subtitle_keys)
         .map(sanitize_single_line)
-        .or_else(|| tool.terminal_summary.clone())
+        .filter(|val| !val.is_empty())
+        .or_else(|| tool.terminal_summary.as_deref().map(sanitize_single_line))
         .unwrap_or_default();
-    let mut badges = extra_badges;
+    let mut badges: Vec<String> = extra_badges
+        .into_iter()
+        .map(|badge| sanitize_single_line(&badge))
+        .filter(|badge| !badge.is_empty())
+        .collect();
     if let Some(bytes) = tool.bytes_processed {
         badges.push(format!("{bytes} B"));
     }
@@ -592,7 +615,10 @@ pub(super) fn present_generic(tool: &ToolExecutionView, theme: &OmsTheme) -> Pre
         presenter_name: "generic",
         category: ToolPresenterCategory::Generic,
         icon,
-        subtitle: tool.terminal_summary.clone().unwrap_or_default(),
+        subtitle: tool
+            .terminal_summary
+            .as_deref()
+            .map_or_default(sanitize_single_line),
         summary_badges: Vec::new(),
         body_lines: collect_body_lines(tool, ToolLineKind::Normal),
         collapsed_limit: COLLAPSED_TOOL_BODY_LIMIT,

@@ -13,6 +13,7 @@ use crate::{
     text_layout::{clip_to_cols, display_width, expand_tabs, wrap_soft_words},
     theme::OmsTheme,
     tool_presenters::{ReadGroupCollapse, ToolLineKind, ToolPresenterRegistry},
+    tsp::{sanitize_single_line, sanitize_terminal_text},
 };
 
 /// Maximum tool body lines shown when collapsed (`Ctrl+O` expands all lines).
@@ -123,6 +124,8 @@ pub(super) fn render_tool_card(
         (theme.tool_success_bg, sym.status_success, theme.success)
     };
 
+    let presented = presenters.present(tool, theme);
+
     let bg = bg_rgb.to_ratatui();
     let border_style = Style::default().fg(theme.dim.to_ratatui()).bg(bg);
     let glyph_style = Style::default().fg(glyph_rgb.to_ratatui()).bg(bg);
@@ -131,27 +134,27 @@ pub(super) fn render_tool_card(
         .bg(bg)
         .add_modifier(Modifier::BOLD);
     let summary_style = Style::default().fg(theme.muted.to_ratatui()).bg(bg);
+    let subtitle_style = Style::default().fg(theme.border_accent.to_ratatui()).bg(bg);
     let dim_style = Style::default().fg(theme.dim.to_ratatui()).bg(bg);
 
-    // Top edge: `╭─── <glyph> <tool_name> <summary> ─────────╮`
+    // Top edge: `╭─── <glyph> <tool_name> <summary> [· <subtitle>] [badges] ─── <icon> ─╮`
     let lead = format!("{}{} ", box_g.top_left, box_g.horizontal.repeat(3));
     let lead_w = UnicodeWidthStr::width(lead.as_str());
     let right_w = UnicodeWidthStr::width(box_g.top_right);
     let max_head = width.saturating_sub(lead_w + right_w + 1);
 
     // An outcome is announced before its details arrive.
-    let summary = expand_tabs(
-        tool.terminal_summary
-            .as_deref()
-            .unwrap_or(match tool.state {
-                EffectLifecycleState::Completed | EffectLifecycleState::Recorded => "completed",
-                EffectLifecycleState::Failed => "failed",
-                EffectLifecycleState::Denied => "denied",
-                EffectLifecycleState::Cancelled => "cancelled",
-                EffectLifecycleState::OutcomeUnknown => "outcome unknown",
-                _ => "running",
-            }),
-    );
+    let raw_summary = sanitize_terminal_text(tool.terminal_summary.as_deref().unwrap_or(
+        match tool.state {
+            EffectLifecycleState::Completed | EffectLifecycleState::Recorded => "completed",
+            EffectLifecycleState::Failed => "failed",
+            EffectLifecycleState::Denied => "denied",
+            EffectLifecycleState::Cancelled => "cancelled",
+            EffectLifecycleState::OutcomeUnknown => "outcome unknown",
+            _ => "running",
+        },
+    ));
+    let summary = expand_tabs(&raw_summary).into_owned();
 
     let mut top_spans = vec![Span::styled(lead, border_style)];
     let mut head_used = 0usize;
@@ -161,26 +164,70 @@ pub(super) fn render_tool_card(
         top_spans.push(Span::styled(glyph_str.to_owned(), glyph_style));
         head_used += gw;
     }
+    let clean_tool_name = sanitize_single_line(&tool.tool_name);
     let name_part = clip_to_cols(
-        &format!(" {}", tool.tool_name.replace('\n', " ")),
+        &format!(" {clean_tool_name}"),
         max_head.saturating_sub(head_used),
     );
     head_used += display_width(&name_part);
     top_spans.push(Span::styled(name_part, title_style));
+
     let summary_width = 1 + display_width(&summary);
     let summary_fits = !summary.contains('\n') && head_used + summary_width <= max_head;
     if summary_fits {
         top_spans.push(Span::styled(format!(" {summary}"), summary_style));
         head_used += summary_width;
     }
+
+    if !presented.subtitle.is_empty() && presented.subtitle != summary.trim() {
+        let sub_text = format!(" · {}", presented.subtitle);
+        let sub_w = display_width(&sub_text);
+        if head_used + sub_w <= max_head {
+            top_spans.push(Span::styled(sub_text, subtitle_style));
+            head_used += sub_w;
+        }
+    }
+
+    if !presented.summary_badges.is_empty() {
+        let badges_text = format!(" [{}]", presented.summary_badges.join(" · "));
+        let badges_w = display_width(&badges_text);
+        if head_used + badges_w <= max_head {
+            top_spans.push(Span::styled(badges_text, dim_style));
+            head_used += badges_w;
+        }
+    }
+
     top_spans.push(Span::styled(" ".to_owned(), border_style));
     head_used += 1;
 
-    let fill_top = width.saturating_sub(lead_w + head_used + right_w);
-    top_spans.push(Span::styled(
-        format!("{}{}", box_g.horizontal.repeat(fill_top), box_g.top_right),
-        border_style,
-    ));
+    let remaining_top = width.saturating_sub(lead_w + head_used + right_w);
+    let icon_part = if presented.icon.is_empty() {
+        String::new()
+    } else {
+        format!(" {} ", presented.icon)
+    };
+    let icon_w = display_width(&icon_part);
+    if !icon_part.is_empty() && remaining_top >= icon_w + 2 {
+        let fill_before = remaining_top - icon_w - 1;
+        top_spans.push(Span::styled(
+            box_g.horizontal.repeat(fill_before),
+            border_style,
+        ));
+        top_spans.push(Span::styled(icon_part, dim_style));
+        top_spans.push(Span::styled(
+            format!("{}{}", box_g.horizontal, box_g.top_right),
+            border_style,
+        ));
+    } else {
+        top_spans.push(Span::styled(
+            format!(
+                "{}{}",
+                box_g.horizontal.repeat(remaining_top),
+                box_g.top_right
+            ),
+            border_style,
+        ));
+    }
 
     let mut rows = vec![Line::from(top_spans)];
 
@@ -192,7 +239,7 @@ pub(super) fn render_tool_card(
             if expanded {
                 usize::MAX
             } else {
-                COLLAPSED_TOOL_BODY_LIMIT
+                presented.collapsed_limit
             }
         }
     };
@@ -204,57 +251,28 @@ pub(super) fn render_tool_card(
     if !summary_fits {
         for line in summary.split('\n') {
             for row in wrap_soft_words(line, inner, inner) {
-                body.add(&row);
+                body.add(&row, ToolLineKind::Normal);
             }
         }
     }
-    let progress_suffix = match (tool.bytes_processed, tool.total_bytes) {
-        (Some(done), Some(total)) => format!(" ({done}/{total} bytes)"),
-        (Some(done), None) => format!(" ({done} bytes)"),
-        _ => String::new(),
-    };
-    for msg in &tool.progress_messages {
-        body.add(msg);
-        body.append_to_last(&progress_suffix);
-    }
-    for text in tool.output_text.iter().chain(&tool.details_lines) {
-        body.add(text);
-    }
-    for art in &tool.artifacts {
-        body.add(&format!("artifact: {art}"));
+    for presented_line in &presented.body_lines {
+        body.add(&presented_line.text, presented_line.kind);
     }
     let hidden_count = body.total - body.shown.len();
 
-    let presented = presenters.present(tool, theme);
-    for body_line in &body.shown {
-        let line_style = if body_line.starts_with('+') {
-            Style::default()
-                .fg(theme.tool_diff_added.to_ratatui())
-                .bg(bg)
-        } else if body_line.starts_with('-') {
-            Style::default()
-                .fg(theme.tool_diff_removed.to_ratatui())
-                .bg(bg)
-        } else if body_line.starts_with("@@") {
-            Style::default().fg(theme.border_accent.to_ratatui()).bg(bg)
-        } else {
-            let fg = presented
-                .body_lines
-                .iter()
-                .find(|row| row.text == *body_line)
-                .map_or(theme.tool_output, |row| match row.kind {
-                    ToolLineKind::Added => theme.tool_diff_added,
-                    ToolLineKind::Removed => theme.tool_diff_removed,
-                    ToolLineKind::HunkHeader | ToolLineKind::Path => theme.border_accent,
-                    ToolLineKind::Accent => theme.accent,
-                    ToolLineKind::Success => theme.success,
-                    ToolLineKind::Warning => theme.warning,
-                    ToolLineKind::Error => theme.error,
-                    ToolLineKind::Dim => theme.dim,
-                    ToolLineKind::Normal | ToolLineKind::Code => theme.tool_output,
-                });
-            Style::default().fg(fg.to_ratatui()).bg(bg)
+    for (body_line, kind) in &body.shown {
+        let fg = match kind {
+            ToolLineKind::Added => theme.tool_diff_added,
+            ToolLineKind::Removed => theme.tool_diff_removed,
+            ToolLineKind::HunkHeader | ToolLineKind::Path => theme.border_accent,
+            ToolLineKind::Accent => theme.accent,
+            ToolLineKind::Success => theme.success,
+            ToolLineKind::Warning => theme.warning,
+            ToolLineKind::Error => theme.error,
+            ToolLineKind::Dim => theme.dim,
+            ToolLineKind::Normal | ToolLineKind::Code => theme.tool_output,
         };
+        let line_style = Style::default().fg(fg.to_ratatui()).bg(bg);
 
         let clipped = clip_to_cols(body_line, inner);
         let cw = display_width(&clipped);
@@ -311,26 +329,17 @@ pub(super) fn render_tool_card(
 
 /// The rows of the card body, of which at most `limit` are kept.
 struct BodyRows {
-    shown: Vec<String>,
+    shown: Vec<(String, ToolLineKind)>,
     total: usize,
     limit: usize,
 }
 
 impl BodyRows {
-    fn add(&mut self, text: &str) {
+    fn add(&mut self, text: &str, kind: ToolLineKind) {
         for line in text.split('\n') {
             self.total += 1;
             if self.shown.len() < self.limit {
-                self.shown.push(expand_tabs(line).into_owned());
-            }
-        }
-    }
-
-    /// Add `suffix` to the row that was added last, if it is shown.
-    fn append_to_last(&mut self, suffix: &str) {
-        if self.shown.len() == self.total {
-            if let Some(last) = self.shown.last_mut() {
-                last.push_str(suffix);
+                self.shown.push((expand_tabs(line).into_owned(), kind));
             }
         }
     }

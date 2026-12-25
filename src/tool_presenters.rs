@@ -14,7 +14,11 @@ pub use self::{
     builtin::{BUILTIN_TOOL_PRESENTER_NAMES, builtin_presenter_count},
     read_group::{ReadGroupCollapse, TranscriptGroupItem, collapse_consecutive_reads},
 };
-use crate::{app::ToolExecutionView, theme::OmsTheme};
+use crate::{
+    app::ToolExecutionView,
+    theme::OmsTheme,
+    tsp::{sanitize_single_line, sanitize_terminal_text},
+};
 
 /// Semantic category for visual accenting of a tool presenter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -189,11 +193,21 @@ impl ToolPresenterRegistry {
         prefix_target.and_then(|key| self.presenters.get(key).copied())
     }
 
-    /// Present `tool` using the best matching presenter, falling back to the generic presenter.
+    /// Present `tool` using the best matching presenter, falling back to the generic presenter,
+    /// and enforce `R16` escape sanitization across every returned string field.
     pub fn present(&self, tool: &ToolExecutionView, theme: &OmsTheme) -> PresentedToolCard {
         let func = self
             .lookup(&tool.tool_name)
             .unwrap_or(builtin::present_generic);
-        func(tool, theme)
+        let mut card = func(tool, theme);
+        card.subtitle = sanitize_single_line(&card.subtitle);
+        for badge in &mut card.summary_badges {
+            *badge = sanitize_single_line(badge);
+        }
+        card.summary_badges.retain(|badge| !badge.is_empty());
+        for line in &mut card.body_lines {
+            line.text = sanitize_terminal_text(&line.text).replace(['\r', '\n'], " ");
+        }
+        card
     }
 }

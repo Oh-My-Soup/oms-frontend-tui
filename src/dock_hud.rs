@@ -437,23 +437,41 @@ impl Default for DockHud {
 }
 
 impl DockHud {
-    /// Register or update a [`CustomWidgetSlot`], keeping bounded slot count (`CS-37`).
+    /// Register or update a [`CustomWidgetSlot`], sanitizing all text fields (`R16`) and
+    /// keeping bounded slot and line counts (`CS-37`).
     pub fn upsert_custom_slot(&mut self, slot: CustomWidgetSlot) -> bool {
-        let slot_id = slot.slot_id.clone();
+        let clean = CustomWidgetSlot {
+            slot_id: sanitize_single_line(&slot.slot_id),
+            title: sanitize_single_line(&slot.title),
+            lines: slot
+                .lines
+                .into_iter()
+                .take(MAX_CUSTOM_WIDGET_LINES)
+                .map(|line| sanitize_single_line(&line))
+                .collect(),
+            priority: slot.priority,
+            visible: slot.visible,
+        };
+        if clean.slot_id.is_empty() {
+            return false;
+        }
+        let slot_id = clean.slot_id.clone();
         if let Some(existing) = self
             .custom_slots
             .iter_mut()
             .find(|item| item.slot_id == slot_id)
         {
-            *existing = slot;
+            *existing = clean;
+            self.custom_slots
+                .sort_by_key(|item| std::cmp::Reverse(item.priority));
             return true;
         }
         if self.custom_slots.len() >= MAX_CUSTOM_WIDGET_SLOTS {
             return false;
         }
-        self.custom_slots.push(slot);
+        self.custom_slots.push(clean);
         self.custom_slots
-            .sort_by_key(|slot| std::cmp::Reverse(slot.priority));
+            .sort_by_key(|item| std::cmp::Reverse(item.priority));
         let kind = DockSlotKind::Custom(slot_id);
         if !self.slot_order.contains(&kind) {
             let insert_pos = self

@@ -170,18 +170,24 @@ fn render_custom_slot(
     }
     let term_bg = theme.terminal_bg.to_ratatui();
     let mut out = Vec::new();
-    if !slot.title.is_empty() {
+    let clean_title = sanitize_single_line(&slot.title);
+    if !clean_title.is_empty() {
         out.push(Line::from(Span::styled(
-            clip_to_cols(&format!("  {}", slot.title), width),
+            clip_to_cols(&format!("  {clean_title}"), width),
             Style::default()
                 .fg(theme.border_accent.to_ratatui())
                 .bg(term_bg)
                 .add_modifier(Modifier::BOLD),
         )));
     }
-    for row in slot.lines.iter().take(3) {
+    for row in slot
+        .lines
+        .iter()
+        .take(3.min(crate::dock_hud::MAX_CUSTOM_WIDGET_LINES))
+    {
+        let clean_row = sanitize_single_line(row);
         out.push(Line::from(Span::styled(
-            clip_to_cols(&format!("    {row}"), width),
+            clip_to_cols(&format!("    {clean_row}"), width),
             Style::default().fg(theme.muted.to_ratatui()).bg(term_bg),
         )));
     }

@@ -173,6 +173,9 @@ impl OmsTheme {
     }
 }
 
+/// Maximum allowed chained variable indirection depth in theme `vars` (`CS-37`).
+const MAX_THEME_VAR_DEPTH: usize = 64;
+
 fn resolve_vars_map(
     vars_obj: Option<&serde_json::Map<String, Value>>,
 ) -> Result<BTreeMap<String, RgbColor>, ThemeError> {
@@ -182,57 +185,68 @@ fn resolve_vars_map(
     let mut resolved = BTreeMap::new();
     let fallback = RgbColor::new(0xd4, 0xd4, 0xd4);
     for key in raw_vars.keys() {
-        let mut visiting = Vec::new();
-        let rgb = resolve_var_recursive(key, raw_vars, &mut resolved, &mut visiting, fallback)?;
+        let rgb = resolve_var_chain(key, raw_vars, &mut resolved, fallback)?;
         resolved.insert(key.clone(), rgb);
     }
     Ok(resolved)
 }
 
-fn resolve_var_recursive(
-    key: &str,
+fn resolve_var_chain(
+    start_key: &str,
     raw_vars: &serde_json::Map<String, Value>,
     resolved: &mut BTreeMap<String, RgbColor>,
-    visiting: &mut Vec<String>,
     fallback: RgbColor,
 ) -> Result<RgbColor, ThemeError> {
-    if let Some(&cached) = resolved.get(key) {
-        return Ok(cached);
-    }
-    if visiting.iter().any(|seen| seen == key) {
-        return Err(ThemeError::InvalidColor {
-            key: key.to_owned(),
-            value: "circular var reference".to_owned(),
-        });
-    }
-    let Some(val) = raw_vars.get(key) else {
-        return Err(ThemeError::InvalidColor {
-            key: key.to_owned(),
-            value: "missing var reference".to_owned(),
-        });
-    };
-    visiting.push(key.to_owned());
-    let result = match val {
-        Value::String(text) => {
-            let trimmed = text.trim();
-            if trimmed.is_empty() {
-                Ok(fallback)
-            } else if raw_vars.contains_key(trimmed) {
-                resolve_var_recursive(trimmed, raw_vars, resolved, visiting, fallback)
-            } else {
-                RgbColor::from_hex(trimmed).ok_or_else(|| ThemeError::InvalidColor {
-                    key: key.to_owned(),
-                    value: text.clone(),
-                })
-            }
+    let mut visiting: Vec<&str> = Vec::new();
+    let mut current = start_key;
+
+    let final_rgb = loop {
+        if let Some(&cached) = resolved.get(current) {
+            break cached;
         }
-        other => resolve_raw_color(key, other, resolved, fallback),
+        if visiting.contains(&current) {
+            return Err(ThemeError::InvalidColor {
+                key: current.to_owned(),
+                value: "circular var reference".to_owned(),
+            });
+        }
+        if visiting.len() >= MAX_THEME_VAR_DEPTH {
+            return Err(ThemeError::InvalidColor {
+                key: current.to_owned(),
+                value: format!("var reference depth exceeds {MAX_THEME_VAR_DEPTH}"),
+            });
+        }
+        let Some(val) = raw_vars.get(current) else {
+            return Err(ThemeError::InvalidColor {
+                key: current.to_owned(),
+                value: "missing var reference".to_owned(),
+            });
+        };
+        visiting.push(current);
+
+        match val {
+            Value::String(text) => {
+                let trimmed = text.trim();
+                if trimmed.is_empty() {
+                    break fallback;
+                }
+                if let Some((next_key, _)) = raw_vars.get_key_value(trimmed) {
+                    current = next_key.as_str();
+                } else {
+                    break RgbColor::from_hex(trimmed).ok_or_else(|| ThemeError::InvalidColor {
+                        key: current.to_owned(),
+                        value: text.clone(),
+                    })?;
+                }
+            }
+            other => break resolve_raw_color(current, other, resolved, fallback)?,
+        }
     };
-    let _ = visiting.pop();
-    if let Ok(rgb) = result {
-        resolved.insert(key.to_owned(), rgb);
+
+    for seen in visiting {
+        resolved.insert(seen.to_owned(), final_rgb);
     }
-    result
+    Ok(final_rgb)
 }
 
 fn resolve_raw_color(

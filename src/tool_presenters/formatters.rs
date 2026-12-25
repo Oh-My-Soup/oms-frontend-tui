@@ -69,7 +69,10 @@ pub(super) fn present_delete_file(tool: &ToolExecutionView, theme: &OmsTheme) ->
 pub(super) fn present_shell(tool: &ToolExecutionView, theme: &OmsTheme) -> PresentedToolCard {
     let mut badges = Vec::new();
     if let Some(exit) = detail_value(tool, &["exit_code", "exit", "status"]) {
-        badges.push(format!("exit {exit}"));
+        let clean = sanitize_single_line(exit);
+        if !clean.is_empty() {
+            badges.push(format!("exit {clean}"));
+        }
     }
     build_standard_card(
         "shell",
@@ -146,7 +149,10 @@ pub(super) fn present_web_search(tool: &ToolExecutionView, theme: &OmsTheme) -> 
 pub(super) fn present_fetch(tool: &ToolExecutionView, theme: &OmsTheme) -> PresentedToolCard {
     let mut badges = Vec::new();
     if let Some(code) = detail_value(tool, &["status", "http_status"]) {
-        badges.push(format!("HTTP {code}"));
+        let clean = sanitize_single_line(code);
+        if !clean.is_empty() {
+            badges.push(format!("HTTP {clean}"));
+        }
     }
     build_standard_card(
         "fetch",

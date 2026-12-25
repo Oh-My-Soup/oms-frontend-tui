@@ -182,7 +182,11 @@ impl StatusSegmentRegistry {
     }
 
     /// Replace the ordered segment list used by [`StatusBarPreset::Custom`].
-    pub fn set_custom_segments(&mut self, segments: Vec<StatusSegmentId>) {
+    ///
+    /// **Security Note (`R16`)**: [`StatusSegmentId::Approval`] is mandatory and is automatically
+    /// preserved if omitted by the caller so unattended/custom approval badges can never be hidden.
+    pub fn set_custom_segments(&mut self, mut segments: Vec<StatusSegmentId>) {
+        ensure_approval_segment(&mut segments);
         self.custom_segments = segments;
     }
 
@@ -241,11 +245,14 @@ impl StatusSegmentRegistry {
             ],
             StatusBarPreset::Custom => self.custom_segments.clone(),
         };
-        base.into_iter()
+        let mut active: Vec<StatusSegmentId> = base
+            .into_iter()
             .filter(|seg| {
                 *seg == StatusSegmentId::Approval || !self.disabled_segments.contains(seg)
             })
-            .collect()
+            .collect();
+        ensure_approval_segment(&mut active);
+        active
     }
 
     /// Render a single segment into styled spans and display width, returning `None` if empty/inactive.
@@ -396,17 +403,17 @@ impl StatusSegmentRegistry {
             }
             StatusSegmentId::TokensCost => {
                 let total_toks = meta.input_tokens.saturating_add(meta.output_tokens);
-                if total_toks == 0 && meta.session_cost_usd.is_none() {
+                let valid_cost = meta
+                    .session_cost_usd
+                    .filter(|val| val.is_finite() && *val >= 0.0);
+                if total_toks == 0 && valid_cost.is_none() {
                     return None;
                 }
                 let mut parts = Vec::new();
                 if total_toks > 0 {
                     parts.push(format!("{} tok", format_context_window(total_toks)));
                 }
-                if let Some(cost) = meta
-                    .session_cost_usd
-                    .filter(|val| val.is_finite() && *val >= 0.0)
-                {
+                if let Some(cost) = valid_cost {
                     parts.push(format!("${cost:.4}"));
                 }
                 let text = parts.join(" · ");
@@ -574,12 +581,27 @@ pub fn render_status_bar_with_preset(
         .fg(theme.status_line_sep.to_ratatui())
         .bg(bg);
 
+    let mut pieces: Vec<(StatusSegmentId, Vec<Span<'static>>, usize)> = Vec::new();
+    for seg_id in registry.segments_for_preset(preset) {
+        if let Some((seg_spans, piece_width)) = registry.render_segment(seg_id, theme, input, meta)
+        {
+            if piece_width > 0 {
+                pieces.push((seg_id, seg_spans, piece_width));
+            }
+        }
+    }
+    let approval_pos = pieces
+        .iter()
+        .position(|(seg_id, _, _)| *seg_id == StatusSegmentId::Approval);
+    let approval_w = approval_pos.and_then(|idx| pieces.get(idx).map(|entry| entry.2));
+
     let mut spans = Vec::new();
     let mut used = 0usize;
 
     if attachment == StatusAttachment::TopBand && !sym.powerline_cap_left.is_empty() {
         let cap_w = UnicodeWidthStr::width(sym.powerline_cap_left);
-        if cap_w < max_width {
+        let leaves_room_for_approval = approval_w.is_none_or(|req| cap_w + req <= max_width);
+        if cap_w < max_width && leaves_room_for_approval {
             spans.push(Span::styled(
                 sym.powerline_cap_left.to_owned(),
                 Style::default().fg(bg).bg(term_bg),
@@ -599,53 +621,67 @@ pub fn render_status_bar_with_preset(
     } else {
         0
     };
-    let left_budget = max_width.saturating_sub(used + triangle_w + min_gauge);
-
-    if left_budget >= 4 {
-        let mut left_spans = vec![Span::styled(" ".to_owned(), pad_style)];
-        let mut left_w = 1usize;
-        let mut placed_any = false;
-
-        for seg_id in registry.segments_for_preset(preset) {
-            let Some((seg_spans, piece_width)) =
-                registry.render_segment(seg_id, theme, input, meta)
-            else {
-                continue;
-            };
-            let need_sep = placed_any && seg_id != StatusSegmentId::Approval;
-            let extra = if need_sep {
-                sep_w
+    let mut left_budget = max_width.saturating_sub(used + triangle_w + min_gauge);
+    // R16 safety guarantee: an active Approval badge must never be hidden or clipped when the
+    // bar itself has room for it — gauge and trailing chrome yield to the badge first.
+    if let Some(req_approval_w) = approval_w {
+        if left_budget < req_approval_w {
+            let without_gauge = max_width.saturating_sub(used + triangle_w);
+            left_budget = if without_gauge >= req_approval_w {
+                without_gauge
             } else {
-                usize::from(placed_any)
+                max_width.saturating_sub(used)
             };
-            if left_w + extra + piece_width + 1 > left_budget {
-                if seg_id == StatusSegmentId::Approval {
-                    let text: String = seg_spans.iter().map(|sp| sp.content.as_ref()).collect();
-                    let clipped = clip_to_cols(&text, left_budget.saturating_sub(left_w + 1));
-                    let cw = display_width(&clipped);
-                    if cw > 0 {
-                        let style = seg_spans.first().map_or(pad_style, |sp| sp.style);
-                        left_spans.push(Span::styled(clipped, style));
-                        left_w += cw;
+        }
+    }
+
+    if let Some(appr_idx) = approval_pos {
+        let appr_piece = pieces.get(appr_idx);
+        if let Some((_, appr_spans, req_w)) = appr_piece {
+            if *req_w + 2 > left_budget {
+                // Only room for the Approval badge itself (clipped only if max_width < badge width).
+                let avail = max_width.saturating_sub(used);
+                let text: String = appr_spans.iter().map(|sp| sp.content.as_ref()).collect();
+                let clipped = clip_to_cols(&text, avail);
+                let clipped_w = display_width(&clipped);
+                if clipped_w > 0 {
+                    let badge_style = appr_spans.first().map_or(pad_style, |sp| sp.style);
+                    spans.push(Span::styled(clipped, badge_style));
+                    used += clipped_w;
+                }
+            } else {
+                // Reserve Approval first, then greedily include other segments in preset order
+                // only when they fit alongside the guaranteed unclipped Approval badge.
+                let mut chosen = vec![appr_idx];
+                for idx in 0..pieces.len() {
+                    if idx == appr_idx {
+                        continue;
+                    }
+                    let mut trial = chosen.clone();
+                    let insert_at = trial.partition_point(|&existing| existing < idx);
+                    trial.insert(insert_at, idx);
+                    if left_group_width(&pieces, &trial, sep_w) <= left_budget {
+                        chosen = trial;
                     }
                 }
-                continue;
+                let (left_spans, left_w) =
+                    assemble_left_group(&pieces, &chosen, pad_style, &sep_str, sep_w, sep_style);
+                spans.extend(left_spans);
+                used += left_w;
             }
-            if need_sep {
-                left_spans.push(Span::styled(sep_str.clone(), sep_style));
-                left_w += sep_w;
-            } else if placed_any {
-                left_spans.push(Span::styled(" ".to_owned(), pad_style));
-                left_w += 1;
-            }
-            left_spans.extend(seg_spans);
-            left_w += piece_width;
-            placed_any = true;
         }
-
-        if placed_any {
-            left_spans.push(Span::styled(" ".to_owned(), pad_style));
-            left_w += 1;
+    } else if left_budget >= 4 && !pieces.is_empty() {
+        let mut chosen = Vec::new();
+        for idx in 0..pieces.len() {
+            let mut trial = chosen.clone();
+            trial.push(idx);
+            if left_group_width(&pieces, &trial, sep_w) <= left_budget {
+                chosen = trial;
+            }
+        }
+        if !chosen.is_empty() {
+            let (left_spans, left_w) =
+                assemble_left_group(&pieces, &chosen, pad_style, &sep_str, sep_w, sep_style);
             spans.extend(left_spans);
             used += left_w;
         }
@@ -672,4 +708,68 @@ pub fn render_status_bar_with_preset(
     }
 
     RenderedStatus { spans, width: used }
+}
+
+fn ensure_approval_segment(segments: &mut Vec<StatusSegmentId>) {
+    if segments.contains(&StatusSegmentId::Approval) {
+        return;
+    }
+    let insert_pos = usize::from(segments.first() == Some(&StatusSegmentId::Brand));
+    segments.insert(insert_pos, StatusSegmentId::Approval);
+}
+
+fn left_group_width(
+    pieces: &[(StatusSegmentId, Vec<Span<'static>>, usize)],
+    chosen: &[usize],
+    sep_w: usize,
+) -> usize {
+    if chosen.is_empty() {
+        return 0;
+    }
+    let mut total = 2usize; // outer leading + trailing pad spaces
+    for (pos, &idx) in chosen.iter().enumerate() {
+        let Some((seg_id, _, piece_width)) = pieces.get(idx) else {
+            continue;
+        };
+        if pos > 0 {
+            total += if *seg_id == StatusSegmentId::Approval {
+                1
+            } else {
+                sep_w
+            };
+        }
+        total += *piece_width;
+    }
+    total
+}
+
+fn assemble_left_group(
+    pieces: &[(StatusSegmentId, Vec<Span<'static>>, usize)],
+    chosen: &[usize],
+    pad_style: Style,
+    sep_str: &str,
+    sep_w: usize,
+    sep_style: Style,
+) -> (Vec<Span<'static>>, usize) {
+    let mut left_spans = vec![Span::styled(" ".to_owned(), pad_style)];
+    let mut left_w = 1usize;
+    for (pos, &idx) in chosen.iter().enumerate() {
+        let Some((seg_id, seg_spans, piece_width)) = pieces.get(idx) else {
+            continue;
+        };
+        if pos > 0 {
+            if *seg_id == StatusSegmentId::Approval {
+                left_spans.push(Span::styled(" ".to_owned(), pad_style));
+                left_w += 1;
+            } else {
+                left_spans.push(Span::styled(sep_str.to_owned(), sep_style));
+                left_w += sep_w;
+            }
+        }
+        left_spans.extend(seg_spans.iter().cloned());
+        left_w += *piece_width;
+    }
+    left_spans.push(Span::styled(" ".to_owned(), pad_style));
+    left_w += 1;
+    (left_spans, left_w)
 }

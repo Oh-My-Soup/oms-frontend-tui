@@ -58,11 +58,13 @@ pub(super) fn render_settings_panel<'state>(
             index == selected,
         ));
     }
-    if body.is_empty() {
-        body.push(Row::text(
-            "No setting matches the filter.",
-            style(theme, theme.muted),
-        ));
+    if visible.is_empty() {
+        let empty_message = if panel.filter().is_empty() {
+            "No settings in this tab."
+        } else {
+            "No setting matches the filter."
+        };
+        body.push(Row::text(empty_message, style(theme, theme.muted)));
     }
 
     let current = visible.get(selected).copied();

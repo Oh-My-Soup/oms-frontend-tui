@@ -509,20 +509,26 @@ pub(super) fn render_btw_panel_overlay(
         BtwStatus::Error => format!("{} error", sym.status_error),
     };
 
+    let left_cap = format!("{}{}", box_g.top_left, box_g.horizontal);
+    let right_cap = format!("{}{}", box_g.horizontal, box_g.top_right);
+    let caps_w = display_width(&left_cap) + display_width(&right_cap);
+    let avail = width.saturating_sub(caps_w);
+    let badge_raw = format!(" {status_badge} ");
+    let badge_text = clip_to_cols(&badge_raw, avail);
+    let badge_w = display_width(&badge_text);
     let head_title = format!(" /btw {} ", btw.question());
-    let head_clipped = clip_to_cols(&head_title, width.saturating_sub(18));
-    let badge_text = format!(" {status_badge} ");
-    let fill =
-        width.saturating_sub(4 + display_width(&head_clipped) + display_width(&badge_text) + 2);
+    let head_clipped = clip_to_cols(&head_title, avail.saturating_sub(badge_w));
+    let head_w = display_width(&head_clipped);
+    let fill = avail.saturating_sub(head_w + badge_w);
     let mut lines = vec![Line::from(vec![
-        Span::styled(format!("{}{}", box_g.top_left, box_g.horizontal), border),
+        Span::styled(left_cap, border),
         Span::styled(
             head_clipped,
             style(theme, theme.btw_mode).add_modifier(Modifier::BOLD),
         ),
         Span::styled(box_g.horizontal.repeat(fill), border),
         Span::styled(badge_text, style(theme, theme.muted)),
-        Span::styled(format!("{}{}", box_g.horizontal, box_g.top_right), border),
+        Span::styled(right_cap, border),
     ])];
 
     let body_budget = max_height.saturating_sub(3).max(1);
@@ -608,10 +614,13 @@ pub(super) fn render_setup_wizard_overlay(
         wizard.total_scenes(),
         wizard.scene().title()
     );
-    let clipped_title = clip_to_cols(&title, width.saturating_sub(6));
-    let top_fill = width.saturating_sub(3 + display_width(&clipped_title) + 1);
+    let left_cap = format!("{}{}", box_g.top_left, box_g.horizontal);
+    let caps_w = display_width(&left_cap) + display_width(box_g.top_right);
+    let avail = width.saturating_sub(caps_w);
+    let clipped_title = clip_to_cols(&title, avail);
+    let top_fill = avail.saturating_sub(display_width(&clipped_title));
     let mut lines = vec![Line::from(vec![
-        Span::styled(format!("{}{}", box_g.top_left, box_g.horizontal), border),
+        Span::styled(left_cap, border),
         Span::styled(
             clipped_title,
             style(theme, theme.accent).add_modifier(Modifier::BOLD),

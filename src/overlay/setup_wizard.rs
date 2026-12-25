@@ -167,12 +167,42 @@ impl fmt::Debug for SetupWizardResult {
     }
 }
 
-const PROVIDERS: [(&str, &str, &str); 5] = [
-    ("anthropic", "ANTHROPIC_API_KEY", "claude-sonnet-4-5"),
-    ("openai", "OPENAI_API_KEY", "gpt-5"),
-    ("gemini", "GEMINI_API_KEY", "gemini-2.5-pro"),
-    ("local-vllm", "VLLM_API_KEY", "Qwen3-32B-FP8"),
-    ("ollama", "OLLAMA_API_KEY", "qwen3:32b"),
+struct ProviderPreset {
+    id: &'static str,
+    auth_env_var: &'static str,
+    models: &'static [&'static str],
+}
+
+const PROVIDERS: [ProviderPreset; 5] = [
+    ProviderPreset {
+        id: "anthropic",
+        auth_env_var: "ANTHROPIC_API_KEY",
+        models: &["claude-sonnet-4-5", "claude-opus-4-1", "claude-haiku-3-5"],
+    },
+    ProviderPreset {
+        id: "openai",
+        auth_env_var: "OPENAI_API_KEY",
+        models: &["gpt-5", "gpt-5-mini", "o3"],
+    },
+    ProviderPreset {
+        id: "gemini",
+        auth_env_var: "GEMINI_API_KEY",
+        models: &[
+            "gemini-2.5-pro",
+            "gemini-2.5-flash",
+            "gemini-2.5-flash-lite",
+        ],
+    },
+    ProviderPreset {
+        id: "local-vllm",
+        auth_env_var: "VLLM_API_KEY",
+        models: &["Qwen3-32B-FP8", "Qwen3-14B", "DeepSeek-R1-Distill-32B"],
+    },
+    ProviderPreset {
+        id: "ollama",
+        auth_env_var: "OLLAMA_API_KEY",
+        models: &["qwen3:32b", "qwen3:14b", "llama3.3:70b"],
+    },
 ];
 
 const EFFORTS: [ThinkingEffort; 7] = [
@@ -210,6 +240,7 @@ pub struct SetupWizardState {
     scene: SetupWizardScene,
     provider_idx: usize,
     auth_idx: usize,
+    model_idx: usize,
     model_id: String,
     effort_idx: usize,
     tool_pack_idx: usize,
@@ -234,7 +265,13 @@ impl SetupWizardState {
             scene: SetupWizardScene::Welcome,
             provider_idx: 0,
             auth_idx: 0,
-            model_id: PROVIDERS[0].2.to_owned(),
+            model_idx: 0,
+            model_id: PROVIDERS[0]
+                .models
+                .first()
+                .copied()
+                .unwrap_or("claude-sonnet-4-5")
+                .to_owned(),
             effort_idx: 4,    // High
             tool_pack_idx: 0, // standard
             module_flags: [true, false, true, false],
@@ -319,7 +356,11 @@ impl SetupWizardState {
             SetupWizardScene::ProviderAuth => match self.focused_row {
                 0 => {
                     self.provider_idx = step_index(self.provider_idx, PROVIDERS.len(), forward);
-                    if let Some((_, _, default_model)) = PROVIDERS.get(self.provider_idx) {
+                    self.model_idx = 0;
+                    if let Some(default_model) = PROVIDERS
+                        .get(self.provider_idx)
+                        .and_then(|preset| preset.models.first())
+                    {
                         (*default_model).clone_into(&mut self.model_id);
                     }
                     if self.selected_provider() == "local-vllm"
@@ -334,9 +375,15 @@ impl SetupWizardState {
             },
             SetupWizardScene::ModelEffort => match self.focused_row {
                 0 => {
-                    self.provider_idx = step_index(self.provider_idx, PROVIDERS.len(), forward);
-                    if let Some((_, _, default_model)) = PROVIDERS.get(self.provider_idx) {
-                        (*default_model).clone_into(&mut self.model_id);
+                    if let Some(models) =
+                        PROVIDERS.get(self.provider_idx).map(|preset| preset.models)
+                    {
+                        if !models.is_empty() {
+                            self.model_idx = step_index(self.model_idx, models.len(), forward);
+                            if let Some(&next_model) = models.get(self.model_idx) {
+                                next_model.clone_into(&mut self.model_id);
+                            }
+                        }
                     }
                 }
                 _ => {
@@ -372,6 +419,12 @@ impl SetupWizardState {
     pub fn set_model_id(&mut self, model_id: impl AsRef<str>) {
         let clean = sanitize_single_line(model_id.as_ref());
         if !clean.is_empty() {
+            if let Some(pos) = PROVIDERS
+                .get(self.provider_idx)
+                .and_then(|preset| preset.models.iter().position(|&entry| entry == clean))
+            {
+                self.model_idx = pos;
+            }
             self.model_id = clean;
         }
     }
@@ -379,13 +432,13 @@ impl SetupWizardState {
     pub fn selected_provider(&self) -> &'static str {
         PROVIDERS
             .get(self.provider_idx)
-            .map_or("anthropic", |entry| entry.0)
+            .map_or("anthropic", |entry| entry.id)
     }
 
     pub fn selected_auth_env_var(&self) -> &'static str {
         PROVIDERS
             .get(self.provider_idx)
-            .map_or("ANTHROPIC_API_KEY", |entry| entry.1)
+            .map_or("ANTHROPIC_API_KEY", |entry| entry.auth_env_var)
     }
 
     pub fn selected_auth_method(&self) -> SetupAuthMethod {
