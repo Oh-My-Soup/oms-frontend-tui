@@ -10,6 +10,7 @@ mod symbols;
 
 use serde::{Deserialize, Serialize};
 
+pub(crate) use self::catalog::terminal_is_light_from_env;
 pub use self::{
     catalog::{
         AutoThemeSelector, BUILTIN_THEME_COUNT, BUILTIN_THEME_NAMES, ThemeAppearance,

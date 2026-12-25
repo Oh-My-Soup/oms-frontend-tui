@@ -106,7 +106,7 @@ pub(super) fn render_visible_transcript(
         }
     }
     let active_search_query = match state.overlay() {
-        Some(Overlay::TranscriptSearch(search)) if !search.active_query().trim().is_empty() => {
+        Some(Overlay::TranscriptSearch(search)) if !search.active_query().is_empty() => {
             Some(search.active_query().to_owned())
         }
         _ => None,
@@ -121,7 +121,7 @@ pub(super) fn render_visible_transcript(
 }
 
 fn highlight_search_line(line: Line<'static>, query: &str, theme: &OmsTheme) -> Line<'static> {
-    let needle = query.to_ascii_lowercase();
+    let needle = query.trim().to_ascii_lowercase();
     if needle.is_empty() {
         return line;
     }

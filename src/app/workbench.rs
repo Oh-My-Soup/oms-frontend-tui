@@ -14,7 +14,8 @@ use crate::{
     settings::SettingsTab,
     status_presets::StatusSegmentMetadata,
     steering::{QueuedTurnMessage, SteeringKind},
-    theme::{OmsTheme, ThemeError, load_theme_by_name},
+    theme::{AutoThemeSelector, OmsTheme, ThemeError, load_custom_theme_from_dir},
+    tsp::sanitize_single_line,
 };
 
 impl TuiAppState {
@@ -165,24 +166,45 @@ impl TuiAppState {
         self.chrome.model_label.clone_from(&result.model_id);
         self.chrome.thinking_effort = result.thinking_effort;
         self.chrome.symbol_preset = result.symbol_preset;
-        if let Some(theme) = OmsTheme::builtin(&result.theme_name) {
-            self.chrome.theme_name = theme.name;
-            self.chrome.custom_theme = None;
-        }
+        let _ = self.apply_own_setting(crate::settings::SettingKey::Theme, &result.theme_name);
         self.set_vim_mode(result.keybinding_profile.vim_enabled());
     }
 
     /// Load and apply a built-in (103 themes) or custom (`~/.oms/themes/<name>.json`) theme.
+    ///
+    /// Explicit theme selection clears any active [`AutoThemeSelector`] and preserves custom JSON
+    /// palettes even when their internal `"name"` matches a built-in name or alias.
     pub fn apply_theme_by_name(
         &mut self,
         name: &str,
         custom_dir: Option<&Path>,
     ) -> Result<(), ThemeError> {
-        let theme = load_theme_by_name(name, custom_dir)?;
-        let is_builtin = OmsTheme::builtin(&theme.name).is_some();
-        self.chrome.theme_name.clone_from(&theme.name);
-        self.chrome.custom_theme = (!is_builtin).then_some(theme);
+        if let Some(builtin) = OmsTheme::builtin(name) {
+            self.chrome.theme_name = builtin.name;
+            self.chrome.custom_theme = None;
+            self.chrome.auto_theme = None;
+            return Ok(());
+        }
+        let Some(dir) = custom_dir else {
+            return Err(ThemeError::NotFound(sanitize_single_line(name)));
+        };
+        let custom = load_custom_theme_from_dir(dir, name)?;
+        self.chrome.theme_name.clone_from(&custom.name);
+        self.chrome.custom_theme = Some(custom);
+        self.chrome.auto_theme = None;
         Ok(())
+    }
+
+    /// Configure and immediately materialize an [`AutoThemeSelector`] off the render loop.
+    pub fn apply_auto_theme(&mut self, selector: AutoThemeSelector, terminal_is_light: bool) {
+        self.chrome.apply_auto_theme(selector, terminal_is_light);
+    }
+
+    /// Re-resolve the active [`AutoThemeSelector`], if configured, against cached terminal
+    /// background polarity.
+    pub fn refresh_auto_theme(&mut self) {
+        self.chrome
+            .resolve_auto_theme(crate::theme::terminal_is_light_from_env());
     }
 
     /// Build live [`StatusSegmentMetadata`] combining explicit metadata, Vim mode, HUD counts,

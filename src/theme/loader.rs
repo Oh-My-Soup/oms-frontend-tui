@@ -9,6 +9,7 @@ use std::{
 };
 
 use super::{BUILTIN_THEME_NAMES, OmsTheme, ThemeError};
+use crate::tsp::{is_unicode_bidi_control, sanitize_single_line};
 
 /// Maximum custom theme JSON file size accepted before failing closed (`CS-37`).
 pub const MAX_THEME_JSON_BYTES: usize = 256 * 1024;
@@ -36,16 +37,18 @@ fn validate_theme_name(name: &str) -> Result<&str, ThemeError> {
         || trimmed.contains(':')
         || trimmed.contains('\0')
         || trimmed.contains("..")
-        || trimmed.chars().any(char::is_control)
+        || trimmed
+            .chars()
+            .any(|ch| ch.is_control() || is_unicode_bidi_control(ch))
     {
-        return Err(ThemeError::InvalidName(name.to_owned()));
+        return Err(ThemeError::InvalidName(sanitize_single_line(name)));
     }
     let mut components = Path::new(trimmed).components();
     if !matches!(
         (components.next(), components.next()),
         (Some(Component::Normal(_)), None)
     ) {
-        return Err(ThemeError::InvalidName(name.to_owned()));
+        return Err(ThemeError::InvalidName(sanitize_single_line(name)));
     }
     Ok(trimmed)
 }
@@ -126,7 +129,7 @@ pub fn load_theme_by_name(name: &str, custom_dir: Option<&Path>) -> Result<OmsTh
         return Ok(builtin);
     }
     let Some(dir) = custom_dir else {
-        return Err(ThemeError::NotFound(name.to_owned()));
+        return Err(ThemeError::NotFound(sanitize_single_line(name)));
     };
     load_custom_theme_from_dir(dir, name)
 }

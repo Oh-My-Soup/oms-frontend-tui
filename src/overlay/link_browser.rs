@@ -2,7 +2,10 @@
 //! links from the transcript (`LinkBrowserOverlay`).
 
 use super::{SelectionStep, filter::FilterInput};
-use crate::{app::TranscriptEntry, tsp::sanitize_single_line};
+use crate::{
+    app::TranscriptEntry,
+    tsp::{is_unicode_bidi_control, sanitize_single_line},
+};
 
 /// Maximum links indexed by [`LinkBrowserOverlay`] (`CS-37`).
 pub const MAX_LINK_BROWSER_ITEMS: usize = 256;
@@ -176,7 +179,10 @@ fn is_safe_link_url(url: &str) -> bool {
     if url.is_empty() || url.len() > 2_048 {
         return false;
     }
-    if url.chars().any(|ch| ch.is_control() || ch.is_whitespace()) {
+    if url
+        .chars()
+        .any(|ch| ch.is_control() || ch.is_whitespace() || is_unicode_bidi_control(ch))
+    {
         return false;
     }
     let Some((scheme, rest)) = url.split_once("://") else {

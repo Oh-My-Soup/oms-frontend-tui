@@ -116,7 +116,7 @@ impl TranscriptSearchOverlay {
     }
 
     pub fn visible(&self) -> Vec<&TranscriptSearchHit> {
-        let query = self.filter.text();
+        let query = self.filter.text().trim();
         if query.is_empty() {
             return self.entries.iter().collect();
         }
@@ -200,7 +200,7 @@ impl TranscriptSearchOverlay {
 
     /// Compact counter label (`"2/7"`, `"No matches"`, or `""` when query is empty).
     pub fn match_counter_label(&self) -> String {
-        if self.filter.is_empty() {
+        if self.active_query().is_empty() {
             return String::new();
         }
         if self.matches.is_empty() {
@@ -210,9 +210,9 @@ impl TranscriptSearchOverlay {
         }
     }
 
-    /// Active lowercase query string used for inline transcript highlight painting.
+    /// Active trimmed query string used for inline transcript highlight painting.
     pub fn active_query(&self) -> &str {
-        self.filter.text()
+        self.filter.text().trim()
     }
 
     fn sync_selected_from_active_match(&mut self) {
@@ -240,7 +240,7 @@ impl TranscriptSearchOverlay {
             return;
         }
         // Index in chronological transcript order (entries are stored newest-first).
-        for hit in self.entries.iter().rev() {
+        'entries: for hit in self.entries.iter().rev() {
             let haystack = hit.searchable_text.to_ascii_lowercase();
             let mut offset = 0usize;
             while let Some(found) = haystack.get(offset..).and_then(|rest| rest.find(&needle)) {
@@ -252,7 +252,7 @@ impl TranscriptSearchOverlay {
                     byte_end: end,
                 });
                 if self.matches.len() >= MAX_TRANSCRIPT_SEARCH_MATCHES {
-                    return;
+                    break 'entries;
                 }
                 offset = end.max(start.saturating_add(1));
             }

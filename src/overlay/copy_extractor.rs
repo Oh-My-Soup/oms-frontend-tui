@@ -236,7 +236,9 @@ fn extract_fenced_blocks(text: &str, entry_index: usize, out: &mut Vec<Extracted
                 lang.clear();
             } else {
                 in_fence = true;
-                rest.split_whitespace()
+                let sanitized_rest = sanitize_single_line(rest);
+                sanitized_rest
+                    .split_whitespace()
                     .next()
                     .unwrap_or("")
                     .clone_into(&mut lang);

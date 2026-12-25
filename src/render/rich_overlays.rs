@@ -21,6 +21,7 @@ use crate::{
     status_bar::format_context_window,
     text_layout::{clip_to_cols, display_width, wrap_soft_words},
     theme::{OmsTheme, SymbolPreset},
+    tsp::sanitize_single_line,
 };
 
 pub(super) fn render_hotkeys_overlay<'state>(
@@ -382,6 +383,8 @@ pub(super) fn render_copy_extractor_overlay<'state>(
         let lang = item
             .language
             .as_deref()
+            .map(sanitize_single_line)
+            .filter(|language| !language.is_empty())
             .map_or_else(String::new, |language| format!(":{language}"));
         body.push(Row {
             left: vec![

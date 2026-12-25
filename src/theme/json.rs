@@ -40,11 +40,14 @@ impl OmsTheme {
             .as_object()
             .ok_or_else(|| ThemeError::Json("root value must be a JSON object".to_owned()))?;
 
-        let name = obj
+        let raw_name = obj
             .get("name")
             .and_then(Value::as_str)
-            .ok_or_else(|| ThemeError::MissingField("name".to_owned()))?
-            .to_owned();
+            .ok_or_else(|| ThemeError::MissingField("name".to_owned()))?;
+        let name = crate::tsp::sanitize_single_line(raw_name);
+        if name.is_empty() {
+            return Err(ThemeError::InvalidName(String::new()));
+        }
 
         let vars = resolve_vars_map(obj.get("vars").and_then(Value::as_object))?;
 

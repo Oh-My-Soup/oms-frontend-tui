@@ -638,12 +638,12 @@ impl SettingsSnapshot {
             .filter_map(|key| {
                 if key.is_core_own_setting() {
                     if let Some(value) = key.own_value(chrome) {
-                        return Some(SettingRow::editable(key, value));
+                        return Some(SettingRow::editable(key, sanitize_single_line(value)));
                     }
                 }
                 let host_row = self.rows.iter().find(|row| row.key == key).cloned()?;
                 if let Some(value) = key.own_value(chrome) {
-                    return Some(SettingRow::editable(key, value));
+                    return Some(SettingRow::editable(key, sanitize_single_line(value)));
                 }
                 Some(host_row)
             })
@@ -658,7 +658,7 @@ impl SettingsSnapshot {
             .into_iter()
             .filter_map(|key| {
                 if let Some(value) = key.own_value(chrome) {
-                    return Some(SettingRow::editable(key, value));
+                    return Some(SettingRow::editable(key, sanitize_single_line(value)));
                 }
                 self.rows.iter().find(|row| row.key == key).cloned()
             })

@@ -41,6 +41,7 @@ use crate::{
         write_osc8_hyperlinks,
     },
     settings::SettingKey,
+    steering::SteeringQueue,
     terminal_caps::ViewportMode,
     theme::OmsTheme,
     tsp::sanitize_terminal_text,
@@ -105,6 +106,7 @@ pub struct InteractiveTuiSession {
 /// What a key can change before it turns out that its request cannot be delivered.
 struct BeforeKey {
     composer: ComposerEditor,
+    steering_queue: SteeringQueue,
     transcript_len: usize,
     scroll_offset: usize,
     overlay: Option<Overlay>,
@@ -358,9 +360,22 @@ impl InteractiveTuiSession {
             || self
                 .state
                 .keybindings
-                .matches(KeyActionId::AppInterrupt, key);
+                .matches(KeyActionId::AppInterrupt, key)
+            || self
+                .state
+                .keybindings
+                .matches(KeyActionId::AppMessageSteer, key)
+            || self
+                .state
+                .keybindings
+                .matches(KeyActionId::AppMessageFollowUp, key)
+            || self
+                .state
+                .keybindings
+                .matches(KeyActionId::AppMessageDequeue, key);
         let before = may_submit.then(|| BeforeKey {
             composer: self.state.composer.clone(),
+            steering_queue: self.state.steering_queue.clone(),
             transcript_len: self.state.transcript.len(),
             scroll_offset: self.state.scroll_offset,
             overlay: self.state.overlay().cloned(),
@@ -581,6 +596,9 @@ impl InteractiveTuiSession {
                 | TuiAction::SubmitInlineEval { .. }
                 | TuiAction::SubmitYieldQueue { .. }
                 | TuiAction::SubmitContinue
+                | TuiAction::SubmitSteering { .. }
+                | TuiAction::EnqueueFollowUp { .. }
+                | TuiAction::DequeueToComposer { .. }
         );
         match tx.try_send(WorkerRequest::Action(action)) {
             Ok(()) => {}
@@ -595,6 +613,9 @@ impl InteractiveTuiSession {
                 );
             }
             Err(TrySendError::Closed(_)) => {
+                if is_submission {
+                    self.undo_key(before);
+                }
                 self.state.push_notice(
                     NoticeLevel::Warning,
                     "WORKER_CLOSED",
@@ -608,6 +629,7 @@ impl InteractiveTuiSession {
     fn undo_key(&mut self, before: Option<BeforeKey>) {
         if let Some(before) = before {
             self.state.composer = before.composer;
+            self.state.steering_queue = before.steering_queue;
             self.state.truncate_transcript(before.transcript_len);
             self.state.scroll_offset = before.scroll_offset;
             self.state.restore_overlay(before.overlay);

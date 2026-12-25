@@ -48,7 +48,7 @@ use crate::{
     terminal_caps::{TerminalCapabilities, ViewportMode},
     theme::{AutoThemeSelector, OmsTheme, SymbolPreset, ThinkingEffort},
     tool_presenters::ToolPresenterRegistry,
-    tsp::sanitize_terminal_text,
+    tsp::{sanitize_single_line, sanitize_terminal_text},
 };
 
 /// What an inline notice in the transcript tells.
@@ -301,17 +301,43 @@ impl Default for UiChromeConfig {
 }
 
 impl UiChromeConfig {
-    /// Resolve the active [`OmsTheme`] including auto light/dark selection, custom JSON theme,
-    /// and symbol preset override.
+    /// Materialize `self.auto_theme` once against `terminal_is_light` and `self.custom_themes_dir`
+    /// into `self.theme_name` and `self.custom_theme` so 60 FPS frame draws never perform env or
+    /// filesystem I/O.
+    pub fn resolve_auto_theme(&mut self, terminal_is_light: bool) {
+        let Some(auto) = self.auto_theme.as_ref() else {
+            return;
+        };
+        let chosen = auto.selected_theme_name(terminal_is_light);
+        let env_matches = auto.appearance != crate::theme::ThemeAppearance::Auto
+            || terminal_is_light == crate::theme::terminal_is_light_from_env();
+        if let Some(builtin) = OmsTheme::builtin(chosen) {
+            self.theme_name.clone_from(&builtin.name);
+            self.custom_theme = (!env_matches).then_some(builtin);
+            return;
+        }
+        let resolved = auto.resolve(terminal_is_light, self.custom_themes_dir.as_deref());
+        self.theme_name.clone_from(&resolved.name);
+        self.custom_theme = Some(resolved);
+    }
+
+    /// Configure automatic light/dark selection and immediately materialize the resolved palette.
+    pub fn apply_auto_theme(&mut self, selector: AutoThemeSelector, terminal_is_light: bool) {
+        self.auto_theme = Some(selector);
+        self.resolve_auto_theme(terminal_is_light);
+    }
+
+    /// Resolve the active [`OmsTheme`] purely in memory (custom JSON theme, in-memory auto
+    /// built-in fallback, or explicit theme name) plus symbol preset override.
+    ///
+    /// Custom themes referenced by `auto_theme` are loaded once off the frame loop via
+    /// [`Self::resolve_auto_theme`], [`Self::apply_auto_theme`], [`TuiAppState::with_chrome`], or
+    /// [`crate::InteractiveTuiSession::new`].
     pub fn resolved_theme(&self) -> OmsTheme {
         let base = if let Some(custom) = &self.custom_theme {
             custom.clone()
         } else if let Some(auto) = &self.auto_theme {
-            let terminal_is_light = crate::theme::detect_light_background_from_colorfgbg(
-                std::env::var("COLORFGBG").ok().as_deref(),
-            )
-            .unwrap_or(false);
-            auto.resolve(terminal_is_light, self.custom_themes_dir.as_deref())
+            auto.resolve_builtin(crate::theme::terminal_is_light_from_env())
         } else {
             OmsTheme::by_name_or_dark(&self.theme_name)
         };
@@ -510,7 +536,10 @@ impl TuiAppState {
     }
 
     /// Construct a TUI application state with custom `oh-my-soup` [`UiChromeConfig`].
-    pub fn with_chrome(chrome: UiChromeConfig) -> Self {
+    pub fn with_chrome(mut chrome: UiChromeConfig) -> Self {
+        if chrome.auto_theme.is_some() && chrome.custom_theme.is_none() {
+            chrome.resolve_auto_theme(crate::theme::terminal_is_light_from_env());
+        }
         Self {
             chrome,
             layout_mode: TuiLayoutMode::OhMySoup,
@@ -664,7 +693,7 @@ impl TuiAppState {
             context_percent,
             model_label: self.chrome.model_label.clone(),
             thinking_effort: self.chrome.thinking_effort,
-            theme_name: self.chrome.theme_name.clone(),
+            theme_name: sanitize_single_line(&self.chrome.theme_name),
             composer_shape: self.chrome.composer_shape,
             expanded: self.chrome.expanded,
             available_models: self.available_model_names.clone(),

@@ -334,8 +334,11 @@ impl VimComposerState {
         }
 
         if key.code == KeyCode::Esc {
-            self.reset_pending();
-            return VimDispatchResult::Consumed(VimCommandAction::None);
+            if !ctrl && !alt && self.has_pending() {
+                self.reset_pending();
+                return VimDispatchResult::Consumed(VimCommandAction::None);
+            }
+            return VimDispatchResult::PassThrough;
         }
 
         if key.code == KeyCode::Enter && key.modifiers.is_empty() {
@@ -909,6 +912,13 @@ impl VimComposerState {
                     .min(MAX_VIM_COUNT),
             ),
         }
+    }
+
+    const fn has_pending(&self) -> bool {
+        self.count.is_some()
+            || self.operator_count.is_some()
+            || self.pending_operator.is_some()
+            || self.pending_g
     }
 
     fn reset_pending(&mut self) {

@@ -13,7 +13,6 @@ use crate::{
     },
     settings::{SettingKey, SettingRow, SettingsSnapshot},
     slash::listed_setting,
-    theme::OmsTheme,
 };
 
 impl TuiAppState {
@@ -383,19 +382,9 @@ impl TuiAppState {
     pub(crate) fn apply_own_setting(&mut self, key: SettingKey, value: &str) -> bool {
         match key {
             SettingKey::Theme => {
-                if let Some(theme) = OmsTheme::builtin(value) {
-                    self.chrome.theme_name = theme.name;
-                    self.chrome.custom_theme = None;
-                    return true;
-                }
-                if let Some(dir) = self.chrome.custom_themes_dir.clone() {
-                    if let Ok(theme) = crate::theme::load_custom_theme_from_dir(&dir, value) {
-                        self.chrome.theme_name.clone_from(&theme.name);
-                        self.chrome.custom_theme = Some(theme);
-                        return true;
-                    }
-                }
-                false
+                let custom_dir = self.chrome.custom_themes_dir.clone();
+                self.apply_theme_by_name(value, custom_dir.as_deref())
+                    .is_ok()
             }
             SettingKey::ComposerShape => {
                 let Some(shape) = ComposerShapeId::parse(value) else {

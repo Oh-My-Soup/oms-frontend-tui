@@ -256,18 +256,41 @@ impl AutoThemeSelector {
         }
     }
 
-    /// Resolve the active [`OmsTheme`] given whether the host terminal reports a light background.
-    pub fn resolve(&self, terminal_is_light: bool, custom_dir: Option<&Path>) -> OmsTheme {
-        let use_light = match self.appearance {
+    /// Return whether this selector chooses the light theme for `terminal_is_light`.
+    pub const fn uses_light(&self, terminal_is_light: bool) -> bool {
+        match self.appearance {
             ThemeAppearance::Auto => terminal_is_light,
             ThemeAppearance::Dark => false,
             ThemeAppearance::Light => true,
-        };
-        let chosen = if use_light {
+        }
+    }
+
+    /// Return the configured theme name selected for `terminal_is_light`.
+    pub fn selected_theme_name(&self, terminal_is_light: bool) -> &str {
+        if self.uses_light(terminal_is_light) {
             &self.light_theme
         } else {
             &self.dark_theme
-        };
+        }
+    }
+
+    /// Resolve the active built-in [`OmsTheme`] purely in memory without touching the filesystem.
+    pub fn resolve_builtin(&self, terminal_is_light: bool) -> OmsTheme {
+        let use_light = self.uses_light(terminal_is_light);
+        let chosen = self.selected_theme_name(terminal_is_light);
+        OmsTheme::builtin(chosen).unwrap_or_else(|| {
+            if use_light {
+                OmsTheme::light()
+            } else {
+                OmsTheme::dark()
+            }
+        })
+    }
+
+    /// Resolve the active [`OmsTheme`] given whether the host terminal reports a light background.
+    pub fn resolve(&self, terminal_is_light: bool, custom_dir: Option<&Path>) -> OmsTheme {
+        let use_light = self.uses_light(terminal_is_light);
+        let chosen = self.selected_theme_name(terminal_is_light);
         load_theme_by_name(chosen, custom_dir).unwrap_or_else(|_| {
             if use_light {
                 OmsTheme::light()
@@ -276,6 +299,16 @@ impl AutoThemeSelector {
             }
         })
     }
+}
+
+/// Process-cached terminal light-background detection from `COLORFGBG` so frame rendering never
+/// performs per-frame environment lookups.
+pub(crate) fn terminal_is_light_from_env() -> bool {
+    static LIGHT_BG: OnceLock<bool> = OnceLock::new();
+    *LIGHT_BG.get_or_init(|| {
+        detect_light_background_from_colorfgbg(std::env::var("COLORFGBG").ok().as_deref())
+            .unwrap_or(false)
+    })
 }
 
 /// Infer whether a terminal uses a light background from a `COLORFGBG` environment value

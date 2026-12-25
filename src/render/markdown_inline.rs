@@ -14,7 +14,7 @@ use ratatui::{
 };
 
 use super::{markdown_math::format_latex_math, palette::closest_256_color};
-use crate::{text_layout::display_width, theme::OmsTheme};
+use crate::{text_layout::display_width, theme::OmsTheme, tsp::is_unicode_bidi_control};
 
 const OSC8_PREFIX: &str = "\x1b]8;";
 const OSC_ST: &str = "\x1b\\";
@@ -62,7 +62,7 @@ pub fn strip_osc8_hyperlinks(text: &str) -> String {
 fn has_unsafe_osc_bytes(text: &str) -> bool {
     text.chars().any(|ch| {
         let code = ch as u32;
-        code < 0x20 || code == 0x7f || (0x80..=0x9f).contains(&code)
+        code < 0x20 || code == 0x7f || (0x80..=0x9f).contains(&code) || is_unicode_bidi_control(ch)
     })
 }
 
