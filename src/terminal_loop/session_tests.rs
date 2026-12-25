@@ -709,3 +709,204 @@ async fn mouse_copy_on_select_writes_osc52_silently_without_adding_transcript_no
     assert_eq!(captured, vec!["select_me_cleanly".to_owned()]);
     assert_eq!(session.state.transcript.len(), before_len);
 }
+
+#[test]
+fn inline_viewport_preserves_primary_scrollback_while_fullscreen_clears_buffer() {
+    use ratatui::{Viewport, backend::Backend};
+
+    use super::session::{create_terminal_for_viewport, terminal_options_for_viewport};
+    use crate::terminal_caps::ViewportMode;
+
+    assert_eq!(
+        terminal_options_for_viewport(ViewportMode::Fullscreen, 40).viewport,
+        Viewport::Fullscreen
+    );
+    assert_eq!(
+        terminal_options_for_viewport(ViewportMode::Inline, 40).viewport,
+        Viewport::Inline(20)
+    );
+    assert_eq!(
+        terminal_options_for_viewport(ViewportMode::Inline, 6).viewport,
+        Viewport::Inline(6)
+    );
+
+    // Pre-populate primary scrollback rows above the cursor before entering Inline mode.
+    let write_line = |backend: &mut TestBackend, row: u16, text: &str| {
+        let cells: Vec<(u16, u16, ratatui::buffer::Cell)> = text
+            .chars()
+            .enumerate()
+            .map(|(col, ch)| {
+                let mut cell = ratatui::buffer::Cell::default();
+                cell.set_char(ch);
+                (u16::try_from(col).unwrap(), row, cell)
+            })
+            .collect();
+        backend
+            .draw(
+                cells
+                    .iter()
+                    .map(|(col, row_idx, cell)| (*col, *row_idx, cell)),
+            )
+            .unwrap();
+    };
+
+    let mut inline_backend = TestBackend::new(40, 24);
+    write_line(&mut inline_backend, 0, "PRIOR_SHELL_SCROLLBACK_LINE");
+    inline_backend
+        .set_cursor_position(ratatui::layout::Position::new(0, 4))
+        .unwrap();
+    let inline_terminal =
+        create_terminal_for_viewport(inline_backend, ViewportMode::Inline, 24).unwrap();
+    let inline_buf = crate::render::buffer_to_string(inline_terminal.backend().buffer());
+    assert!(
+        inline_buf.contains("PRIOR_SHELL_SCROLLBACK_LINE"),
+        "inline viewport must preserve primary scrollback above cursor:\n{inline_buf}"
+    );
+
+    // Fullscreen mode clears the alternate screen buffer on startup.
+    let mut full_backend = TestBackend::new(40, 24);
+    write_line(&mut full_backend, 0, "OLD_ALT_SCREEN_CONTENT");
+    let full_terminal =
+        create_terminal_for_viewport(full_backend, ViewportMode::Fullscreen, 24).unwrap();
+    let full_buf = crate::render::buffer_to_string(full_terminal.backend().buffer());
+    assert!(
+        !full_buf.contains("OLD_ALT_SCREEN_CONTENT"),
+        "fullscreen viewport must start with a clean screen:\n{full_buf}"
+    );
+}
+
+#[tokio::test]
+async fn btw_and_setup_wizard_actions_are_blocked_from_pasted_and_unsettled_keys() {
+    use super::overlay_keys::{PanelEffect, effect_on_overlay};
+    use crate::overlay::SetupWizardScene;
+
+    let (mut session, _channel) = new_session(8);
+    let (worker_tx, mut worker_rx) = mpsc::channel(8);
+    let (clip_tx, mut clip_rx) = mpsc::channel(8);
+    session = session
+        .with_worker_request_tx(worker_tx)
+        .with_clipboard_tx(clip_tx);
+
+    // 1. `/btw` overlay: action keys (`c`, `i`, `Alt+I`, `b`) classify as `Act` and are blocked
+    //    both as `PastedKey` and before the panel has settled in `answer_guard`.
+    session.state.open_btw_panel("What is R16?");
+    session
+        .state
+        .append_btw_delta("Physical approval isolation.");
+    session.state.finish_btw_panel();
+
+    let copy_key = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE);
+    let inject_plain = KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE);
+    let inject_alt = KeyEvent::new(KeyCode::Char('i'), KeyModifiers::ALT);
+    let branch_key = KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE);
+    for action_key in [copy_key, inject_plain, inject_alt, branch_key] {
+        assert_eq!(
+            effect_on_overlay(&session.state, action_key),
+            PanelEffect::Act,
+            "{action_key:?}"
+        );
+        session
+            .handle_input_event(TerminalInputEvent::PastedKey(action_key))
+            .await
+            .unwrap();
+    }
+    assert!(clip_rx.try_recv().is_err(), "pasted `c` must not copy");
+    assert!(
+        worker_rx.try_recv().is_err(),
+        "pasted inject/branch must not fire"
+    );
+    assert!(matches!(
+        session.state.overlay(),
+        Some(crate::overlay::Overlay::Btw(_))
+    ));
+
+    // Unsettled typed `b` / `Alt+I` right after opening is also suppressed by `answer_guard`.
+    let opened_at = Instant::now();
+    session.frame_drawn(Rect::new(0, 0, 80, 24), opened_at);
+    session
+        .receive(TerminalInputEvent::Key(branch_key), opened_at)
+        .await
+        .unwrap();
+    session
+        .receive(TerminalInputEvent::Key(inject_alt), opened_at)
+        .await
+        .unwrap();
+    assert!(worker_rx.try_recv().is_err());
+    assert!(matches!(
+        session.state.overlay(),
+        Some(crate::overlay::Overlay::Btw(_))
+    ));
+
+    // Scrolling with `Down` counts as `Look` and settles the guard so `Alt+I` then works.
+    assert_eq!(
+        effect_on_overlay(
+            &session.state,
+            KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)
+        ),
+        PanelEffect::Look
+    );
+    session
+        .receive(
+            TerminalInputEvent::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)),
+            opened_at,
+        )
+        .await
+        .unwrap();
+    session
+        .receive(TerminalInputEvent::Key(inject_alt), opened_at)
+        .await
+        .unwrap();
+    assert!(matches!(
+        worker_rx.try_recv().ok(),
+        Some(WorkerRequest::Action(
+            crate::actions::TuiAction::BtwInject { .. }
+        ))
+    ));
+
+    // 2. `SetupWizard` overlay: `Left`/`Right`/`Space`/`Backspace`/`Enter` classify as `Act`
+    //    and are blocked from `PastedKey` and unsettled presses.
+    session.state.open_setup_wizard();
+    // Advance once directly so we are on Scene 2 (`ProviderAuth`) where `Right`/`Space`/`Backspace` mutate.
+    if let Some(crate::overlay::Overlay::SetupWizard(wizard)) = session.state.overlay_mut() {
+        wizard.next_scene();
+        assert_eq!(wizard.scene(), SetupWizardScene::ProviderAuth);
+    }
+    let right_key = KeyEvent::new(KeyCode::Right, KeyModifiers::NONE);
+    let left_key = KeyEvent::new(KeyCode::Left, KeyModifiers::NONE);
+    let space_key = KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE);
+    let bs_key = KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE);
+    for edit_key in [left_key, right_key, space_key, bs_key] {
+        assert_eq!(
+            effect_on_overlay(&session.state, edit_key),
+            PanelEffect::Act,
+            "{edit_key:?}"
+        );
+        session
+            .handle_input_event(TerminalInputEvent::PastedKey(edit_key))
+            .await
+            .unwrap();
+    }
+    if let Some(crate::overlay::Overlay::SetupWizard(wizard)) = session.state.overlay() {
+        assert_eq!(wizard.scene(), SetupWizardScene::ProviderAuth);
+        assert_eq!(wizard.selected_provider(), "anthropic");
+    } else {
+        panic!("expected SetupWizard to remain open and unchanged");
+    }
+
+    let wizard_opened_at = Instant::now();
+    session.frame_drawn(Rect::new(0, 0, 80, 24), wizard_opened_at);
+    session
+        .receive(TerminalInputEvent::Key(right_key), wizard_opened_at)
+        .await
+        .unwrap();
+    session
+        .receive(TerminalInputEvent::Key(bs_key), wizard_opened_at)
+        .await
+        .unwrap();
+    if let Some(crate::overlay::Overlay::SetupWizard(wizard)) = session.state.overlay() {
+        assert_eq!(wizard.scene(), SetupWizardScene::ProviderAuth);
+        assert_eq!(wizard.selected_provider(), "anthropic");
+    } else {
+        panic!("unsettled SetupWizard keys must not mutate scene or provider");
+    }
+}
