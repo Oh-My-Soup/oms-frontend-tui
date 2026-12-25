@@ -1,29 +1,27 @@
-//! Wave 1A (`P0-21..P0-26`) parity, rendering, autocomplete, mouse, Markdown, syntax
-//! highlighting, and `R16` security isolation tests.
+//! Interactive parity, rendering, autocomplete, Markdown, syntax highlighting,
+//! and `R16` security isolation tests.
 
 #![forbid(unsafe_code)]
 
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use oms_contracts::{
     ApprovalDecision, ApprovalRequest, ApprovalSeverity, ArtifactDigest, AuthorizationBinding,
     BranchId, CapabilityEpoch, ContentDigest, EngineEvent, HostUiRequest, HostUiResponse,
-    LeaseEpoch, LogicalCallId, ModelRole, PolicyEpoch, ProviderFinishReason, ResourceHandleId,
-    RunId, SessionId, SpeculationClass, TurnId,
+    LeaseEpoch, LogicalCallId, PolicyEpoch, ProviderFinishReason, ResourceHandleId, RunId,
+    SessionId, SpeculationClass, TurnId,
 };
 use oms_frontend_tui::{
     ApprovalChannelError, ApprovalChoice, AtomDocument, ComposerAttachment, ComposerShapeId,
-    InteractiveRuntimeUpdate, InteractiveTuiSession, KeyDispatchOutcome, MentionCandidate,
-    MentionScopeId, ModelPickerEntry, MouseDispatchOutcome, Overlay, RefCandidate, RewindEntry,
-    SessionEntry, SessionScope, SkillCompletionEntry, ThinkingEffort, ToolOutputVisibility,
-    TreeFilter, TreeNodeEntry, TreeNodeRole, TrustedTuiApprovalChannel, TuiAction, TuiAppState,
-    UiChromeConfig, UntrustedUiEvent, WorkerRequest, buffer_to_string, dispatch_terminal_key,
-    encode_osc8_hyperlink, render_oh_my_soup_frame_with_metrics, render_oh_my_soup_to_test_buffer,
-    strip_osc8_hyperlinks,
+    InteractiveTuiSession, KeyDispatchOutcome, ModelPickerEntry, Overlay, RefCandidate,
+    RewindEntry, SessionEntry, SessionScope, ThinkingEffort, ToolOutputVisibility, TreeFilter,
+    TreeNodeEntry, TreeNodeRole, TrustedTuiApprovalChannel, TuiAction, TuiAppState, UiChromeConfig,
+    UntrustedUiEvent, WorkerRequest, buffer_to_string, dispatch_terminal_key,
+    encode_osc8_hyperlink, render_oh_my_soup_to_test_buffer, strip_osc8_hyperlinks,
 };
 use oms_sdk::TrustedApprovalChannel;
-use ratatui::{Terminal, backend::TestBackend, buffer::Buffer, style::Color};
+use ratatui::{buffer::Buffer, style::Color};
 use tokio::sync::{mpsc, watch};
 
 fn press(code: KeyCode) -> KeyEvent {
@@ -88,7 +86,7 @@ fn collect_fg_colors(buf: &Buffer) -> BTreeSet<(u8, u8, u8)> {
 }
 
 // ============================================================================
-// [P0-21] Multi-line composer, readline, undo, kill ring, $EDITOR, Ctrl+R, shortcuts
+// Multi-line composer, readline, undo, kill ring, $EDITOR, Ctrl+R, shortcuts
 // ============================================================================
 
 #[test]
@@ -244,22 +242,20 @@ fn core_shortcuts_emit_expected_actions_and_toggle_view_flags() {
     );
     assert_eq!(
         dispatch_terminal_key(&mut state, ctrl('t')),
-        KeyDispatchOutcome::Action(TuiAction::ToggleThinking { visible: true })
+        KeyDispatchOutcome::None
     );
     assert!(state.chrome.show_thinking);
 
     assert_eq!(
         dispatch_terminal_key(&mut state, ctrl_shift('O')),
-        KeyDispatchOutcome::Action(TuiAction::CycleToolVisibility {
-            visibility: ToolOutputVisibility::Expanded
-        })
+        KeyDispatchOutcome::None
     );
+    assert_eq!(state.chrome.tool_visibility, ToolOutputVisibility::Expanded);
     assert_eq!(
         dispatch_terminal_key(&mut state, ctrl_shift('O')),
-        KeyDispatchOutcome::Action(TuiAction::CycleToolVisibility {
-            visibility: ToolOutputVisibility::Hidden
-        })
+        KeyDispatchOutcome::None
     );
+    assert_eq!(state.chrome.tool_visibility, ToolOutputVisibility::Hidden);
     assert_eq!(
         dispatch_terminal_key(&mut state, press(KeyCode::F(5))),
         KeyDispatchOutcome::Action(TuiAction::RetryLastTurn)
@@ -274,8 +270,9 @@ fn core_shortcuts_emit_expected_actions_and_toggle_view_flags() {
     );
     assert_eq!(
         dispatch_terminal_key(&mut state, alt('o')),
-        KeyDispatchOutcome::Action(TuiAction::ToggleLinkHints { enabled: true })
+        KeyDispatchOutcome::None
     );
+    assert!(state.chrome.show_link_hints);
     assert_eq!(
         dispatch_terminal_key(&mut state, alt('a')),
         KeyDispatchOutcome::Action(TuiAction::OpenAgentHub)
@@ -287,10 +284,10 @@ fn core_shortcuts_emit_expected_actions_and_toggle_view_flags() {
     );
     state.close_overlay();
 
-    // Alt+/ opens transcript search
+    // Alt+/ opens transcript search locally without enqueuing a worker action
     assert_eq!(
         dispatch_terminal_key(&mut state, alt('/')),
-        KeyDispatchOutcome::Action(TuiAction::OpenTranscriptSearch)
+        KeyDispatchOutcome::None
     );
     assert!(matches!(
         state.overlay(),
@@ -336,7 +333,7 @@ fn ctrl_r_fuzzy_history_search_picker_filters_and_inserts_into_composer() {
 }
 
 // ============================================================================
-// [P0-22] Fuzzy slash, frecency, dynamic badges, /skill:, @ mentions, #, :emoji:
+// Fuzzy slash, frecency, dynamic badges, #, :emoji:
 // ============================================================================
 
 #[test]
@@ -384,74 +381,13 @@ fn fuzzy_slash_popup_supports_subsequence_description_frecency_badges_and_dynami
 }
 
 #[test]
-fn mid_prompt_skill_and_unified_at_mentions_complete_all_scopes_atomically() {
-    let mut state = TuiAppState::oh_my_soup();
-    state.set_available_skills(vec![SkillCompletionEntry {
-        name: "rust-audit".to_owned(),
-        description: "Audit Rust crate invariants".to_owned(),
-    }]);
-    state.autocomplete.mentions.set_scope(
-        MentionScopeId::Files,
-        vec![MentionCandidate::new(
-            MentionScopeId::Files,
-            "src/render/markdown.rs",
-            "Markdown renderer",
-        )],
-    );
-    state.autocomplete.mentions.set_scope(
-        MentionScopeId::Models,
-        vec![MentionCandidate::new(
-            MentionScopeId::Models,
-            "opus-4",
-            "Anthropic Opus",
-        )],
-    );
-    state.autocomplete.mentions.set_scope(
-        MentionScopeId::Git,
-        vec![MentionCandidate::new(
-            MentionScopeId::Git,
-            "feat/parity-wave-1",
-            "Current branch",
-        )],
-    );
-    state.autocomplete.mentions.set_scope(
-        MentionScopeId::Secrets,
-        vec![MentionCandidate::new(
-            MentionScopeId::Secrets,
-            "OPENAI_API_KEY",
-            "Configured secret handle (metadata only)",
-        )],
-    );
-
-    // Mid-prompt `/skill:` completion preserves leading prompt text!
-    state.composer.set_text("Please run /skill:aud");
-    dispatch_terminal_key(&mut state, press(KeyCode::Tab));
-    assert_eq!(state.composer.text(), "Please run /skill:rust-audit ");
-
-    // `@git:` mention inserts an atomic chip that deletes in one backspace
-    state.composer.set_text("Diff ");
-    type_str(&mut state, "@git:par");
-    let snap = screen(&state, 100, 24);
-    assert!(snap.contains("git:Git"), "{snap}");
-    assert!(snap.contains("@git:feat/parity-wave-1"), "{snap}");
-    dispatch_terminal_key(&mut state, press(KeyCode::Enter));
-    assert_eq!(state.composer.text(), "Diff @git:feat/parity-wave-1 ");
-    assert_eq!(state.composer.document().atoms().len(), 1);
-
-    // Backspace trailing space, then ONE backspace removes the ENTIRE atomic mention chip!
-    dispatch_terminal_key(&mut state, press(KeyCode::Backspace));
-    dispatch_terminal_key(&mut state, press(KeyCode::Backspace));
-    assert_eq!(state.composer.text(), "Diff ");
-    assert_eq!(state.composer.document().atoms(), []);
-}
-
-#[test]
 fn hash_prompt_actions_numeric_refs_and_emoji_shortcodes_work_end_to_end() {
     let mut state = TuiAppState::oh_my_soup();
-    state
-        .autocomplete
-        .refs
-        .push(RefCandidate::new("pr", 77, "Implement Wave 1A TUI parity"));
+    state.autocomplete.refs.push(RefCandidate::new(
+        "pr",
+        77,
+        "Implement interactive TUI parity",
+    ));
 
     // `#copy` strips `#copy` and emits Copy outcome with remaining draft
     state.composer.set_text("copy this text ");
@@ -477,7 +413,7 @@ fn hash_prompt_actions_numeric_refs_and_emoji_shortcodes_work_end_to_end() {
 }
 
 // ============================================================================
-// [P0-23] Inline Shell (`!`/`!!`), Python (`$`/`$$`) & Shorthand (`.`, `->`)
+// Inline Shell (`!`/`!!`), Python (`$`/`$$`) & Shorthand (`.`, `->`)
 // ============================================================================
 
 #[tokio::test]
@@ -534,7 +470,7 @@ async fn inline_shell_eval_yield_queue_and_continue_emit_typed_worker_actions() 
 }
 
 // ============================================================================
-// [P0-24] Attachment Chips, AtomDocument, Large Paste Collapse & Secret Prompt
+// Attachment Chips, AtomDocument, Large Paste Collapse & Secret Prompt
 // ============================================================================
 
 #[tokio::test]
@@ -653,19 +589,23 @@ async fn pasted_secret_detection_prompts_redacts_and_never_leaks_secret_in_ui_or
 }
 
 // ============================================================================
-// [P0-25] R16-Safe HostUiRequest, Model Hub, Thinking, /tree, /rewind, /resume, PTY
+// R16-Safe HostUiRequest, Model Hub, Thinking, /tree, /rewind, /resume
 // ============================================================================
 
 #[test]
-fn host_ui_dialog_handles_select_multi_notes_input_notify_and_alt_h_hide() {
+fn host_ui_dialog_handles_select_input_notify_and_alt_h_hide() {
     let mut state = TuiAppState::oh_my_soup();
     state.apply_event(&EngineEvent::HostUiRequested(HostUiRequest::SelectOption {
         request_id: "ask-1".to_owned(),
-        prompt: "Select release gates".to_owned(),
-        options: vec!["fmt".to_owned(), "clippy".to_owned(), "doc".to_owned()],
+        prompt: "Select release gate".to_owned(),
+        options: vec![
+            "fmt, lint".to_owned(),
+            "clippy".to_owned(),
+            "doc".to_owned(),
+        ],
     }));
     let snap = screen(&state, 90, 24);
-    assert!(snap.contains("Select release gates"), "{snap}");
+    assert!(snap.contains("Select release gate"), "{snap}");
     assert!(snap.contains("clippy"), "{snap}");
 
     // Alt+H hides dialog without discarding request, letting user inspect transcript/composer
@@ -674,7 +614,7 @@ fn host_ui_dialog_handles_select_multi_notes_input_notify_and_alt_h_hide() {
     let hidden_snap = screen(&state, 90, 24);
     assert!(hidden_snap.contains("Alt+H to show"), "{hidden_snap}");
     assert!(
-        !hidden_snap.contains("Select release gates"),
+        !hidden_snap.contains("Select release gate"),
         "{hidden_snap}"
     );
 
@@ -682,18 +622,16 @@ fn host_ui_dialog_handles_select_multi_notes_input_notify_and_alt_h_hide() {
     dispatch_terminal_key(&mut state, alt('h'));
     assert!(!state.host_ui_dialog.is_hidden());
 
-    // Multi-select + custom note + Enter emits HostUiResponded
-    dispatch_terminal_key(&mut state, press(KeyCode::Down)); // clippy
-    dispatch_terminal_key(&mut state, press(KeyCode::Char(' '))); // check clippy
-    dispatch_terminal_key(&mut state, press(KeyCode::Char('n'))); // begin note
-    type_str(&mut state, "deny warnings");
-    dispatch_terminal_key(&mut state, press(KeyCode::Enter)); // commit note
+    // SelectOption ignores unsupported Space/n keys and strictly emits OptionSelected
+    dispatch_terminal_key(&mut state, press(KeyCode::Down)); // clippy (index 1)
+    dispatch_terminal_key(&mut state, press(KeyCode::Char(' ')));
+    dispatch_terminal_key(&mut state, press(KeyCode::Char('n')));
     let outcome = dispatch_terminal_key(&mut state, press(KeyCode::Enter));
     assert_eq!(
         outcome,
-        KeyDispatchOutcome::Action(TuiAction::HostUiResponded(HostUiResponse::InputProvided {
+        KeyDispatchOutcome::Action(TuiAction::HostUiResponded(HostUiResponse::OptionSelected {
             request_id: "ask-1".to_owned(),
-            value: "clippy (note: deny warnings)".to_owned(),
+            index: 1,
         }))
     );
     assert!(state.dock.pending_host_ui.is_none());
@@ -734,19 +672,19 @@ fn r16_approval_modal_strictly_preempts_host_ui_request_and_all_overlays() {
         prompt: "Background ask prompt".to_owned(),
         options: vec!["A".to_owned(), "B".to_owned()],
     }));
-    state.open_pty_console("pty-1", "bash", 80, 24);
+    state.open_settings();
     state.show_approval_modal(sample_approval_request("appr-strict-1"));
 
-    // Approval dialog MUST preempt both PtyConsole and HostUiRequest visually and in TSP Layer!
+    // Approval dialog MUST preempt both Settings overlay and HostUiRequest visually and in TSP Layer!
     let snap = screen(&state, 90, 24);
     assert!(snap.contains("Approve shell"), "{snap}");
     assert!(!snap.contains("Background ask prompt"), "{snap}");
-    assert!(!snap.contains("PTY bash"), "{snap}");
+    assert!(!snap.contains("Settings"), "{snap}");
 
     let frames = state.project_tsp_frames("surf");
     assert_eq!(frames[2].body["modal"], "trusted_approval");
 
-    // Keys go strictly to TrustedApproval, NEVER to PTY or HostUiRequest!
+    // Keys go strictly to TrustedApproval, NEVER to Settings or HostUiRequest!
     let outcome = dispatch_terminal_key(&mut state, press(KeyCode::Char('y')));
     assert!(matches!(
         outcome,
@@ -755,8 +693,8 @@ fn r16_approval_modal_strictly_preempts_host_ui_request_and_all_overlays() {
             choice: ApprovalChoice::ApproveOnce,
         } if approval_id == "appr-strict-1"
     ));
-    // Underlying PTY overlay and HostUiRequest remain intact afterwards
-    assert!(matches!(state.overlay(), Some(Overlay::PtyConsole(_))));
+    // Underlying overlay and HostUiRequest remain intact afterwards
+    assert!(matches!(state.overlay(), Some(Overlay::Settings(_))));
     assert!(state.dock.pending_host_ui.is_some());
 }
 
@@ -802,7 +740,7 @@ async fn r16_host_ui_responses_route_through_untrusted_handle_and_never_approve(
 }
 
 #[test]
-fn model_picker_groups_by_provider_switches_temp_vs_persistent_and_assigns_roles() {
+fn model_picker_groups_by_provider_and_switches_temp_vs_persistent() {
     let mut state = TuiAppState::oh_my_soup();
     state.set_available_models(vec![
         ModelPickerEntry {
@@ -814,7 +752,6 @@ fn model_picker_groups_by_provider_switches_temp_vs_persistent_and_assigns_roles
             output_cost_per_million: Some(75.0),
             supports_thinking: true,
             supports_vision: true,
-            assigned_roles: vec![ModelRole::Slow],
             is_active: true,
         },
         ModelPickerEntry {
@@ -826,7 +763,6 @@ fn model_picker_groups_by_provider_switches_temp_vs_persistent_and_assigns_roles
             output_cost_per_million: Some(10.0),
             supports_thinking: true,
             supports_vision: true,
-            assigned_roles: vec![],
             is_active: false,
         },
     ]);
@@ -839,9 +775,8 @@ fn model_picker_groups_by_provider_switches_temp_vs_persistent_and_assigns_roles
     assert!(snap.contains("session-only (Alt+P)"), "{snap}");
     assert!(snap.contains("$15.00/$75.00"), "{snap}");
 
-    // Tab toggles to persistent, F2 assigns ModelRole::Default, Down selects GPT-5, Enter submits!
+    // Tab toggles to persistent, Down selects GPT-5, Enter submits!
     dispatch_terminal_key(&mut state, press(KeyCode::Tab));
-    dispatch_terminal_key(&mut state, press(KeyCode::F(2)));
     dispatch_terminal_key(&mut state, press(KeyCode::Down));
     let outcome = dispatch_terminal_key(&mut state, press(KeyCode::Enter));
     assert_eq!(
@@ -850,7 +785,6 @@ fn model_picker_groups_by_provider_switches_temp_vs_persistent_and_assigns_roles
             model_id: "gpt-5".to_owned(),
             provider: "openai".to_owned(),
             persistent: true,
-            role: Some(ModelRole::Default),
         })
     );
 }
@@ -993,248 +927,33 @@ fn enhanced_resume_picker_supports_tab_scope_fuzzy_pin_and_delete() {
     let snap = screen(&state, 96, 24);
     assert!(snap.contains("★ Other Workspace"), "{snap}");
 
+    // First Delete arms confirmation without removing the row or emitting DeleteSession.
     assert_eq!(
         dispatch_terminal_key(&mut state, press(KeyCode::Delete)),
+        KeyDispatchOutcome::None
+    );
+    let confirm_snap = screen(&state, 96, 24);
+    assert!(
+        confirm_snap.contains("Delete session #1?"),
+        "{confirm_snap}"
+    );
+    // Explicit confirmation emits DeleteSession while keeping the row until host refresh.
+    assert_eq!(
+        dispatch_terminal_key(&mut state, press(KeyCode::Char('y'))),
         KeyDispatchOutcome::Action(TuiAction::DeleteSession {
             session_id: SessionId::new(1),
         })
     );
-}
-
-#[tokio::test]
-async fn pty_console_overlay_passes_keys_resizes_and_minimizes_cleanly() {
-    let (_ch, driver, _untrusted) =
-        TrustedTuiApprovalChannel::new_isolated(8, Duration::from_secs(10));
-    let (upd_tx, upd_rx) = mpsc::channel(16);
-    let (prompt_tx, _prompt_rx) = mpsc::channel(8);
-    let (worker_tx, mut worker_rx) = mpsc::channel(16);
-
-    let mut session =
-        InteractiveTuiSession::new(UiChromeConfig::default(), driver, upd_rx, prompt_tx)
-            .with_worker_request_tx(worker_tx);
-
-    upd_tx
-        .send(InteractiveRuntimeUpdate::PtyOpened {
-            pty_id: "pty-9".to_owned(),
-            title: "python3".to_owned(),
-            cols: 80,
-            rows: 20,
-        })
-        .await
-        .unwrap();
-    upd_tx
-        .send(InteractiveRuntimeUpdate::PtyOutput {
-            pty_id: "pty-9".to_owned(),
-            chunk: ">>> ".to_owned(),
-        })
-        .await
-        .unwrap();
-    session.drain_pending_updates(1_000);
-
-    // R16 invariant: runtime PtyOpened registers in the dock without auto-opening a panel.
-    assert!(session.state.overlay().is_none());
-    assert!(!session.state.has_active_overlay());
-    let docked_snap = screen(&session.state, 90, 24);
-    assert!(
-        docked_snap.contains("press F12/Alt+B to restore"),
-        "{docked_snap}"
-    );
-
-    // Operator opens the docked PTY console interactively via F12.
-    session
-        .handle_key_event(press(KeyCode::F(12)))
-        .await
-        .unwrap();
-    assert!(session.state.has_active_overlay());
-    let snap = screen(&session.state, 90, 24);
-    assert!(snap.contains("PTY python3"), "{snap}");
-    assert!(snap.contains(">>> "), "{snap}");
-
-    // Keys (including Ctrl+C -> 0x03 SIGINT) pass through as PtyInput without quitting TUI.
-    session
-        .handle_key_event(press(KeyCode::Char('1')))
-        .await
-        .unwrap();
-    session
-        .handle_key_event(press(KeyCode::Enter))
-        .await
-        .unwrap();
-    assert!(!session.handle_key_event(ctrl('c')).await.unwrap());
-    assert_eq!(
-        worker_rx.try_recv().ok(),
-        Some(WorkerRequest::Action(TuiAction::PtyInput {
-            pty_id: "pty-9".to_owned(),
-            data: b"1".to_vec(),
-        }))
-    );
-    assert_eq!(
-        worker_rx.try_recv().ok(),
-        Some(WorkerRequest::Action(TuiAction::PtyInput {
-            pty_id: "pty-9".to_owned(),
-            data: b"\r".to_vec(),
-        }))
-    );
-    assert_eq!(
-        worker_rx.try_recv().ok(),
-        Some(WorkerRequest::Action(TuiAction::PtyInput {
-            pty_id: "pty-9".to_owned(),
-            data: vec![0x03],
-        }))
-    );
-
-    // Resize emits PtyResize
-    session
-        .handle_input_event(oms_frontend_tui::TerminalInputEvent::Resize(100, 30))
-        .await
-        .unwrap();
-    assert_eq!(
-        worker_rx.try_recv().ok(),
-        Some(WorkerRequest::Action(TuiAction::PtyResize {
-            pty_id: "pty-9".to_owned(),
-            cols: 100,
-            rows: 30,
-        }))
-    );
-
-    // F12 minimizes PTY console and returns focus to composer, F12 restores it
-    session
-        .handle_key_event(press(KeyCode::F(12)))
-        .await
-        .unwrap();
-    assert!(!session.state.has_active_overlay());
-    let minimized_snap = screen(&session.state, 90, 24);
-    assert!(
-        minimized_snap.contains("press F12/Alt+B to restore"),
-        "{minimized_snap}"
-    );
-
-    session
-        .handle_key_event(press(KeyCode::F(12)))
-        .await
-        .unwrap();
-    assert!(session.state.has_active_overlay());
-}
-
-// ============================================================================
-// [P0-26] Terminal Mouse Support & Rich Markdown / Grammar Syntax Highlighting
-// ============================================================================
-
-#[tokio::test]
-async fn mouse_wheel_velocity_drag_double_triple_click_copy_on_select_and_scrollbar() {
-    let (_ch, driver, _untrusted) =
-        TrustedTuiApprovalChannel::new_isolated(8, Duration::from_secs(10));
-    let (_upd_tx, upd_rx) = mpsc::channel(8);
-    let (prompt_tx, _prompt_rx) = mpsc::channel(8);
-    let (clip_tx, mut clip_rx) = mpsc::channel(8);
-
-    let chrome = UiChromeConfig {
-        show_welcome: false,
-        ..UiChromeConfig::default()
-    };
-    let mut session = InteractiveTuiSession::new(chrome, driver, upd_rx, prompt_tx)
-        .with_mouse_capture(true)
-        .with_clipboard_tx(clip_tx);
-
-    for idx in 0..20 {
-        session
-            .state
-            .push_user_message(format!("transcript_row_{idx:02} alpha_word beta"));
+    if let Some(Overlay::Sessions(picker)) = state.overlay() {
+        assert_eq!(picker.visible().len(), 2);
+    } else {
+        panic!("expected SessionPicker");
     }
-
-    let mut terminal = Terminal::new(TestBackend::new(60, 14)).unwrap();
-    let mut metrics = oms_frontend_tui::FrameLayoutMetrics::default();
-    terminal
-        .draw(|frame| {
-            metrics = render_oh_my_soup_frame_with_metrics(frame, &session.state, None);
-        })
-        .unwrap();
-    session
-        .mouse
-        .record_viewport(metrics.transcript_rect, metrics.visible_transcript_rows);
-
-    // Scrollbar painted on rightmost column when mouse_capture is enabled and transcript overflows
-    let buf_snap = buffer_to_string(terminal.backend().buffer());
-    assert!(
-        buf_snap.contains('█'),
-        "missing scrollbar thumb:\n{buf_snap}"
-    );
-
-    // Fast wheel up ramps velocity
-    let scroll_up = MouseEvent {
-        kind: MouseEventKind::ScrollUp,
-        column: 10,
-        row: 2,
-        modifiers: KeyModifiers::NONE,
-    };
-    session.state.chrome.now_ms = 1_000;
-    session
-        .handle_input_event(oms_frontend_tui::TerminalInputEvent::Mouse(scroll_up))
-        .await
-        .unwrap();
-    let after_first = session.state.scroll_offset;
-    session.state.chrome.now_ms = 1_020;
-    session
-        .handle_input_event(oms_frontend_tui::TerminalInputEvent::Mouse(scroll_up))
-        .await
-        .unwrap();
-    assert!(session.state.scroll_offset > after_first + 1);
-
-    // Drag selection across row 1 copies selected text on mouse-up!
-    let drag_down = MouseEvent {
-        kind: MouseEventKind::Down(MouseButton::Left),
-        column: 1,
-        row: 1,
-        modifiers: KeyModifiers::NONE,
-    };
-    let drag_move = MouseEvent {
-        kind: MouseEventKind::Drag(MouseButton::Left),
-        column: 18,
-        row: 1,
-        modifiers: KeyModifiers::NONE,
-    };
-    let drag_up = MouseEvent {
-        kind: MouseEventKind::Up(MouseButton::Left),
-        column: 18,
-        row: 1,
-        modifiers: KeyModifiers::NONE,
-    };
-    session.state.chrome.now_ms = 2_000;
-    session
-        .handle_input_event(oms_frontend_tui::TerminalInputEvent::Mouse(drag_down))
-        .await
-        .unwrap();
-    session
-        .handle_input_event(oms_frontend_tui::TerminalInputEvent::Mouse(drag_move))
-        .await
-        .unwrap();
-    session
-        .handle_input_event(oms_frontend_tui::TerminalInputEvent::Mouse(drag_up))
-        .await
-        .unwrap();
-    let copied = clip_rx.try_recv().expect("copy-on-select delivered text");
-    assert_ne!(copied.trim(), "");
 }
 
-#[test]
-fn mouse_clicks_never_approve_active_r16_approval_modal() {
-    let mut state = TuiAppState::oh_my_soup();
-    state.show_approval_modal(sample_approval_request("appr-mouse-r16"));
-    let mut mouse = oms_frontend_tui::TranscriptMouseController::new();
-    let click = MouseEvent {
-        kind: MouseEventKind::Down(MouseButton::Left),
-        column: 5,
-        row: 5,
-        modifiers: KeyModifiers::NONE,
-    };
-    assert_eq!(
-        mouse.handle_mouse_event(&mut state, click, 100),
-        MouseDispatchOutcome::None
-    );
-    assert!(
-        state.approval_modal.is_some(),
-        "mouse click MUST NEVER resolve or dismiss R16 approval modal"
-    );
-}
+// ============================================================================
+// Rich Markdown & Grammar Syntax Highlighting
+// ============================================================================
 
 #[test]
 fn rich_markdown_renders_fitted_tables_streaming_hold_lists_tasks_h6_links_math_and_mermaid() {

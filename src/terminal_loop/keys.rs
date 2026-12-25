@@ -15,7 +15,7 @@ use crate::{
     actions::{ComposerSubmission, ReloadMode, TuiAction, parse_composer_submission},
     app::{ApprovalModalSelection, NoticeLevel, SlashCommandEffect, TuiAppState},
     approval::ApprovalChoice,
-    autocomplete::{parse_mention_at_cursor, try_inline_emoji_replace},
+    autocomplete::try_inline_emoji_replace,
     composer::CharJumpDirection,
     keybindings::KeyActionId,
     overlay::SettingChange,
@@ -155,15 +155,7 @@ pub(super) fn dispatch_terminal_key_inner(
         return dispatch_approval_key(state, modal, key);
     }
 
-    // 2. Live active PTY console captures raw terminal chords (`Ctrl+C` -> 0x03 SIGINT, `Ctrl+Q`,
-    // `Ctrl+O`, `Ctrl+Shift+O`) before global TUI bindings intercept them. `F12`/`Alt+B` minimizes.
-    if state.has_live_active_pty_console() {
-        if let Some(outcome) = dispatch_overlay_key(state, key) {
-            return outcome;
-        }
-    }
-
-    // 3. Global clear/cancel/exit (`AppClear`, default `Ctrl+C`) and global `Ctrl+Q` exit
+    // 2. Global clear/cancel/exit (`AppClear`, default `Ctrl+C`) and global `Ctrl+Q` exit
     //    whenever any overlay or visible `HostUiRequest` dialog is open.
     if state.keybindings.matches(KeyActionId::AppClear, key)
         && (state.keybindings.is_overridden(KeyActionId::AppClear)
@@ -183,31 +175,23 @@ pub(super) fn dispatch_terminal_key_inner(
         return KeyDispatchOutcome::Quit;
     }
 
-    // 4. The open panel takes every key that is left, so it never competes with an approval.
+    // 3. The open panel takes every key that is left, so it never competes with an approval.
     if let Some(outcome) = dispatch_overlay_key(state, key) {
         return outcome;
     }
 
-    // 4b. Active non-security HostUiRequest (`ask` dialog) cleanly isolated from R16 approval!
+    // 3b. Active non-security HostUiRequest (`ask` dialog) cleanly isolated from R16 approval!
     if let Some(outcome) = dispatch_host_ui_key(state, key) {
         return outcome;
     }
 
-    // 4c. Mid-turn steering (`AppMessageSteer`), follow-up queue (`AppMessageFollowUp`),
-    //     and dequeue-to-composer (`AppMessageDequeue`).
+    // 4. Mid-turn steering (`AppMessageSteer`), follow-up queue (`AppMessageFollowUp`),
+    //    and dequeue-to-composer (`AppMessageDequeue`).
     if let Some(outcome) = dispatch_steering_key(state, key) {
         return outcome;
     }
 
-    // 4d. Open or restore a docked/minimized PTY console overlay (`F12` or `Alt+B`).
-    if (key.code == KeyCode::F(12)
-        || (alt && !ctrl && matches!(key.code, KeyCode::Char('b' | 'B'))))
-        && state.restore_pty_console()
-    {
-        return KeyDispatchOutcome::None;
-    }
-
-    // 4e. Armed `Ctrl+]` character jump consumes the next printable char (or `Esc` cancels it).
+    // 4b. Armed `Ctrl+]` character jump consumes the next printable char (or `Esc` cancels it).
     if state.composer.pending_char_jump().is_some() {
         match key.code {
             KeyCode::Esc => {
@@ -240,7 +224,7 @@ pub(super) fn dispatch_terminal_key_inner(
         return KeyDispatchOutcome::Quit;
     }
 
-    // 6. Active unified completion popup (`/`, `/skill:`, `@` mentions, `#` actions/refs, `:emoji:`)
+    // 6. Active unified completion popup (`/`, `#` actions/refs, `:emoji:`)
     if let Some(popup) = state.active_completion_popup() {
         if let Some(outcome) =
             dispatch_completion_popup_key(state, &popup, key, delegate_runtime_slash)
@@ -264,7 +248,6 @@ fn handle_ctrl_c(state: &mut TuiAppState) -> KeyDispatchOutcome {
     // First `Ctrl+C` with a non-empty draft clears the draft instead of exiting.
     if !state.composer.is_empty() {
         state.composer.clear();
-        state.mention_scope_lock = None;
         state.ctrl_c_cancel_sent = false;
         return KeyDispatchOutcome::None;
     }
@@ -336,22 +319,7 @@ fn dispatch_composer_key(
     key: KeyEvent,
     delegate_runtime_slash: bool,
 ) -> KeyDispatchOutcome {
-    let outcome =
-        dispatch_composer_key_with_altgr(state, key, delegate_runtime_slash, ALTGR_IS_CTRL_ALT);
-    sync_mention_scope_lock(state);
-    outcome
-}
-
-fn sync_mention_scope_lock(state: &mut TuiAppState) {
-    if state.mention_scope_lock.is_none() {
-        return;
-    }
-    let still_implicit_mention =
-        parse_mention_at_cursor(state.composer.text(), state.composer.cursor_byte())
-            .is_some_and(|query| query.explicit_scope.is_none());
-    if !still_implicit_mention {
-        state.mention_scope_lock = None;
-    }
+    dispatch_composer_key_with_altgr(state, key, delegate_runtime_slash, ALTGR_IS_CTRL_ALT)
 }
 
 fn dispatch_composer_key_with_altgr(
@@ -547,7 +515,6 @@ pub(super) fn handle_composer_esc(state: &mut TuiAppState) -> KeyDispatchOutcome
 }
 
 fn submit_composer(state: &mut TuiAppState, delegate_runtime_slash: bool) -> KeyDispatchOutcome {
-    state.mention_scope_lock = None;
     let submitted = state.composer.take_submission();
     if submitted.trim().is_empty() {
         KeyDispatchOutcome::None
@@ -578,6 +545,24 @@ pub(super) fn apply_submitted_text(
     raw: String,
     delegate_runtime_slash: bool,
 ) -> KeyDispatchOutcome {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return KeyDispatchOutcome::None;
+    }
+
+    // Without a connected worker channel (e.g. `oms tui`), inline shell/eval/queue/continue
+    // prefixes (`!`, `$`, `->`, `.`) have no worker handler and must be sent as ordinary prompts
+    // instead of being dropped.
+    if !delegate_runtime_slash {
+        if trimmed.starts_with('/') {
+            state.slash_frecency.record_usage(trimmed);
+            return execute_local_slash_or_prompt(state, raw);
+        }
+        state.push_user_message(&raw);
+        state.scroll_offset = 0;
+        return KeyDispatchOutcome::PromptSubmit(raw);
+    }
+
     match parse_composer_submission(&raw) {
         ComposerSubmission::Empty => KeyDispatchOutcome::None,
         ComposerSubmission::InlineShell {
@@ -610,19 +595,17 @@ pub(super) fn apply_submitted_text(
         }
         ComposerSubmission::SlashCommand(trimmed) => {
             state.slash_frecency.record_usage(&trimmed);
-            if delegate_runtime_slash && TuiAppState::is_runtime_handled_slash_command(&trimmed) {
+            if TuiAppState::is_runtime_handled_slash_command(&trimmed) {
                 return delegate_command(state, &trimmed);
             }
             match state.execute_slash_command(&raw) {
                 SlashCommandEffect::Quit => KeyDispatchOutcome::Quit,
                 SlashCommandEffect::Copy(text) => KeyDispatchOutcome::Copy(text),
-                SlashCommandEffect::SettingChanged { key, value } if delegate_runtime_slash => {
+                SlashCommandEffect::SettingChanged { key, value } => {
                     let change = state.new_setting_change(key, &value);
                     KeyDispatchOutcome::ChangeSetting { key, change }
                 }
-                SlashCommandEffect::Handled | SlashCommandEffect::SettingChanged { .. } => {
-                    KeyDispatchOutcome::None
-                }
+                SlashCommandEffect::Handled => KeyDispatchOutcome::None,
                 SlashCommandEffect::NotASlashCommand => {
                     state.push_user_message(&raw);
                     state.scroll_offset = 0;
@@ -634,6 +617,21 @@ pub(super) fn apply_submitted_text(
             state.push_user_message(&text);
             state.scroll_offset = 0;
             KeyDispatchOutcome::PromptSubmit(text)
+        }
+    }
+}
+
+fn execute_local_slash_or_prompt(state: &mut TuiAppState, raw: String) -> KeyDispatchOutcome {
+    match state.execute_slash_command(&raw) {
+        SlashCommandEffect::Quit => KeyDispatchOutcome::Quit,
+        SlashCommandEffect::Copy(text) => KeyDispatchOutcome::Copy(text),
+        SlashCommandEffect::Handled | SlashCommandEffect::SettingChanged { .. } => {
+            KeyDispatchOutcome::None
+        }
+        SlashCommandEffect::NotASlashCommand => {
+            state.push_user_message(&raw);
+            state.scroll_offset = 0;
+            KeyDispatchOutcome::PromptSubmit(raw)
         }
     }
 }

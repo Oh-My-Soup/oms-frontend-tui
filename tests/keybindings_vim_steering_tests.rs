@@ -145,8 +145,12 @@ app.transcript.search: "ctrl+f"
     // Overridden `ctrl+f` now opens transcript search directly through terminal dispatch
     assert_eq!(
         dispatch_terminal_key(&mut state, ctrl('f')),
-        KeyDispatchOutcome::Action(TuiAction::OpenTranscriptSearch)
+        KeyDispatchOutcome::None
     );
+    assert!(matches!(
+        state.overlay(),
+        Some(Overlay::TranscriptSearch(_))
+    ));
     state.close_overlay();
 
     // `/hotkeys` opens the binding-aware overlay showing custom bindings & conflicts

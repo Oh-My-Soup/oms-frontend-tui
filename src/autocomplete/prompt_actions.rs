@@ -1,4 +1,4 @@
-//! `#` prompt actions (`#copy`, `#undo`, `#start`, `#end`) and `#<num>` PR/issue refs (`P0-22`).
+//! `#` prompt actions (`#copy`, `#undo`, `#start`, `#end`) and `#<num>` PR/issue refs.
 
 use crate::{slash::subsequence_score, tsp::sanitize_single_line};
 

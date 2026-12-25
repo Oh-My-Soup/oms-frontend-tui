@@ -660,54 +660,250 @@ async fn frame_loop_emits_distinct_osc8_hyperlink_ids_across_assistant_messages(
 }
 
 #[tokio::test]
-async fn mouse_copy_on_select_writes_osc52_silently_without_adding_transcript_notice() {
-    use std::sync::Mutex;
+async fn host_ui_dialog_answer_guard_blocks_premature_enter_pasted_keys_and_bursts() {
+    use oms_contracts::{HostUiRequest, HostUiResponse};
 
-    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    use crate::approval::UntrustedFrontendUiHandle;
 
-    static COPIED_OSC52: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let (session, _channel) = new_session(4);
+    let (untrusted_handle, mut host_ui_rx) = UntrustedFrontendUiHandle::new_channel(8);
+    let mut session = session.with_untrusted_ui_handle(untrusted_handle);
 
-    fn capture_osc52(text: &str) -> std::io::Result<()> {
-        COPIED_OSC52
-            .lock()
-            .map_err(|_| std::io::Error::other("lock poisoned"))?
-            .push(text.to_owned());
-        Ok(())
-    }
+    // Scenario 1: User was typing "fix the parser" when SelectOption arrives 80ms before Enter.
+    session.state.composer.set_text("fix the parser");
+    session
+        .state
+        .apply_event(&EngineEvent::HostUiRequested(HostUiRequest::SelectOption {
+            request_id: "ask-guard-1".to_owned(),
+            prompt: "Choose target".to_owned(),
+            options: vec!["first".to_owned(), "second".to_owned()],
+        }));
 
-    if let Ok(mut guard) = COPIED_OSC52.lock() {
-        guard.clear();
-    }
+    let start = Instant::now();
+    let at = |millis| start + Duration::from_millis(millis);
+    session.frame_drawn(SCREEN, at(0));
 
-    let (mut session, _channel) = new_session(4);
-    session.state.chrome.show_welcome = false;
-    session.terminal_clipboard = Some(capture_osc52);
-    session.state.push_user_message("select_me_cleanly");
-    let before_len = session.state.transcript.len();
-    session.mouse.record_viewport(
-        Rect::new(0, 0, 40, 4),
-        vec![" select_me_cleanly".to_owned()],
+    // Enter 80ms after frame draw MUST NOT answer the dialog!
+    session
+        .receive(press(KeyCode::Enter), at(80))
+        .await
+        .unwrap();
+    assert!(session.state.dock.pending_host_ui.is_some());
+    assert_eq!(host_ui_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+    assert_eq!(session.state.composer.text(), "fix the parser");
+
+    // Unrelated typing restarts settle timer so Enter 100ms later is also ignored.
+    session
+        .receive(press(KeyCode::Char('x')), at(2_000))
+        .await
+        .unwrap();
+    session
+        .receive(press(KeyCode::Enter), at(2_100))
+        .await
+        .unwrap();
+    assert!(session.state.dock.pending_host_ui.is_some());
+    assert_eq!(host_ui_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+
+    // PastedKey and BurstKey NEVER answer a visible HostUiRequest dialog even after settle time!
+    let raw_enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    session
+        .receive(TerminalInputEvent::PastedKey(raw_enter), at(5_000))
+        .await
+        .unwrap();
+    session
+        .receive(TerminalInputEvent::BurstKey(raw_enter), at(6_000))
+        .await
+        .unwrap();
+    session
+        .receive(repeat(KeyCode::Enter), at(7_000))
+        .await
+        .unwrap();
+    assert!(session.state.dock.pending_host_ui.is_some());
+    assert_eq!(host_ui_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+
+    // Also verified via direct handle_input_event for PastedKey / BurstKey.
+    session
+        .handle_input_event(TerminalInputEvent::PastedKey(raw_enter))
+        .await
+        .unwrap();
+    session
+        .handle_input_event(TerminalInputEvent::BurstKey(raw_enter))
+        .await
+        .unwrap();
+    assert!(session.state.dock.pending_host_ui.is_some());
+
+    // After a deliberate pause, Down + Enter answers cleanly with OptionSelected(1).
+    session
+        .receive(press(KeyCode::Down), at(8_000))
+        .await
+        .unwrap();
+    session
+        .receive(press(KeyCode::Enter), at(8_050))
+        .await
+        .unwrap();
+    assert!(session.state.dock.pending_host_ui.is_none());
+    assert_eq!(
+        host_ui_rx.try_recv().ok(),
+        Some(HostUiResponse::OptionSelected {
+            request_id: "ask-guard-1".to_owned(),
+            index: 1,
+        })
     );
 
-    for (kind, col) in [
-        (MouseEventKind::Down(MouseButton::Left), 1),
-        (MouseEventKind::Drag(MouseButton::Left), 17),
-        (MouseEventKind::Up(MouseButton::Left), 17),
-    ] {
+    // Scenario 2: PromptInput ignores premature Enter and PastedKey(Enter), then allows normal
+    // typing + Enter once settled.
+    session
+        .state
+        .apply_event(&EngineEvent::HostUiRequested(HostUiRequest::PromptInput {
+            request_id: "ask-guard-2".to_owned(),
+            prompt: "Enter version".to_owned(),
+            placeholder: None,
+        }));
+    session.frame_drawn(SCREEN, at(9_000));
+    session
+        .receive(press(KeyCode::Enter), at(9_080))
+        .await
+        .unwrap();
+    session
+        .receive(TerminalInputEvent::PastedKey(raw_enter), at(10_500))
+        .await
+        .unwrap();
+    assert!(session.state.dock.pending_host_ui.is_some());
+
+    // After pause (11_300 >= 10_500 + 700), typing "v2" and hitting Enter submits immediately.
+    session
+        .receive(press(KeyCode::Char('v')), at(11_300))
+        .await
+        .unwrap();
+    session
+        .receive(press(KeyCode::Char('2')), at(11_330))
+        .await
+        .unwrap();
+    session
+        .receive(press(KeyCode::Enter), at(11_360))
+        .await
+        .unwrap();
+    assert!(session.state.dock.pending_host_ui.is_none());
+    assert_eq!(
+        host_ui_rx.try_recv().ok(),
+        Some(HostUiResponse::InputProvided {
+            request_id: "ask-guard-2".to_owned(),
+            value: "v2".to_owned(),
+        })
+    );
+}
+
+#[tokio::test]
+async fn prompt_input_accepts_early_typing_and_burst_keys_while_still_guarding_enter() {
+    use oms_contracts::{HostUiRequest, HostUiResponse};
+
+    use crate::approval::UntrustedFrontendUiHandle;
+
+    let (session, _channel) = new_session(4);
+    let (untrusted_handle, mut host_ui_rx) = UntrustedFrontendUiHandle::new_channel(8);
+    let mut session = session.with_untrusted_ui_handle(untrusted_handle);
+
+    // Scenario 1: Typing "v2.0.1" starting 300ms after PromptInput opens (120ms between keys)
+    // must populate the input field immediately while still guarding premature Enter.
+    session
+        .state
+        .apply_event(&EngineEvent::HostUiRequested(HostUiRequest::PromptInput {
+            request_id: "prompt-early-1".to_owned(),
+            prompt: "Release tag".to_owned(),
+            placeholder: Some("v0.1.0".to_owned()),
+        }));
+    let start = Instant::now();
+    let at = |millis| start + Duration::from_millis(millis);
+    session.frame_drawn(SCREEN, at(0));
+
+    let mut ts = 300u64;
+    for ch in "v2.0.1".chars() {
         session
-            .handle_input_event(TerminalInputEvent::Mouse(MouseEvent {
-                kind,
-                column: col,
-                row: 0,
-                modifiers: KeyModifiers::NONE,
-            }))
+            .receive(press(KeyCode::Char(ch)), at(ts))
             .await
             .unwrap();
+        ts += 120;
     }
+    assert_eq!(session.state.host_ui_dialog.input_text(), "v2.0.1");
 
-    let captured = COPIED_OSC52.lock().unwrap().clone();
-    assert_eq!(captured, vec!["select_me_cleanly".to_owned()]);
-    assert_eq!(session.state.transcript.len(), before_len);
+    // Enter immediately after early typing is still held back until the settle pause elapses.
+    session
+        .receive(press(KeyCode::Enter), at(ts))
+        .await
+        .unwrap();
+    assert!(session.state.dock.pending_host_ui.is_some());
+    assert_eq!(host_ui_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+
+    // After the settle pause, Enter submits the typed value intact.
+    session
+        .receive(press(KeyCode::Enter), at(ts + 700))
+        .await
+        .unwrap();
+    assert!(session.state.dock.pending_host_ui.is_none());
+    assert_eq!(
+        host_ui_rx.try_recv().ok(),
+        Some(HostUiResponse::InputProvided {
+            request_id: "prompt-early-1".to_owned(),
+            value: "v2.0.1".to_owned(),
+        })
+    );
+
+    // Scenario 2: Slow-connection / PTY burst ("json" in one write -> BurstKey for j, s, n)
+    // into a dialog open >1s must insert every letter and let a following Enter submit "json".
+    session
+        .state
+        .apply_event(&EngineEvent::HostUiRequested(HostUiRequest::PromptInput {
+            request_id: "prompt-burst-2".to_owned(),
+            prompt: "Output format".to_owned(),
+            placeholder: None,
+        }));
+    let start2 = Instant::now();
+    let at2 = |millis| start2 + Duration::from_millis(millis);
+    session.frame_drawn(SCREEN, at2(0));
+
+    let mut detector = BurstDetector::default();
+    let mut burst_events = Vec::new();
+    for ch in "json".chars() {
+        detector.push(
+            Event::Key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE)),
+            &mut burst_events,
+        );
+    }
+    detector.finish(&mut burst_events);
+    assert!(
+        burst_events
+            .iter()
+            .any(|ev| matches!(ev, TerminalInputEvent::BurstKey(_))),
+        "expected BurstDetector to emit BurstKey events for `json`: {burst_events:?}"
+    );
+    for event in burst_events {
+        session.receive(event, at2(1_500)).await.unwrap();
+    }
+    assert_eq!(session.state.host_ui_dialog.input_text(), "json");
+
+    // BurstKey(Enter) from an unmarked paste MUST still be blocked!
+    session
+        .receive(
+            TerminalInputEvent::BurstKey(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            at2(1_510),
+        )
+        .await
+        .unwrap();
+    assert!(session.state.dock.pending_host_ui.is_some());
+    assert_eq!(host_ui_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+
+    // Deliberate Key(Enter) after settle submits "json".
+    session
+        .receive(press(KeyCode::Enter), at2(2_300))
+        .await
+        .unwrap();
+    assert_eq!(
+        host_ui_rx.try_recv().ok(),
+        Some(HostUiResponse::InputProvided {
+            request_id: "prompt-burst-2".to_owned(),
+            value: "json".to_owned(),
+        })
+    );
 }
 
 #[test]

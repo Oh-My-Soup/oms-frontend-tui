@@ -1,9 +1,9 @@
-//! Typed TUI actions and composer submission parsing (`P0-21`, `P0-23`, `P0-25`).
+//! Typed TUI actions and composer submission parsing.
 //!
 //! **Security Note (`R16`)**: `TuiAction` NEVER carries capability approval decisions;
 //! approvals travel exclusively through [`crate::approval::TrustedTuiApprovalChannel`].
 
-use oms_contracts::{BranchId, HostUiResponse, ModelRole, SessionId};
+use oms_contracts::{BranchId, HostUiResponse, SessionId};
 
 use crate::{
     composer::ComposerAttachment, overlay::SetupWizardResult, steering::SteeringKind,
@@ -107,18 +107,8 @@ pub enum TuiAction {
     OpenAgentHub,
     /// Open the model picker (`Alt+P` session-temp vs `Alt+M` persistent).
     OpenModelPicker { persistent: bool },
-    /// Open the thinking effort selector overlay.
-    OpenThinkingSelector,
-    /// Open the transcript search overlay (`Alt+/`).
-    OpenTranscriptSearch,
     /// Request a full screen redraw (`Alt+L`).
     RedrawScreen,
-    /// Toggle inline link hints (`Alt+O`).
-    ToggleLinkHints { enabled: bool },
-    /// Toggle thinking trace visibility independently (`Ctrl+T`).
-    ToggleThinking { visible: bool },
-    /// Cycle tool card visibility (`Ctrl+Shift+O`).
-    CycleToolVisibility { visibility: ToolOutputVisibility },
     /// Ordinary non-security host UI response (`HostUiPort`, strictly isolated from `R16`).
     HostUiResponded(HostUiResponse),
     /// User selected a model in the Model Picker/Hub.
@@ -126,7 +116,6 @@ pub enum TuiAction {
         model_id: String,
         provider: String,
         persistent: bool,
-        role: Option<ModelRole>,
     },
     /// User selected a thinking effort in the Thinking Selector.
     SelectThinkingEffort { effort: ThinkingEffort },
@@ -144,14 +133,6 @@ pub enum TuiAction {
     DeleteSession { session_id: SessionId },
     /// User toggled pin state on a stored session in the enhanced `/resume` picker.
     TogglePinSession { session_id: SessionId, pinned: bool },
-    /// Raw keyboard passthrough bytes for an interactive PTY console overlay.
-    PtyInput { pty_id: String, data: Vec<u8> },
-    /// Terminal resize notification for an interactive PTY console overlay.
-    PtyResize {
-        pty_id: String,
-        cols: u16,
-        rows: u16,
-    },
     /// Operator decision on the pasted-secret guard prompt (never carries raw secret bytes).
     PastedSecretDecision {
         detected_kind: String,
@@ -185,7 +166,7 @@ pub enum TuiAction {
     CompleteSetup(SetupWizardResult),
 }
 
-/// Classification of a submitted composer draft (`P0-23`).
+/// Classification of a submitted composer draft.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ComposerSubmission {
     /// Empty or whitespace-only draft.
@@ -210,7 +191,7 @@ pub enum ComposerSubmission {
     Prompt(String),
 }
 
-/// Parse a submitted draft into its semantic [`ComposerSubmission`] variant (`P0-23`).
+/// Parse a submitted draft into its semantic [`ComposerSubmission`] variant.
 ///
 /// Handles:
 /// - `!!<cmd>` -> inline shell excluded from LLM context

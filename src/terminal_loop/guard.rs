@@ -5,8 +5,8 @@ use std::io;
 use crossterm::{
     cursor::Show,
     event::{
-        DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-        KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+        DisableBracketedPaste, EnableBracketedPaste, KeyboardEnhancementFlags,
+        PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
     },
     execute,
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
@@ -16,13 +16,12 @@ use super::panic_report;
 use crate::terminal_caps::ViewportMode;
 
 /// RAII terminal mode guard entering raw mode, optional alternate screen (`Fullscreen` vs `Inline`),
-/// bracketed paste, optional mouse capture, and best-effort Kitty keyboard enhancement on
-/// creation, and unconditionally restoring everything on `restore()` or `Drop` (including panics).
+/// bracketed paste, and best-effort Kitty keyboard enhancement on creation, and unconditionally
+/// restoring everything on `restore()` or `Drop` (including panics).
 pub struct TerminalGuard {
     active: bool,
     viewport_mode: ViewportMode,
     keyboard_enhanced: bool,
-    mouse_captured: bool,
 }
 
 impl TerminalGuard {
@@ -31,13 +30,7 @@ impl TerminalGuard {
     /// enhancement. `Enter`, `Tab` and `Backspace` stay as they were in that protocol, so their
     /// repeats look like new presses.
     pub fn enter() -> io::Result<Self> {
-        Self::enter_with_mode(ViewportMode::Fullscreen, false)
-    }
-
-    /// Enter terminal modes like [`Self::enter`], optionally enabling terminal mouse capture
-    /// (`EnableMouseCapture` / `DisableMouseCapture` on restore and drop).
-    pub fn enter_with_mouse(capture_mouse: bool) -> io::Result<Self> {
-        Self::enter_with_mode(ViewportMode::Fullscreen, capture_mouse)
+        Self::enter_with_mode(ViewportMode::Fullscreen)
     }
 
     /// Enter terminal modes using the selected [`ViewportMode`] (`Fullscreen` uses the alternate
@@ -46,7 +39,7 @@ impl TerminalGuard {
         clippy::let_underscore_must_use,
         reason = "best-effort cleanup; the original setup error is the one returned"
     )]
-    pub fn enter_with_mode(viewport_mode: ViewportMode, capture_mouse: bool) -> io::Result<Self> {
+    pub fn enter_with_mode(viewport_mode: ViewportMode) -> io::Result<Self> {
         enable_raw_mode()?;
         let mut stdout = io::stdout();
         let entered = if viewport_mode == ViewportMode::Fullscreen {
@@ -60,15 +53,10 @@ impl TerminalGuard {
             if cfg!(windows) { Ok(()) } else { paste_marks }
         });
         if let Err(err) = entered {
-            let _ = leave_screen(&mut stdout, viewport_mode, false);
+            let _ = leave_screen(&mut stdout, viewport_mode);
             let _ = disable_raw_mode();
             return Err(err);
         }
-        let mouse_captured = if capture_mouse {
-            execute!(stdout, EnableMouseCapture).is_ok()
-        } else {
-            false
-        };
         let keyboard_enhanced = if env_supports_kitty_keyboard_enhancement() {
             execute!(
                 stdout,
@@ -86,34 +74,12 @@ impl TerminalGuard {
             active: true,
             viewport_mode,
             keyboard_enhanced,
-            mouse_captured,
         })
     }
 
     /// Active [`ViewportMode`] (`Fullscreen` vs `Inline`) managed by this guard.
     pub const fn viewport_mode(&self) -> ViewportMode {
         self.viewport_mode
-    }
-
-    /// Whether mouse capture is currently enabled on this guard.
-    pub const fn is_mouse_captured(&self) -> bool {
-        self.mouse_captured
-    }
-
-    /// Dynamically toggle terminal mouse capture while the guard is active.
-    pub fn set_mouse_capture(&mut self, enabled: bool) -> io::Result<()> {
-        if !self.active || self.mouse_captured == enabled {
-            return Ok(());
-        }
-        let mut stdout = io::stdout();
-        if enabled {
-            execute!(stdout, EnableMouseCapture)?;
-            self.mouse_captured = true;
-        } else {
-            execute!(stdout, DisableMouseCapture)?;
-            self.mouse_captured = false;
-        }
-        Ok(())
     }
 
     /// Explicitly restore terminal state early before `Drop`.
@@ -129,8 +95,7 @@ impl TerminalGuard {
         } else {
             Ok(())
         };
-        let mouse_was_captured = std::mem::replace(&mut self.mouse_captured, false);
-        let screen_res = leave_screen(&mut stdout, self.viewport_mode, mouse_was_captured);
+        let screen_res = leave_screen(&mut stdout, self.viewport_mode);
         let raw_res = disable_raw_mode();
         panic_report::print_held();
         kb_res.and(screen_res).and(raw_res)
@@ -150,8 +115,7 @@ impl Drop for TerminalGuard {
                 self.keyboard_enhanced = false;
                 let _ = execute!(stdout, PopKeyboardEnhancementFlags);
             }
-            let mouse_was_captured = std::mem::replace(&mut self.mouse_captured, false);
-            let _ = leave_screen(&mut stdout, self.viewport_mode, mouse_was_captured);
+            let _ = leave_screen(&mut stdout, self.viewport_mode);
             let _ = disable_raw_mode();
             panic_report::print_held();
         }
@@ -160,16 +124,7 @@ impl Drop for TerminalGuard {
 
 /// Undo the screen modes of [`TerminalGuard::enter_with_mode`]. The first error does not keep
 /// the others from being undone.
-fn leave_screen(
-    stdout: &mut io::Stdout,
-    viewport_mode: ViewportMode,
-    mouse_captured: bool,
-) -> io::Result<()> {
-    let mouse_res = if mouse_captured {
-        execute!(stdout, DisableMouseCapture)
-    } else {
-        Ok(())
-    };
+fn leave_screen(stdout: &mut io::Stdout, viewport_mode: ViewportMode) -> io::Result<()> {
     let paste_res = execute!(stdout, DisableBracketedPaste);
     let screen_res = if viewport_mode == ViewportMode::Fullscreen {
         execute!(stdout, LeaveAlternateScreen, Show)
@@ -178,9 +133,9 @@ fn leave_screen(
     };
     if cfg!(windows) {
         // An old Windows console never had the paste mode.
-        return mouse_res.and(screen_res);
+        return screen_res;
     }
-    mouse_res.and(paste_res).and(screen_res)
+    paste_res.and(screen_res)
 }
 
 /// Whether the terminal shows 24-bit colors wrongly, as Terminal on older versions of macOS does.

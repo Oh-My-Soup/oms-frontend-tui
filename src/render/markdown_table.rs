@@ -1,4 +1,4 @@
-//! Fitted GFM pipe-table parser & box-drawn renderer with streaming open-row hold (`P0-26`).
+//! Fitted GFM pipe-table parser & box-drawn renderer with streaming open-row hold.
 
 use ratatui::{
     style::{Modifier, Style},

@@ -1,5 +1,5 @@
 //! Fuzzy subsequence + description scoring, frecency ranking, and dynamic state badges
-//! for the `/` slash-command completion popup (`P0-22`).
+//! for the `/` slash-command completion popup.
 
 use std::collections::HashMap;
 
@@ -7,13 +7,6 @@ use crate::{composer::ComposerShapeId, theme::ThinkingEffort};
 
 /// Maximum distinct slash commands tracked in the frecency table (`CS-37`).
 pub const MAX_FRECENCY_COMMANDS: usize = 256;
-
-/// Metadata for a host-provided skill available for mid-prompt `/skill:<name>` completion.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SkillCompletionEntry {
-    pub name: String,
-    pub description: String,
-}
 
 /// Dynamic runtime context used to render right-aligned state badges and dynamic completions
 /// inside the `/` slash popup (e.g. `Context: 42%`, `/model <id>`, `/export <path>`).
@@ -27,7 +20,6 @@ pub struct SlashBadgeContext {
     pub expanded: bool,
     pub available_models: Vec<String>,
     pub workspace_paths: Vec<String>,
-    pub available_skills: Vec<SkillCompletionEntry>,
 }
 
 impl SlashBadgeContext {

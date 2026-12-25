@@ -1,4 +1,4 @@
-//! Grapheme-aware vertical caret motion, word motion/deletion, and char jump helpers (`P0-21`).
+//! Grapheme-aware vertical caret motion, word motion/deletion, and char jump helpers.
 
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;

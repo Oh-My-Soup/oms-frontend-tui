@@ -21,12 +21,15 @@ use tokio::{
 use super::{
     answer_guard::{AnswerGuard, SETTLE_TIME},
     clipboard,
-    external_editor::run_external_editor_blocking,
+    external_editor::{
+        EditorSignalShield, ExternalEditorActiveGuard, ExternalEditorTracker,
+        run_external_editor_with_shield,
+    },
     guard::{TerminalGuard, env_lacks_true_color},
+    host_ui_keys::{HostUiKey, HostUiKeyKind, host_ui_key},
     input_pump::pump_terminal_input,
     keys::{KeyDispatchOutcome, dispatch_terminal_key_inner},
     messages::{InteractiveRuntimeUpdate, TerminalInputEvent, WorkerRequest},
-    mouse::{MouseDispatchOutcome, TranscriptMouseController},
     overlay_keys::{PanelEffect, effect_on_overlay, type_into_filter},
 };
 use crate::{
@@ -43,7 +46,7 @@ use crate::{
     settings::SettingKey,
     steering::SteeringQueue,
     terminal_caps::ViewportMode,
-    theme::OmsTheme,
+    theme::{OmsTheme, ThinkingEffort},
     tsp::sanitize_terminal_text,
 };
 
@@ -98,9 +101,9 @@ pub struct InteractiveTuiSession {
     owns_terminal_lifecycle: bool,
     /// Draft captured when `Ctrl+G` requests suspending the terminal to invoke `$EDITOR`.
     pending_external_editor: Option<String>,
+    /// Shared flag & grace-window tracker active while an external `$EDITOR` runs (`Ctrl+G`).
+    external_editor_tracker: ExternalEditorTracker,
     pub(super) answer_guard: AnswerGuard,
-    /// Mouse controller for wheel velocity, drag/click selection, copy-on-select, and scrollbar.
-    pub mouse: TranscriptMouseController,
 }
 
 /// What a key can change before it turns out that its request cannot be delivered.
@@ -110,6 +113,8 @@ struct BeforeKey {
     transcript_len: usize,
     scroll_offset: usize,
     overlay: Option<Overlay>,
+    model_label: String,
+    thinking_effort: ThinkingEffort,
 }
 
 /// Pending non-security `HostUiRequest` state captured before key dispatch so a full
@@ -159,15 +164,18 @@ impl InteractiveTuiSession {
             needs_full_redraw: false,
             owns_terminal_lifecycle: false,
             pending_external_editor: None,
+            external_editor_tracker: ExternalEditorTracker::default(),
             answer_guard: AnswerGuard::new(SETTLE_TIME),
-            mouse: TranscriptMouseController::new(),
         }
     }
 
-    /// Enable or disable optional terminal mouse capture (wheel scroll, selection, scrollbar).
-    pub fn with_mouse_capture(mut self, enabled: bool) -> Self {
-        self.state.chrome.mouse_capture = enabled;
-        self
+    /// Shared flag set to `true` while the terminal is suspended for an external `$EDITOR`
+    /// invocation (`Ctrl+G`) and for a brief post-exit grace window after raw mode resumes.
+    ///
+    /// Hosts listening for `SIGINT` / `SIGQUIT` can check this flag so signals sent to the
+    /// foreground editor do not terminate the parent TUI session.
+    pub fn external_editor_active_flag(&self) -> Arc<AtomicBool> {
+        self.external_editor_tracker.flag()
     }
 
     /// Attach an [`UntrustedFrontendUiHandle`] for routing `HostUiResponse` replies cleanly
@@ -222,9 +230,9 @@ impl InteractiveTuiSession {
     ///
     /// - Pastes while an approval modal is active are dropped (`R16`).
     /// - Pastes while a filterable panel is open go into its filter.
-    /// - Pastes containing detected secrets open the redacted confirmation prompt (`P0-24`).
+    /// - Pastes containing detected secrets open the redacted confirmation prompt.
     /// - Large pastes (`> 10` lines or `> 1,000` chars) auto-collapse into editable `[Paste #N]`
-    ///   chips unless `Ctrl+Shift+V` armed raw paste (`P0-24`).
+    ///   chips unless `Ctrl+Shift+V` armed raw paste.
     pub fn handle_paste(&mut self, text: &str) {
         if self.state.approval_modal.is_some() {
             return;
@@ -232,23 +240,16 @@ impl InteractiveTuiSession {
         self.state.enable_oh_my_soup();
         let clean = sanitize_pasted_text(text);
         if self.state.has_active_overlay() {
-            if let Some(Overlay::PtyConsole(pty)) = self.state.overlay() {
-                let pty_id = pty.pty_id().to_owned();
-                self.dispatch_tui_action(
-                    TuiAction::PtyInput {
-                        pty_id,
-                        data: clean.into_bytes(),
-                    },
-                    None,
-                    None,
-                );
-            } else {
-                type_into_filter(&mut self.state, &clean);
-            }
+            type_into_filter(&mut self.state, &clean);
             return;
         }
-        if self.state.dock.pending_host_ui.is_some() && !self.state.host_ui_dialog.is_hidden() {
-            self.state.host_ui_dialog.push_str(&clean);
+        if self.state.open_host_ui_dialog().is_some() {
+            if matches!(
+                self.state.dock.pending_host_ui,
+                Some(HostUiRequest::PromptInput { .. })
+            ) {
+                self.state.host_ui_dialog.push_str(&clean);
+            }
             return;
         }
         if clean.is_empty() {
@@ -277,13 +278,17 @@ impl InteractiveTuiSession {
             TerminalInputEvent::Key(key) => self.handle_key_event(key).await,
             TerminalInputEvent::PastedKey(key) => {
                 let acts = effect_on_overlay(&self.state, key) == PanelEffect::Act;
-                if self.state.approval_modal.is_some() || acts {
+                let blocked_host_ui =
+                    self.state.open_host_ui_dialog().is_some() && !self.is_host_ui_input_key(key);
+                if self.state.approval_modal.is_some() || acts || blocked_host_ui {
                     return Ok(false);
                 }
                 self.handle_key_event(key).await
             }
             TerminalInputEvent::BurstKey(key) => {
-                if self.state.approval_modal.is_some() {
+                let blocked_host_ui =
+                    self.state.open_host_ui_dialog().is_some() && !self.is_host_ui_input_key(key);
+                if self.state.approval_modal.is_some() || blocked_host_ui {
                     return Ok(false);
                 }
                 self.handle_key_event(key).await
@@ -292,43 +297,23 @@ impl InteractiveTuiSession {
                 self.handle_paste(&text);
                 Ok(false)
             }
-            TerminalInputEvent::Mouse(mouse) => {
-                let now = self.state.chrome.now_ms;
-                if let MouseDispatchOutcome::CopySelection(selected) =
-                    self.mouse.handle_mouse_event(&mut self.state, mouse, now)
-                {
-                    self.copy_selection(selected);
-                }
-                Ok(false)
-            }
-            TerminalInputEvent::Resize(cols, rows) => {
+            TerminalInputEvent::Resize(_, _) => {
                 self.state.clamp_scroll_to_last_layout();
-                let resize_action = if let Some(Overlay::PtyConsole(pty)) = self.state.overlay_mut()
-                {
-                    let pty_id = pty.pty_id().to_owned();
-                    pty.resize(cols, rows)
-                        .map(|(next_cols, next_rows)| TuiAction::PtyResize {
-                            pty_id,
-                            cols: next_cols,
-                            rows: next_rows,
-                        })
-                } else if let Some(pty) = self.state.background_pty_mut() {
-                    let pty_id = pty.pty_id().to_owned();
-                    pty.resize(cols, rows)
-                        .map(|(next_cols, next_rows)| TuiAction::PtyResize {
-                            pty_id,
-                            cols: next_cols,
-                            rows: next_rows,
-                        })
-                } else {
-                    None
-                };
-                if let Some(action) = resize_action {
-                    self.dispatch_tui_action(action, None, None);
-                }
                 Ok(false)
             }
         }
+    }
+
+    /// Whether `key` edits text inside an open `PromptInput` `HostUiRequest` dialog rather than
+    /// submitting or dismissing it.
+    fn is_host_ui_input_key(&self, key: KeyEvent) -> bool {
+        self.state
+            .dock
+            .pending_host_ui
+            .as_ref()
+            .and_then(|request| host_ui_key(request, key))
+            .map(HostUiKey::kind)
+            == Some(HostUiKeyKind::Input)
     }
 
     /// Process a single physical [`KeyEvent`], forwarding prompt submissions, runtime commands,
@@ -347,8 +332,22 @@ impl InteractiveTuiSession {
 
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
-        let may_submit = matches!(key.code, KeyCode::Enter | KeyCode::BackTab | KeyCode::Esc)
-            || (ctrl && !alt && matches!(key.code, KeyCode::Char('m' | 'M')))
+        let awaiting_session_delete = matches!(
+            self.state.overlay(),
+            Some(Overlay::Sessions(picker)) if picker.pending_delete().is_some()
+        );
+        let may_submit = ctrl
+            || alt
+            || awaiting_session_delete
+            || matches!(self.state.overlay(), Some(Overlay::Btw(_)))
+            || matches!(
+                key.code,
+                KeyCode::Enter
+                    | KeyCode::BackTab
+                    | KeyCode::Esc
+                    | KeyCode::Delete
+                    | KeyCode::F(2 | 5)
+            )
             || self
                 .state
                 .keybindings
@@ -379,6 +378,8 @@ impl InteractiveTuiSession {
             transcript_len: self.state.transcript.len(),
             scroll_offset: self.state.scroll_offset,
             overlay: self.state.overlay().cloned(),
+            model_label: self.state.chrome.model_label.clone(),
+            thinking_effort: self.state.chrome.thinking_effort,
         });
 
         let open_prompt = self.state.approval_modal.clone();
@@ -508,29 +509,6 @@ impl InteractiveTuiSession {
         }
     }
 
-    /// Copy mouse-selected transcript text silently via system clipboard or OSC 52 without
-    /// appending a misleading "last answer" notice into the transcript.
-    fn copy_selection(&mut self, text: String) {
-        let undelivered = match &self.clipboard_tx {
-            Some(tx) => tx.try_send(text).err().map(|error| match error {
-                TrySendError::Full(text) | TrySendError::Closed(text) => text,
-            }),
-            None => Some(text),
-        };
-        if let Some(text) = undelivered {
-            if let Some(write) = self
-                .terminal_clipboard
-                .filter(|_| text.len() <= clipboard::MAX_TEXT_BYTES)
-            {
-                #[expect(
-                    clippy::let_underscore_must_use,
-                    reason = "best-effort silent OSC 52 copy-on-select without corrupting transcript"
-                )]
-                let _ = write(&text);
-            }
-        }
-    }
-
     fn dispatch_tui_action(
         &mut self,
         action: TuiAction,
@@ -587,35 +565,37 @@ impl InteractiveTuiSession {
                 return;
             }
         }
+        if matches!(action, TuiAction::PastedSecretDecision { .. }) {
+            if let Some(tx) = &self.worker_request_tx {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "best-effort audit notice after local secret-paste choice"
+                )]
+                let _ = tx.try_send(WorkerRequest::Action(action));
+            }
+            return;
+        }
         let Some(tx) = &self.worker_request_tx else {
+            self.undo_key(before);
+            self.state.push_notice(
+                NoticeLevel::Warning,
+                "WORKER_UNCONNECTED",
+                "No runtime worker is connected; action could not be handled.",
+            );
             return;
         };
-        let is_submission = matches!(
-            action,
-            TuiAction::SubmitInlineShell { .. }
-                | TuiAction::SubmitInlineEval { .. }
-                | TuiAction::SubmitYieldQueue { .. }
-                | TuiAction::SubmitContinue
-                | TuiAction::SubmitSteering { .. }
-                | TuiAction::EnqueueFollowUp { .. }
-                | TuiAction::DequeueToComposer { .. }
-        );
         match tx.try_send(WorkerRequest::Action(action)) {
             Ok(()) => {}
             Err(TrySendError::Full(_)) => {
-                if is_submission {
-                    self.undo_key(before);
-                }
+                self.undo_key(before);
                 self.state.push_notice(
                     NoticeLevel::Warning,
                     "QUEUE_FULL",
-                    "Worker request queue is full; action retained. Wait for the active turn to finish and retry.",
+                    "Worker request queue is full; action was not applied. Wait for the active turn to finish and retry.",
                 );
             }
             Err(TrySendError::Closed(_)) => {
-                if is_submission {
-                    self.undo_key(before);
-                }
+                self.undo_key(before);
                 self.state.push_notice(
                     NoticeLevel::Warning,
                     "WORKER_CLOSED",
@@ -633,6 +613,8 @@ impl InteractiveTuiSession {
             self.state.truncate_transcript(before.transcript_len);
             self.state.scroll_offset = before.scroll_offset;
             self.state.restore_overlay(before.overlay);
+            self.state.chrome.model_label = before.model_label;
+            self.state.chrome.thinking_effort = before.thinking_effort;
         }
     }
 
@@ -689,38 +671,62 @@ impl InteractiveTuiSession {
         self.configure_terminal_hyperlinks(&caps);
         let prev_lifecycle = std::mem::replace(&mut self.owns_terminal_lifecycle, true);
 
+        let mut editor_guard: Option<ExternalEditorActiveGuard> = None;
+        let mut signal_shield: Option<EditorSignalShield> = None;
+
         let result = loop {
             let viewport_mode = self.state.chrome.viewport_mode;
-            let mut guard =
-                TerminalGuard::enter_with_mode(viewport_mode, self.state.chrome.mouse_capture)?;
+            let mut guard = TerminalGuard::enter_with_mode(viewport_mode)?;
+            // Raw mode is restored: drop the editor guard to start the post-exit grace window
+            // and release the signal shield.
+            drop(editor_guard.take());
+            let _ = signal_shield.take();
             let backend = CrosstermBackend::new(io::stdout());
             let terminal_rows = crossterm::terminal::size().map_or(24, |(_, rows)| rows);
             let mut terminal: Terminal<CrosstermBackend<Stdout>> =
                 create_terminal_for_viewport(backend, viewport_mode, terminal_rows)?;
 
-            let loop_res = self.event_loop(&mut terminal).await;
+            let next_step = loop {
+                match self.event_loop(&mut terminal).await {
+                    Ok(FrameLoopExit::Quit) => break Ok(None),
+                    Ok(FrameLoopExit::OpenExternalEditor(draft)) => {
+                        // Arm Unix SIGINT/SIGQUIT shielding BEFORE leaving raw mode. If arming
+                        // fails, stay in raw mode, warn the operator, and do not launch the editor.
+                        match EditorSignalShield::arm() {
+                            Ok(shield) => break Ok(Some((draft, shield))),
+                            Err(err) => {
+                                self.state.push_notice(
+                                    NoticeLevel::Warning,
+                                    "EDITOR",
+                                    format!(
+                                        "External editor aborted: failed to install signal shield: {err}"
+                                    ),
+                                );
+                                self.needs_full_redraw = true;
+                            }
+                        }
+                    }
+                    Err(err) => break Err(err),
+                }
+            };
             #[expect(
                 clippy::let_underscore_must_use,
                 reason = "best-effort; guard.restore() shows the cursor again and reports its result"
             )]
             let _ = terminal.show_cursor();
-            let restore_res = guard.restore();
 
-            match loop_res {
-                Ok(FrameLoopExit::Quit) => {
-                    restore_res?;
+            match next_step {
+                Ok(None) => {
+                    guard.restore()?;
                     break Ok(());
                 }
-                Ok(FrameLoopExit::OpenExternalEditor(draft)) => {
-                    restore_res?;
+                Ok(Some((draft, mut shield))) => {
+                    editor_guard = Some(self.external_editor_tracker.enter());
+                    guard.restore()?;
                     let editor_cmd = resolve_external_editor();
-                    let edit_res = tokio::task::spawn_blocking(move || {
-                        run_external_editor_blocking(&editor_cmd, &draft)
-                    })
-                    .await
-                    .map_err(|err| {
-                        io::Error::other(format!("external editor task failed: {err}"))
-                    })?;
+                    let edit_res =
+                        run_external_editor_with_shield(editor_cmd, draft, &mut shield).await;
+                    signal_shield = Some(shield);
                     match edit_res {
                         Ok(edited) => self.state.composer.apply_external_edit(edited),
                         Err(err) => {
@@ -739,12 +745,15 @@ impl InteractiveTuiSession {
                         clippy::let_underscore_must_use,
                         reason = "return the primary loop error after attempting terminal restore"
                     )]
-                    let _ = restore_res;
+                    let _ = guard.restore();
                     break Err(err);
                 }
             }
         };
 
+        drop(editor_guard);
+        let _ = signal_shield.take();
+        self.external_editor_tracker.clear_now();
         self.owns_terminal_lifecycle = prev_lifecycle;
         result
     }
@@ -797,24 +806,28 @@ impl InteractiveTuiSession {
                 .await
             {
                 Ok(FrameLoopExit::Quit) => break Ok(()),
-                Ok(FrameLoopExit::OpenExternalEditor(draft)) => match suspend_and_edit(draft) {
-                    Ok(edited) => {
-                        self.state.composer.apply_external_edit(edited);
-                        self.state.invalidate_render_cache();
-                        self.needs_full_redraw = true;
+                Ok(FrameLoopExit::OpenExternalEditor(draft)) => {
+                    let _editor_guard = self.external_editor_tracker.enter();
+                    match suspend_and_edit(draft) {
+                        Ok(edited) => {
+                            self.state.composer.apply_external_edit(edited);
+                            self.state.invalidate_render_cache();
+                            self.needs_full_redraw = true;
+                        }
+                        Err(err) => {
+                            self.state.push_notice(
+                                NoticeLevel::Warning,
+                                "EDITOR",
+                                format!("External editor failed: {err}"),
+                            );
+                            self.needs_full_redraw = true;
+                        }
                     }
-                    Err(err) => {
-                        self.state.push_notice(
-                            NoticeLevel::Warning,
-                            "EDITOR",
-                            format!("External editor failed: {err}"),
-                        );
-                        self.needs_full_redraw = true;
-                    }
-                },
+                }
                 Err(err) => break Err(err),
             }
         };
+        self.external_editor_tracker.clear_now();
         self.owns_terminal_lifecycle = prev_lifecycle;
         result
     }
@@ -842,7 +855,7 @@ impl InteractiveTuiSession {
                     metrics = self.render_frame(frame);
                 })?
                 .area;
-            if self.mouse.selection().is_none() && !metrics.hyperlinks.is_empty() {
+            if !metrics.hyperlinks.is_empty() {
                 if let Some(emit_links) = self.terminal_hyperlinks {
                     let theme = self.state.chrome.resolved_theme();
                     emit_links(
@@ -853,8 +866,6 @@ impl InteractiveTuiSession {
                     )?;
                 }
             }
-            self.mouse
-                .record_viewport(metrics.transcript_rect, metrics.visible_transcript_rows);
             self.state.clamp_scroll_to_last_layout();
             self.frame_drawn(area, Instant::now());
 
@@ -878,8 +889,7 @@ impl InteractiveTuiSession {
     }
 
     fn render_frame(&self, frame: &mut Frame<'_>) -> crate::render::FrameLayoutMetrics {
-        let metrics =
-            render_oh_my_soup_frame_with_metrics(frame, &self.state, self.mouse.selection());
+        let metrics = render_oh_my_soup_frame_with_metrics(frame, &self.state);
         if self.reduced_colors {
             reduce_to_256_colors(frame.buffer_mut());
         }

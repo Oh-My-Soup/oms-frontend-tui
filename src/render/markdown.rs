@@ -1,4 +1,4 @@
-//! Rich block and inline Markdown renderer for assistant messages (`P0-26`):
+//! Rich block and inline Markdown renderer for assistant messages:
 //! H1–H6 headings, fitted GFM tables (with streaming row hold), ordered & nested lists,
 //! task checkboxes, blockquotes, diff fences, grammar-highlighted code blocks across 11 languages,
 //! LaTeX inline & block math, OSC 8 links + `Alt+O` link hints, and ASCII box Mermaid diagrams.

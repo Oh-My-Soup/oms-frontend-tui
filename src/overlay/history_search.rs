@@ -1,4 +1,4 @@
-//! Interactive `Ctrl+R` fuzzy prompt history search picker (`P0-21`).
+//! Interactive `Ctrl+R` fuzzy prompt history search picker.
 
 use super::{SelectionStep, filter::FilterInput};
 use crate::{slash::subsequence_score, tsp::sanitize_single_line};

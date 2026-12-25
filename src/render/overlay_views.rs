@@ -1,7 +1,6 @@
 //! `PanelContent` renderers for Model Picker/Hub, Thinking Selector, `/tree`, `/rewind`,
-//! `Ctrl+R` History Search, and `Alt+/` Transcript Search (`P0-21`, `P0-25`).
+//! `Ctrl+R` History Search, and `Alt+/` Transcript Search.
 
-use oms_contracts::ModelRole;
 use ratatui::{
     style::{Modifier, Style},
     text::Span,
@@ -70,18 +69,6 @@ pub(super) fn render_model_picker<'state>(
         if entry.is_active {
             left.push(Span::styled(" · active", style(theme, theme.success)));
         }
-        if !entry.assigned_roles.is_empty() {
-            let roles = entry
-                .assigned_roles
-                .iter()
-                .map(ModelRole::as_str)
-                .collect::<Vec<_>>()
-                .join(",");
-            left.push(Span::styled(
-                format!(" [{roles}]"),
-                style(theme, theme.border_accent),
-            ));
-        }
 
         let mut badges = Vec::new();
         if entry.supports_thinking {
@@ -121,14 +108,7 @@ pub(super) fn render_model_picker<'state>(
     } else {
         "session-only (Alt+P)"
     };
-    let role_tag = picker
-        .target_role()
-        .map_or_else(String::new, |role| format!(" · role: {}", role.as_str()));
-    let count = format!(
-        "{}/{} · {mode_tag}{role_tag}",
-        visible.len(),
-        picker.total()
-    );
+    let count = format!("{}/{} · {mode_tag}", visible.len(), picker.total());
 
     let mut details = Vec::new();
     if let Some(sel) = picker.selected() {
@@ -146,7 +126,7 @@ pub(super) fn render_model_picker<'state>(
         selected: selected_range,
         entry_rows: 1,
         details,
-        hints: "↑/↓ choose · enter select · tab temp/persist · f2 role · esc close",
+        hints: "↑/↓ choose · enter select · tab temp/persist · esc close",
     }
 }
 

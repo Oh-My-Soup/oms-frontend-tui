@@ -1,4 +1,4 @@
-//! Pasted-secret confirmation overlay (`P0-24`, `CS-54`, `CS-56`).
+//! Pasted-secret confirmation overlay (`CS-54`, `CS-56`).
 //!
 //! Displays ONLY redacted secret kinds and byte length — NEVER raw secret bytes — and stays
 //! strictly isolated from [`crate::approval::TrustedTuiApprovalChannel`] (`R16`).

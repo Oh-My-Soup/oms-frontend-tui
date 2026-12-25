@@ -8,355 +8,72 @@ mod settings_command;
 mod slash_execution;
 mod tool_output;
 mod tsp_projection;
+mod types;
 mod workbench;
 
 use std::{
     collections::{BTreeMap, HashMap},
-    path::PathBuf,
     sync::{
         Mutex,
         atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering},
     },
 };
 
-use oms_contracts::{
-    ApprovalRequest, BranchId, EffectLifecycleState, HostUiRequest, LeaseEpoch, LogicalCallId,
-    ProviderFinishReason, RunId, SessionId, TurnId,
-};
+use oms_contracts::{ApprovalRequest, LogicalCallId, RunId, TurnId};
 use ratatui::text::Line;
 
 pub use self::{
-    hydration::history_tail, slash_execution::SlashCommandEffect,
+    hydration::history_tail,
+    slash_execution::SlashCommandEffect,
     tool_output::format_structured_details,
+    types::{
+        ApprovalModalSelection, ApprovalModalState, DockStatus, NoticeLevel, ThinkingTrace,
+        ToolExecutionView, TranscriptEntry, TuiLayoutMode, UiChromeConfig,
+    },
 };
 use crate::{
     actions::ToolOutputVisibility,
-    autocomplete::{
-        ActiveCompletionPopup, AutocompleteCatalog, MentionScopeId, resolve_completion_popup,
-    },
-    composer::{ComposerEditor, ComposerShapeId, VimComposerState},
+    autocomplete::{ActiveCompletionPopup, AutocompleteCatalog, resolve_completion_popup},
+    composer::{ComposerEditor, VimComposerState},
     dock_hud::DockHud,
     keybindings::KeybindingMap,
     overlay::{
         BranchGraphNode, ContextBreakdownCategory, HostUiDialogState, ModelPickerEntry, Overlay,
-        PendingChanges, PtyConsoleOverlay, RewindEntry, SubagentTreeNode, TreeNodeEntry,
+        PendingChanges, RewindEntry, SubagentTreeNode, TreeNodeEntry,
     },
-    settings::{ApprovalIndicator, SettingsSnapshot},
-    slash::{FrecencyTracker, SkillCompletionEntry, SlashBadgeContext},
-    status_presets::{StatusBarPreset, StatusSegmentMetadata, StatusSegmentRegistry},
+    settings::SettingsSnapshot,
+    slash::{FrecencyTracker, SlashBadgeContext},
+    status_presets::{StatusSegmentMetadata, StatusSegmentRegistry},
     steering::SteeringQueue,
-    terminal_caps::{TerminalCapabilities, ViewportMode},
-    theme::{AutoThemeSelector, OmsTheme, SymbolPreset, ThinkingEffort},
+    terminal_caps::TerminalCapabilities,
     tool_presenters::ToolPresenterRegistry,
     tsp::{sanitize_single_line, sanitize_terminal_text},
 };
 
-/// What an inline notice in the transcript tells.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum NoticeLevel {
-    /// The answer to a command. Nothing is wrong.
-    Info,
-    /// Something that the user asked for was done.
-    Success,
-    /// Something needs attention, such as an unknown argument or a feature that is not available.
-    Warning,
-    /// Something failed.
-    Error,
-}
-
-/// Structured view of a single tool invocation rendered in the transcript.
-///
-/// Tools NEVER emit raw ANSI; all text and `details_json` entries are sanitized
-/// and formatted cleanly by the frontend.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ToolExecutionView {
-    pub logical_call_id: LogicalCallId,
-    pub tool_name: String,
-    pub state: EffectLifecycleState,
-    pub progress_messages: Vec<String>,
-    pub bytes_processed: Option<u64>,
-    pub total_bytes: Option<u64>,
-    pub output_text: Vec<String>,
-    pub details_lines: Vec<String>,
-    pub artifacts: Vec<String>,
-    pub is_error: bool,
-    pub terminal_summary: Option<String>,
-}
-
-impl ToolExecutionView {
-    /// Whether the call has no outcome yet. It may still wait for approval.
-    pub(crate) const fn is_pending(&self) -> bool {
-        match self.state {
-            EffectLifecycleState::Proposed
-            | EffectLifecycleState::Prepared
-            | EffectLifecycleState::Authorized
-            | EffectLifecycleState::DispatchCommitted
-            | EffectLifecycleState::Dispatched => true,
-            EffectLifecycleState::Completed
-            | EffectLifecycleState::Recorded
-            | EffectLifecycleState::Failed
-            | EffectLifecycleState::Denied
-            | EffectLifecycleState::Cancelled
-            | EffectLifecycleState::OutcomeUnknown => false,
-        }
-    }
-}
-
-/// A single entry in the TUI transcript (`Main` surface region).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum TranscriptEntry {
-    User {
-        text: String,
-    },
-    Assistant {
-        turn_id: TurnId,
-        text: String,
-        completed: bool,
-        finish_reason: Option<ProviderFinishReason>,
-    },
-    Tool(ToolExecutionView),
-    Notice {
-        level: NoticeLevel,
-        code: String,
-        message: String,
-    },
-}
-
-/// Dock status bar state (`Dock` surface region).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DockStatus {
-    pub session_id: Option<SessionId>,
-    pub branch_id: Option<BranchId>,
-    pub lease_epoch: Option<LeaseEpoch>,
-    pub active_run_id: Option<RunId>,
-    pub active_turn_id: Option<TurnId>,
-    pub status_label: String,
-    pub pending_host_ui: Option<HostUiRequest>,
-    pub tsp_credits_available: usize,
-}
-
-impl Default for DockStatus {
-    fn default() -> Self {
-        Self {
-            session_id: None,
-            branch_id: None,
-            lease_epoch: None,
-            active_run_id: None,
-            active_turn_id: None,
-            status_label: "Idle".to_owned(),
-            pending_host_ui: None,
-            tsp_credits_available: crate::tsp::TSP_DEFAULT_CREDITS,
-        }
-    }
-}
-
-/// Highlighted option inside the display-only approval modal (`Layer` / `Dock` surface region).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ApprovalModalSelection {
-    ApproveOnce,
-    ApproveForScope,
-    Deny,
-}
-
-impl ApprovalModalSelection {
-    /// Move cursor up across `[ApproveOnce, ApproveForScope, Deny]`.
-    pub const fn prev(self) -> Self {
-        match self {
-            Self::ApproveOnce => Self::Deny,
-            Self::ApproveForScope => Self::ApproveOnce,
-            Self::Deny => Self::ApproveForScope,
-        }
-    }
-
-    /// Move cursor down across `[ApproveOnce, ApproveForScope, Deny]`.
-    pub const fn next(self) -> Self {
-        match self {
-            Self::ApproveOnce => Self::ApproveForScope,
-            Self::ApproveForScope => Self::Deny,
-            Self::Deny => Self::ApproveOnce,
-        }
-    }
-}
-
-/// Display-only approval modal state rendered in the `Layer` / `Dock` overlay.
-///
-/// **Security Note (`R16`)**: Mutating this display state NEVER resolves or authorizes a
-/// [`oms_contracts::ApprovalDecision`]; actual approvals travel exclusively through
-/// [`crate::approval::TrustedTuiApprovalChannel`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ApprovalModalState {
-    pub request: ApprovalRequest,
-    pub selected: ApprovalModalSelection,
-    /// Rows of the request text scrolled off above the visible part.
-    pub scroll: usize,
-}
-
-/// Thinking trace associated with an assistant turn (`thinking_text` + streamed token count).
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct ThinkingTrace {
-    pub thinking_text: String,
-    pub tokens: u64,
-}
-
-/// Rendering layout profile selector.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum TuiLayoutMode {
-    /// Automatically preserves Phase 2 contract framing for untouched `TuiAppState::new()` callers,
-    /// while activating 1:1 `oh-my-soup` `AppFrame` chrome whenever `chrome`, `composer`,
-    /// `thinking_traces`, or `scroll_offset` is configured.
-    #[default]
-    Auto,
-    /// Always render the 1:1 `oh-my-soup` graphical `AppFrame` (Welcome Card, Powerline Status Bar,
-    /// 8 Composer Shapes, `#221d1a` User Bubbles, Assistant Thinking/Markdown, Rounded Tool Cards,
-    /// Shimmering `Working…` Dock Row, and Rounded Dock `ApprovalDialog`).
-    OhMySoup,
-    /// Force Phase 2 diagnostic boxed region view.
-    Phase2Contract,
-}
-
-/// Visual chrome configuration matching `oh-my-soup` v18.20.11 1:1.
-#[derive(Debug, Clone, PartialEq)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "independent display flags exposed as public fields"
-)]
-pub struct UiChromeConfig {
-    pub version: String,
-    pub model_label: String,
-    pub thinking_effort: ThinkingEffort,
-    pub cwd_display: String,
-    pub home_dir: Option<String>,
-    pub git_branch: Option<String>,
-    pub git_dirty: bool,
-    pub context_used_tokens: u64,
-    pub context_window_tokens: u64,
-    pub composer_shape: ComposerShapeId,
-    pub theme_name: String,
-    pub custom_theme: Option<OmsTheme>,
-    pub custom_themes_dir: Option<PathBuf>,
-    pub auto_theme: Option<AutoThemeSelector>,
-    pub symbol_preset: SymbolPreset,
-    pub status_bar_preset: StatusBarPreset,
-    pub viewport_mode: ViewportMode,
-    /// Whether Vim modal composer editing is active (toggleable in `/settings`).
-    pub vim_mode: bool,
-    /// Collapse 2+ consecutive completed `read_file` tool calls into one compact summary card.
-    pub collapse_read_groups: bool,
-    /// How permission requests are answered. The status bar shows it unless it is the default.
-    pub approval: ApprovalIndicator,
-    pub show_welcome: bool,
-    pub expanded: bool,
-    pub show_thinking: bool,
-    /// Tool card body visibility mode cycled via `Ctrl+Shift+O`.
-    pub tool_visibility: ToolOutputVisibility,
-    /// Show inline numbered link hints (`[1]`, `[2]`, …) toggled via `Alt+O`.
-    pub show_link_hints: bool,
-    /// Enable terminal mouse capture in [`crate::TerminalGuard`] (wheel, selection, scrollbar).
-    pub mouse_capture: bool,
-    pub tok_per_sec: Option<f64>,
-    pub turn_started_at_ms: Option<u64>,
-    pub intro_started_at_ms: Option<u64>,
-    pub now_ms: u64,
-    pub tip_index: usize,
-    pub custom_tip: Option<String>,
-}
-
-impl Default for UiChromeConfig {
-    fn default() -> Self {
-        Self {
-            version: "0.2.0".to_owned(),
-            model_label: "Qwen3-32B FP8 (local-vllm)".to_owned(),
-            thinking_effort: ThinkingEffort::High,
-            cwd_display: "~".to_owned(),
-            home_dir: None,
-            git_branch: None,
-            git_dirty: false,
-            context_used_tokens: 0,
-            context_window_tokens: 131_072,
-            composer_shape: ComposerShapeId::Box,
-            theme_name: "dark".to_owned(),
-            custom_theme: None,
-            custom_themes_dir: None,
-            auto_theme: None,
-            symbol_preset: SymbolPreset::Unicode,
-            status_bar_preset: StatusBarPreset::Default,
-            viewport_mode: ViewportMode::Fullscreen,
-            vim_mode: false,
-            collapse_read_groups: true,
-            approval: ApprovalIndicator::Default,
-            show_welcome: true,
-            expanded: false,
-            show_thinking: false,
-            tool_visibility: ToolOutputVisibility::Collapsed,
-            show_link_hints: false,
-            mouse_capture: false,
-            tok_per_sec: None,
-            turn_started_at_ms: None,
-            intro_started_at_ms: None,
-            now_ms: 3_000,
-            tip_index: 5,
-            custom_tip: None,
-        }
-    }
-}
-
-impl UiChromeConfig {
-    /// Materialize `self.auto_theme` once against `terminal_is_light` and `self.custom_themes_dir`
-    /// into `self.theme_name` and `self.custom_theme` so 60 FPS frame draws never perform env or
-    /// filesystem I/O.
-    pub fn resolve_auto_theme(&mut self, terminal_is_light: bool) {
-        let Some(auto) = self.auto_theme.as_ref() else {
-            return;
-        };
-        let chosen = auto.selected_theme_name(terminal_is_light);
-        let env_matches = auto.appearance != crate::theme::ThemeAppearance::Auto
-            || terminal_is_light == crate::theme::terminal_is_light_from_env();
-        if let Some(builtin) = OmsTheme::builtin(chosen) {
-            self.theme_name.clone_from(&builtin.name);
-            self.custom_theme = (!env_matches).then_some(builtin);
-            return;
-        }
-        let resolved = auto.resolve(terminal_is_light, self.custom_themes_dir.as_deref());
-        self.theme_name.clone_from(&resolved.name);
-        self.custom_theme = Some(resolved);
-    }
-
-    /// Configure automatic light/dark selection and immediately materialize the resolved palette.
-    pub fn apply_auto_theme(&mut self, selector: AutoThemeSelector, terminal_is_light: bool) {
-        self.auto_theme = Some(selector);
-        self.resolve_auto_theme(terminal_is_light);
-    }
-
-    /// Resolve the active [`OmsTheme`] purely in memory (custom JSON theme, in-memory auto
-    /// built-in fallback, or explicit theme name) plus symbol preset override.
-    ///
-    /// Custom themes referenced by `auto_theme` are loaded once off the frame loop via
-    /// [`Self::resolve_auto_theme`], [`Self::apply_auto_theme`], [`TuiAppState::with_chrome`], or
-    /// [`crate::InteractiveTuiSession::new`].
-    pub fn resolved_theme(&self) -> OmsTheme {
-        let base = if let Some(custom) = &self.custom_theme {
-            custom.clone()
-        } else if let Some(auto) = &self.auto_theme {
-            auto.resolve_builtin(crate::theme::terminal_is_light_from_env())
-        } else {
-            OmsTheme::by_name_or_dark(&self.theme_name)
-        };
-        if self.symbol_preset == SymbolPreset::Unicode && self.custom_theme.is_some() {
-            base
-        } else {
-            base.with_symbol_preset(self.symbol_preset)
-        }
-    }
-}
-
 /// Interior-mutable record of the most recent transcript layout computed by the renderer.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct ScrollBounds {
     known: AtomicBool,
     max_scroll: AtomicUsize,
     /// How much `max_scroll` has changed since `scroll_offset` was set. The offset counts from the
     /// end, so without this new text would move away what somebody is reading.
     growth: AtomicIsize,
+    /// Pending transcript entry index requested by search jump (`usize::MAX` = none).
+    pending_entry_jump: AtomicUsize,
+    /// Exact scroll offset computed on layout for a pending entry jump (`usize::MAX` = none).
+    override_offset: AtomicUsize,
+}
+
+impl Default for ScrollBounds {
+    fn default() -> Self {
+        Self {
+            known: AtomicBool::new(false),
+            max_scroll: AtomicUsize::new(0),
+            growth: AtomicIsize::new(0),
+            pending_entry_jump: AtomicUsize::new(usize::MAX),
+            override_offset: AtomicUsize::new(usize::MAX),
+        }
+    }
 }
 
 impl Clone for ScrollBounds {
@@ -365,6 +82,8 @@ impl Clone for ScrollBounds {
             known: AtomicBool::new(self.known.load(Ordering::Relaxed)),
             max_scroll: AtomicUsize::new(self.max_scroll.load(Ordering::Relaxed)),
             growth: AtomicIsize::new(self.growth.load(Ordering::Relaxed)),
+            pending_entry_jump: AtomicUsize::new(self.pending_entry_jump.load(Ordering::Relaxed)),
+            override_offset: AtomicUsize::new(self.override_offset.load(Ordering::Relaxed)),
         }
     }
 }
@@ -382,23 +101,47 @@ impl ScrollBounds {
             None
         }
     }
+
+    fn clear_jump(&self) {
+        self.pending_entry_jump.store(usize::MAX, Ordering::Relaxed);
+        self.override_offset.store(usize::MAX, Ordering::Relaxed);
+    }
 }
 
-/// Interior-mutable record of how the renderer last laid out the approval request text.
+/// Interior-mutable record of how the renderer last laid out scrollable dock dialog text.
 ///
-/// Both values are zero until a prompt has been drawn, so it cannot scroll before then.
+/// Both values are zero until a dialog has been drawn, so it cannot scroll before then.
 #[derive(Debug, Default)]
-struct ApprovalViewport {
+struct ScrollViewport {
     max_scroll: AtomicUsize,
     page_rows: AtomicUsize,
 }
 
-impl Clone for ApprovalViewport {
+impl Clone for ScrollViewport {
     fn clone(&self) -> Self {
         Self {
             max_scroll: AtomicUsize::new(self.max_scroll.load(Ordering::Relaxed)),
             page_rows: AtomicUsize::new(self.page_rows.load(Ordering::Relaxed)),
         }
+    }
+}
+
+impl ScrollViewport {
+    fn reset(&self) {
+        self.max_scroll.store(0, Ordering::Relaxed);
+        self.page_rows.store(0, Ordering::Relaxed);
+    }
+
+    fn record(&self, max_scroll: usize, page_rows: usize) {
+        self.max_scroll.store(max_scroll, Ordering::Relaxed);
+        self.page_rows.store(page_rows, Ordering::Relaxed);
+    }
+
+    fn get(&self) -> (usize, usize) {
+        (
+            self.max_scroll.load(Ordering::Relaxed),
+            self.page_rows.load(Ordering::Relaxed),
+        )
     }
 }
 
@@ -448,7 +191,7 @@ pub struct TuiAppState {
     pub approval_modal: Option<ApprovalModalState>,
     pub chrome: UiChromeConfig,
     pub composer: ComposerEditor,
-    /// Host-populated autocomplete catalog (`@` mentions, `/skill:`, `#<num>` refs).
+    /// Host-populated autocomplete catalog (`#<num>` refs).
     pub autocomplete: AutocompleteCatalog,
     /// Frecency tracker boosting frequently/recently used slash commands.
     pub slash_frecency: FrecencyTracker,
@@ -470,7 +213,7 @@ pub struct TuiAppState {
     pub steering_queue: SteeringQueue,
     /// Composable multi-slot Dock HUD (`TodoHud`, `SubagentHud`, `JobLines`, `TangentsHud`, custom).
     pub dock_hud: DockHud,
-    /// Customizable status bar segment registry backing [`StatusBarPreset`].
+    /// Customizable status bar segment registry backing [`crate::StatusBarPreset`].
     pub status_segments: StatusSegmentRegistry,
     /// Live telemetry metadata rendered by status bar segments (cost, tier, daemon/mesh, etc.).
     pub status_metadata: StatusSegmentMetadata,
@@ -488,8 +231,6 @@ pub struct TuiAppState {
     pub host_ui_dialog: HostUiDialogState,
     /// Workspace file paths available for dynamic path completions (e.g. `/export <path>`).
     pub workspace_paths: Vec<String>,
-    /// Active `@` mention scope lock toggled with `Tab`.
-    pub(crate) mention_scope_lock: Option<MentionScopeId>,
     pub thinking_traces: BTreeMap<TurnId, ThinkingTrace>,
     pub scroll_offset: usize,
     pub layout_mode: TuiLayoutMode,
@@ -497,15 +238,15 @@ pub struct TuiAppState {
     pub(crate) turn_cancel_connected: bool,
     tool_index: BTreeMap<LogicalCallId, usize>,
     scroll_bounds: ScrollBounds,
-    approval_viewport: ApprovalViewport,
+    approval_viewport: ScrollViewport,
+    host_ui_viewport: ScrollViewport,
     /// How many approval prompts were shown. Tells apart prompts with the same ID.
     approval_prompts: u64,
+    /// How many `HostUiRequest` dialogs were shown. Tells apart consecutive dialogs.
+    host_ui_dialogs: u64,
     /// The panel that a key has opened. While an approval prompt is open, it is hidden and gets no
     /// keys.
     overlay: Option<Overlay>,
-    /// Detached / minimized PTY console parked in the dock. Runtime `PtyOpened` updates register
-    /// here without ever opening an overlay or clobbering an active user panel (`R16`).
-    background_pty: Option<PtyConsoleOverlay>,
     /// How many panels were opened.
     overlays_opened: u64,
     settings: SettingsSnapshot,
@@ -587,6 +328,7 @@ impl TuiAppState {
     pub(crate) fn truncate_transcript(&mut self, len: usize) {
         self.transcript.truncate(len);
         self.tool_index.retain(|_, index| *index < len);
+        self.scroll_bounds.clear_jump();
     }
 
     /// Record a user message in the transcript (sanitized of raw control escapes).
@@ -703,11 +445,10 @@ impl TuiAppState {
             expanded: self.chrome.expanded,
             available_models: self.available_model_names.clone(),
             workspace_paths: self.workspace_paths.clone(),
-            available_skills: self.autocomplete.skills.clone(),
         }
     }
 
-    /// Resolve the live unified completion popup (`/`, `/skill:`, `@`, `#`, `:emoji:`), if open.
+    /// Resolve the live unified completion popup (`/`, `#`, `:emoji:`), if open.
     ///
     /// Suppressed while Vim mode is active outside `VimMode::Insert` so modal navigation,
     /// edits (`x`, `dd`, `u`), and `:` command-line commands are never hijacked by completion.
@@ -725,22 +466,10 @@ impl TuiAppState {
             &self.autocomplete,
             &badge_ctx,
             &self.slash_frecency,
-            self.mention_scope_lock,
         )
     }
 
-    /// Populate dynamic skills available for mid-prompt `/skill:<name>` completion.
-    pub fn set_available_skills(&mut self, skills: Vec<SkillCompletionEntry>) {
-        self.autocomplete.skills = skills
-            .into_iter()
-            .map(|skill| SkillCompletionEntry {
-                name: sanitize_single_line(&skill.name),
-                description: sanitize_single_line(&skill.description),
-            })
-            .collect();
-    }
-
-    /// Populate dynamic workspace paths for `/export` and `@files` completions.
+    /// Populate dynamic workspace paths for `/export` completions.
     pub fn set_workspace_paths(&mut self, paths: Vec<String>) {
         self.workspace_paths = paths
             .into_iter()
@@ -796,6 +525,7 @@ impl TuiAppState {
     pub fn resolve_pending_host_ui(&mut self) {
         self.dock.pending_host_ui = None;
         self.host_ui_dialog.clear();
+        self.host_ui_viewport.reset();
         if self.dock.active_turn_id.is_some() {
             "Running".clone_into(&mut self.dock.status_label);
         } else {
@@ -803,8 +533,58 @@ impl TuiAppState {
         }
     }
 
+    pub(crate) fn reset_host_ui_viewport(&self) {
+        self.host_ui_viewport.reset();
+    }
+
+    /// Record how far the active `HostUiRequest` dialog text can scroll and its visible page rows.
+    pub(crate) fn record_host_ui_layout(&self, max_scroll: usize, page_rows: usize) {
+        self.host_ui_viewport.record(max_scroll, page_rows);
+    }
+
+    /// Whether the active `HostUiRequest` dialog text currently overflows its viewport.
+    pub(crate) fn host_ui_can_scroll(&self) -> bool {
+        self.host_ui_viewport.get().0 > 0
+    }
+
+    /// Scroll the active `HostUiRequest` dialog text upward by `rows`.
+    pub(crate) fn host_ui_scroll_up(&mut self, rows: usize) {
+        let (max_scroll, _) = self.host_ui_viewport.get();
+        self.host_ui_dialog.scroll_up(rows, max_scroll);
+    }
+
+    /// Scroll the active `HostUiRequest` dialog text downward by `rows`.
+    pub(crate) fn host_ui_scroll_down(&mut self, rows: usize) {
+        let (max_scroll, _) = self.host_ui_viewport.get();
+        self.host_ui_dialog.scroll_down(rows, max_scroll);
+    }
+
+    /// Scroll the active `HostUiRequest` dialog text upward by one page.
+    pub(crate) fn host_ui_page_up(&mut self) {
+        let (max_scroll, page_rows) = self.host_ui_viewport.get();
+        self.host_ui_dialog.scroll_up(page_rows, max_scroll);
+    }
+
+    /// Scroll the active `HostUiRequest` dialog text downward by one page.
+    pub(crate) fn host_ui_page_down(&mut self) {
+        let (max_scroll, page_rows) = self.host_ui_viewport.get();
+        self.host_ui_dialog.scroll_down(page_rows, max_scroll);
+    }
+
+    /// Scroll the active `HostUiRequest` dialog text to the top line.
+    pub(crate) fn host_ui_scroll_top(&mut self) {
+        self.host_ui_dialog.scroll_to_top();
+    }
+
+    /// Scroll the active `HostUiRequest` dialog text to the bottom line.
+    pub(crate) fn host_ui_scroll_bottom(&mut self) {
+        let (max_scroll, _) = self.host_ui_viewport.get();
+        self.host_ui_dialog.scroll_to_bottom(max_scroll);
+    }
+
     /// Jump transcript scroll to the top-most row (`Ctrl+Home` when composer is empty).
     pub fn scroll_to_top(&mut self) {
+        self.scroll_bounds.clear_jump();
         if let Some(max_scroll) = self.scroll_bounds.get() {
             self.scroll_offset = max_scroll;
         }
@@ -812,7 +592,23 @@ impl TuiAppState {
 
     /// Jump transcript scroll to the latest bottom row (`Ctrl+End` when composer is empty).
     pub fn scroll_to_bottom(&mut self) {
+        self.scroll_bounds.clear_jump();
         self.scroll_offset = 0;
+    }
+
+    /// Scroll the transcript so the entry at `entry_index` starts at the top of the viewport
+    /// on the next layout pass.
+    pub fn scroll_to_transcript_entry(&mut self, entry_index: usize) {
+        self.clamp_scroll_to_last_layout();
+        if entry_index >= self.transcript.len() {
+            return;
+        }
+        self.scroll_bounds
+            .override_offset
+            .store(usize::MAX, Ordering::Relaxed);
+        self.scroll_bounds
+            .pending_entry_jump
+            .store(entry_index, Ordering::Relaxed);
     }
 
     /// Record that no part of the transcript is visible.
@@ -820,12 +616,40 @@ impl TuiAppState {
         self.scroll_bounds.record(0);
     }
 
-    /// Record a layout that can scroll by `max_scroll` rows. Returns the scroll offset for it. If only
-    /// rows were added or the height has changed, the first visible row stays the same.
-    pub(crate) fn record_transcript_layout(&self, max_scroll: usize, has_same_rows: bool) -> usize {
+    /// Record a layout that can scroll by `max_scroll` rows alongside each entry's starting row.
+    /// Returns the scroll offset for it. If a search jump is pending, positions that entry at the
+    /// top of the viewport; otherwise, if only rows were added or the height changed, keeps the
+    /// first visible row steady.
+    pub(crate) fn record_transcript_layout(
+        &self,
+        max_scroll: usize,
+        has_same_rows: bool,
+        entry_start_rows: &[usize],
+    ) -> usize {
+        let pending_jump = self
+            .scroll_bounds
+            .pending_entry_jump
+            .swap(usize::MAX, Ordering::Relaxed);
+        if pending_jump != usize::MAX {
+            if let Some(&start_row) = entry_start_rows.get(pending_jump) {
+                let target_offset = max_scroll.saturating_sub(start_row);
+                self.scroll_bounds.record(max_scroll);
+                self.scroll_bounds.growth.store(0, Ordering::Relaxed);
+                self.scroll_bounds
+                    .override_offset
+                    .store(target_offset, Ordering::Relaxed);
+                return target_offset;
+            }
+        }
+        let override_off = self.scroll_bounds.override_offset.load(Ordering::Relaxed);
+        let base_offset = if override_off == usize::MAX {
+            self.scroll_offset
+        } else {
+            override_off
+        };
         let growth = match self.scroll_bounds.get() {
             // With 0 the end was visible, and it stays visible.
-            Some(previous @ 1..) if has_same_rows && self.scroll_offset > 0 => {
+            Some(previous @ 1..) if has_same_rows && base_offset > 0 => {
                 let earlier = self.scroll_bounds.growth.load(Ordering::Relaxed);
                 let added = max_scroll.checked_signed_diff(previous).unwrap_or(0);
                 earlier.saturating_add(added)
@@ -834,9 +658,7 @@ impl TuiAppState {
         };
         self.scroll_bounds.record(max_scroll);
         self.scroll_bounds.growth.store(growth, Ordering::Relaxed);
-        self.scroll_offset
-            .saturating_add_signed(growth)
-            .min(max_scroll)
+        base_offset.saturating_add_signed(growth).min(max_scroll)
     }
 
     /// Return the most recent layout `max_scroll`, if at least one frame has been rendered.
@@ -846,8 +668,14 @@ impl TuiAppState {
 
     /// Move `scroll_offset` to what the last layout has shown, if known.
     pub fn clamp_scroll_to_last_layout(&mut self) {
+        let override_off = self
+            .scroll_bounds
+            .override_offset
+            .swap(usize::MAX, Ordering::Relaxed);
         let growth = std::mem::take(self.scroll_bounds.growth.get_mut());
-        if self.scroll_offset > 0 {
+        if override_off != usize::MAX {
+            self.scroll_offset = override_off;
+        } else if self.scroll_offset > 0 {
             self.scroll_offset = self.scroll_offset.saturating_add_signed(growth);
         }
         if let Some(max_scroll) = self.scroll_bounds.get() {
@@ -872,6 +700,7 @@ impl TuiAppState {
 
     /// Scroll backward (upward) in the transcript by `rows`, clamped to the last known `max_scroll`.
     pub fn scroll_up(&mut self, rows: usize) {
+        self.scroll_bounds.clear_jump();
         self.clamp_scroll_to_last_layout();
         self.scroll_offset = self.scroll_offset.saturating_add(rows);
         self.clamp_scroll_to_last_layout();
@@ -879,6 +708,7 @@ impl TuiAppState {
 
     /// Scroll forward (downward toward latest bottom rows) in the transcript by `rows`.
     pub fn scroll_down(&mut self, rows: usize) {
+        self.scroll_bounds.clear_jump();
         self.clamp_scroll_to_last_layout();
         self.scroll_offset = self.scroll_offset.saturating_sub(rows);
     }
@@ -895,7 +725,7 @@ impl TuiAppState {
             selected: default_sel,
             scroll: 0,
         });
-        self.approval_viewport = ApprovalViewport::default();
+        self.approval_viewport = ScrollViewport::default();
         self.approval_prompts = self.approval_prompts.saturating_add(1);
         "Awaiting Trusted Approval".clone_into(&mut self.dock.status_label);
     }
@@ -905,6 +735,12 @@ impl TuiAppState {
         self.approval_modal
             .is_some()
             .then_some(self.approval_prompts)
+    }
+
+    /// The number of the visible `HostUiRequest` dialog that is open now.
+    pub(crate) fn open_host_ui_dialog(&self) -> Option<u64> {
+        (self.dock.pending_host_ui.is_some() && !self.host_ui_dialog.is_hidden())
+            .then_some(self.host_ui_dialogs)
     }
 
     /// Move the cursor up in the displayed approval dialog (display-only; `R16`).
@@ -923,18 +759,12 @@ impl TuiAppState {
 
     /// Record how far the approval request text can scroll and how many of its rows are visible.
     pub(crate) fn record_approval_layout(&self, max_scroll: usize, page_rows: usize) {
-        self.approval_viewport
-            .max_scroll
-            .store(max_scroll, Ordering::Relaxed);
-        self.approval_viewport
-            .page_rows
-            .store(page_rows, Ordering::Relaxed);
+        self.approval_viewport.record(max_scroll, page_rows);
     }
 
     /// Scroll the approval request text up by one page (display-only; `R16`).
     pub fn approval_page_up(&mut self) {
-        let max_scroll = self.approval_viewport.max_scroll.load(Ordering::Relaxed);
-        let page_rows = self.approval_viewport.page_rows.load(Ordering::Relaxed);
+        let (max_scroll, page_rows) = self.approval_viewport.get();
         if let Some(modal) = &mut self.approval_modal {
             modal.scroll = modal.scroll.min(max_scroll).saturating_sub(page_rows);
         }
@@ -942,8 +772,7 @@ impl TuiAppState {
 
     /// Scroll the approval request text down by one page (display-only; `R16`).
     pub fn approval_page_down(&mut self) {
-        let max_scroll = self.approval_viewport.max_scroll.load(Ordering::Relaxed);
-        let page_rows = self.approval_viewport.page_rows.load(Ordering::Relaxed);
+        let (max_scroll, page_rows) = self.approval_viewport.get();
         if let Some(modal) = &mut self.approval_modal {
             modal.scroll = modal.scroll.saturating_add(page_rows).min(max_scroll);
         }

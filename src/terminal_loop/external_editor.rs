@@ -1,12 +1,178 @@
-//! External `$VISUAL` / `$EDITOR` draft invocation with bounded file reads and RAII cleanup (`P0-21`).
+//! External `$VISUAL` / `$EDITOR` draft invocation with bounded file reads, signal shielding,
+//! and RAII cleanup.
 
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read as _, Write as _},
     path::{Path, PathBuf},
     process::Command,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::Duration,
 };
+
+/// Post-exit grace window keeping `external_editor_active` set to `true` briefly after the
+/// editor ends and raw mode resumes so an asynchronous host `SIGINT` task never races with a
+/// `Ctrl+C` that exited the external editor.
+pub(super) const EXTERNAL_EDITOR_EXIT_GRACE: Duration = Duration::from_millis(250);
+
+/// Tracks whether an external `$EDITOR` invocation is active (including its post-exit grace
+/// window), using a monotonic generation counter so re-entering the editor before an earlier
+/// grace timer expires never clears the new session's flag prematurely.
+#[derive(Debug, Clone)]
+pub(super) struct ExternalEditorTracker {
+    flag: Arc<AtomicBool>,
+    generation: Arc<AtomicU64>,
+    grace: Duration,
+}
+
+impl Default for ExternalEditorTracker {
+    fn default() -> Self {
+        Self::with_grace(EXTERNAL_EDITOR_EXIT_GRACE)
+    }
+}
+
+impl ExternalEditorTracker {
+    pub(super) fn with_grace(grace: Duration) -> Self {
+        Self {
+            flag: Arc::new(AtomicBool::new(false)),
+            generation: Arc::new(AtomicU64::new(0)),
+            grace,
+        }
+    }
+
+    pub(super) fn flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.flag)
+    }
+
+    /// Mark an external editor active and return an RAII guard that starts the post-exit grace
+    /// window when dropped.
+    pub(super) fn enter(&self) -> ExternalEditorActiveGuard {
+        let gen_id = self
+            .generation
+            .fetch_add(1, Ordering::SeqCst)
+            .wrapping_add(1);
+        self.flag.store(true, Ordering::SeqCst);
+        ExternalEditorActiveGuard {
+            flag: Arc::clone(&self.flag),
+            generation: Arc::clone(&self.generation),
+            expected_gen: gen_id,
+            grace: self.grace,
+        }
+    }
+
+    /// Immediately clear the active flag and invalidate any pending grace timers (e.g. when the
+    /// interactive session exits cleanly).
+    pub(super) fn clear_now(&self) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        self.flag.store(false, Ordering::SeqCst);
+    }
+}
+
+/// RAII guard marking an external editor invocation active in a shared [`AtomicBool`].
+///
+/// Sets the flag to `true` before leaving raw mode. On `Drop` (after raw mode is restored),
+/// retains `true` for [`EXTERNAL_EDITOR_EXIT_GRACE`] via a generation-guarded async timer so
+/// in-flight `SIGINT` signals delivered as the editor exits never race with the host's async
+/// signal task.
+pub(super) struct ExternalEditorActiveGuard {
+    flag: Arc<AtomicBool>,
+    generation: Arc<AtomicU64>,
+    expected_gen: u64,
+    grace: Duration,
+}
+
+impl Drop for ExternalEditorActiveGuard {
+    fn drop(&mut self) {
+        if self.grace.is_zero() {
+            if self.generation.load(Ordering::SeqCst) == self.expected_gen {
+                self.flag.store(false, Ordering::SeqCst);
+            }
+            return;
+        }
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let flag = Arc::clone(&self.flag);
+            let generation = Arc::clone(&self.generation);
+            let expected_gen = self.expected_gen;
+            let grace = self.grace;
+            handle.spawn(async move {
+                tokio::time::sleep(grace).await;
+                if generation.load(Ordering::SeqCst) == expected_gen {
+                    flag.store(false, Ordering::SeqCst);
+                }
+            });
+        } else if self.generation.load(Ordering::SeqCst) == self.expected_gen {
+            self.flag.store(false, Ordering::SeqCst);
+        }
+    }
+}
+
+/// Signal shield catching `SIGINT` (`Ctrl+C`) and `SIGQUIT` (`Ctrl+\`) on Unix while a foreground
+/// external editor shares the controlling terminal's process group so editor interrupts never
+/// terminate the parent TUI process.
+#[cfg(unix)]
+pub(super) struct EditorSignalShield {
+    sigint: tokio::signal::unix::Signal,
+    sigquit: tokio::signal::unix::Signal,
+}
+
+#[cfg(not(unix))]
+pub(super) struct EditorSignalShield;
+
+impl EditorSignalShield {
+    #[cfg(unix)]
+    pub(super) fn arm() -> io::Result<Self> {
+        use tokio::signal::unix::{SignalKind, signal};
+
+        Ok(Self {
+            sigint: signal(SignalKind::interrupt())?,
+            sigquit: signal(SignalKind::quit())?,
+        })
+    }
+
+    #[cfg(not(unix))]
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "matches the fallible Unix signature"
+    )]
+    pub(super) const fn arm() -> io::Result<Self> {
+        Ok(Self)
+    }
+}
+
+/// Run the external editor on a blocking thread while draining `SIGINT` / `SIGQUIT` on Unix so
+/// `Ctrl+C` or `Ctrl+\` inside the editor never terminates the parent TUI process.
+#[cfg(unix)]
+pub(super) async fn run_external_editor_with_shield(
+    editor_cmd: String,
+    draft: String,
+    shield: &mut EditorSignalShield,
+) -> io::Result<String> {
+    let mut task =
+        tokio::task::spawn_blocking(move || run_external_editor_blocking(&editor_cmd, &draft));
+    let joined = loop {
+        tokio::select! {
+            res = &mut task => break res,
+            _ = shield.sigint.recv() => {}
+            _ = shield.sigquit.recv() => {}
+        }
+    };
+    joined.map_err(|err| io::Error::other(format!("external editor task failed: {err}")))?
+}
+
+/// Run the external editor on a blocking thread (non-Unix platforms).
+#[cfg(not(unix))]
+pub(super) async fn run_external_editor_with_shield(
+    editor_cmd: String,
+    draft: String,
+    _shield: &mut EditorSignalShield,
+) -> io::Result<String> {
+    tokio::task::spawn_blocking(move || run_external_editor_blocking(&editor_cmd, &draft))
+        .await
+        .map_err(|err| io::Error::other(format!("external editor task failed: {err}")))?
+}
 
 /// Maximum UTF-8 bytes read back from an external editor temp file (`CS-37`).
 pub(super) const MAX_EXTERNAL_EDIT_BYTES: usize = 1024 * 1024;
@@ -421,5 +587,57 @@ mod tests {
         )
         .expect("double-quoted POSIX editor round-trip");
         assert_eq!(double_quoted, "updated\n");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn external_editor_signal_shield_survives_sigint_and_sigquit_from_editor() {
+        let mut shield = EditorSignalShield::arm().expect("arm signal shield");
+        let edited = run_external_editor_with_shield(
+            "/bin/sh -c 'kill -INT $PPID; kill -QUIT $PPID; printf \"survived\\n\" > \"$1\"' _"
+                .to_owned(),
+            "initial draft".to_owned(),
+            &mut shield,
+        )
+        .await
+        .expect("parent process must survive SIGINT and SIGQUIT sent while editor runs");
+        assert_eq!(edited, "survived\n");
+    }
+
+    #[tokio::test]
+    async fn external_editor_active_guard_keeps_flag_for_grace_window_and_survives_reentry() {
+        let tracker = ExternalEditorTracker::with_grace(Duration::from_millis(80));
+        let flag = tracker.flag();
+        assert!(!flag.load(Ordering::SeqCst));
+
+        // First editor invocation: flag stays true immediately after drop, then clears after grace.
+        let guard = tracker.enter();
+        assert!(flag.load(Ordering::SeqCst));
+        drop(guard);
+        assert!(
+            flag.load(Ordering::SeqCst),
+            "flag must stay true during post-exit grace window"
+        );
+        tokio::time::sleep(Duration::from_millis(130)).await;
+        assert!(
+            !flag.load(Ordering::SeqCst),
+            "flag must clear once grace window elapses"
+        );
+
+        // Re-entering before an earlier grace timer expires must not let the old timer clear it.
+        let first = tracker.enter();
+        drop(first);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let second = tracker.enter();
+        tokio::time::sleep(Duration::from_millis(90)).await;
+        assert!(
+            flag.load(Ordering::SeqCst),
+            "stale grace timer from first exit must not clear a re-entered editor"
+        );
+        drop(second);
+        assert!(flag.load(Ordering::SeqCst));
+        // Explicit clear_now (on session exit) clears immediately and invalidates pending timer.
+        tracker.clear_now();
+        assert!(!flag.load(Ordering::SeqCst));
     }
 }

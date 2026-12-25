@@ -14,7 +14,6 @@ mod host_ui;
 mod hotkeys;
 mod link_browser;
 mod model_picker;
-mod pty_console;
 mod rewind_overlay;
 mod secret_prompt;
 mod session_picker;
@@ -38,7 +37,6 @@ pub use self::{
     hotkeys::HotkeysOverlay,
     link_browser::{ExtractedLink, LinkBrowserOverlay, MAX_LINK_BROWSER_ITEMS},
     model_picker::{MAX_MODEL_PICKER_ENTRIES, ModelPicker, ModelPickerEntry},
-    pty_console::{MAX_PTY_SCROLLBACK_LINES, PtyConsoleOverlay, encode_key_to_pty_bytes},
     rewind_overlay::{MAX_REWIND_ENTRIES, RewindEntry, RewindOverlay},
     secret_prompt::{SecretPasteChoice, SecretPasteOverlay},
     session_picker::{SessionEntry, SessionPicker, SessionScope},
@@ -69,7 +67,6 @@ pub enum Overlay {
     Rewind(RewindOverlay),
     HistorySearch(HistorySearchOverlay),
     TranscriptSearch(TranscriptSearchOverlay),
-    PtyConsole(PtyConsoleOverlay),
     SecretPaste(SecretPasteOverlay),
     Hotkeys(HotkeysOverlay),
     Context(ContextOverlay),

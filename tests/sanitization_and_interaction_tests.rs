@@ -23,14 +23,13 @@ use oms_frontend_tui::{
     KeyDispatchOutcome, KeybindingLoadError, KeybindingMap, KeybindingProfile, KeybindingScope,
     LinkBrowserOverlay, MAX_TRANSCRIPT_SEARCH_MATCHES, NoticeLevel, OmsTheme, Overlay,
     RenderedHyperlink, RgbColor, SettingKey, SetupAuthMethod, SetupWizardResult,
-    SkillCompletionEntry, SlashCommandEffect, SteeringKind, SurfaceRegion, SymbolPreset,
-    TerminalCapabilities, ThemeAppearance, ThemeError, ThinkingEffort, TranscriptEntry,
-    TranscriptSearchOverlay, TreeFilter, TreeNodeEntry, TreeNodeRole, TreeOverlay,
-    TrustedTuiApprovalChannel, TuiAction, TuiAppState, UiChromeConfig, VimCommandAction,
-    VimComposerState, VimDispatchResult, VimMode, WorkerRequest, buffer_to_string,
-    decode_tsp_frame, dispatch_terminal_key, encode_osc8_hyperlink, encode_tsp_frame,
-    load_custom_theme_from_dir, render_oh_my_soup_frame_with_metrics,
-    render_oh_my_soup_to_test_buffer, write_osc8_hyperlinks,
+    SlashCommandEffect, SteeringKind, SurfaceRegion, SymbolPreset, TerminalCapabilities,
+    ThemeAppearance, ThemeError, ThinkingEffort, TranscriptEntry, TranscriptSearchOverlay,
+    TreeFilter, TreeNodeEntry, TreeNodeRole, TreeOverlay, TrustedTuiApprovalChannel, TuiAction,
+    TuiAppState, UiChromeConfig, VimCommandAction, VimComposerState, VimDispatchResult, VimMode,
+    WorkerRequest, buffer_to_string, decode_tsp_frame, dispatch_terminal_key,
+    encode_osc8_hyperlink, encode_tsp_frame, load_custom_theme_from_dir,
+    render_oh_my_soup_frame_with_metrics, render_oh_my_soup_to_test_buffer, write_osc8_hyperlinks,
 };
 use ratatui::{Terminal, backend::TestBackend, style::Modifier};
 use tokio::sync::{mpsc, watch};
@@ -938,7 +937,7 @@ fn osc8_hyperlink_encoder_and_markdown_links_reject_escape_injection_and_unsafe_
     let mut metrics = oms_frontend_tui::FrameLayoutMetrics::default();
     terminal
         .draw(|frame| {
-            metrics = render_oh_my_soup_frame_with_metrics(frame, &state, None);
+            metrics = render_oh_my_soup_frame_with_metrics(frame, &state);
         })
         .expect("draw markdown");
 
@@ -1118,7 +1117,7 @@ fn with_chrome_and_interactive_session_initialize_vim_mode_from_chrome_config() 
 }
 
 #[test]
-fn completion_popup_sanitizes_workspace_paths_skills_and_model_ids() {
+fn completion_popup_sanitizes_workspace_paths_and_model_ids() {
     let mut state = TuiAppState::oh_my_soup();
     state.chrome.show_welcome = false;
     state.chrome.model_label = "gpt-\u{202E}5\x1b[31m".to_owned();
@@ -1126,16 +1125,12 @@ fn completion_popup_sanitizes_workspace_paths_skills_and_model_ids() {
         "src/\u{202E}gpj.rs".to_owned(),
         "src/\x1b[31mmain.rs".to_owned(),
     ]);
-    state.set_available_skills(vec![SkillCompletionEntry {
-        name: "audit\u{202E}".to_owned(),
-        description: "Run \x1b[31msecurity\u{2066} check".to_owned(),
-    }]);
     state.set_available_model_names(vec!["claude-\u{202E}sonnet\x1b[0m".to_owned()]);
 
     let badge_ctx = state.slash_badge_context();
     assert_eq!(badge_ctx.model_label, "gpt-5");
 
-    for trigger in ["@", "/skill:", "/model "] {
+    for trigger in ["/export ", "/model "] {
         state.composer.set_text(trigger.to_owned());
         let snap = screen(&state, 100, 24);
         assert!(

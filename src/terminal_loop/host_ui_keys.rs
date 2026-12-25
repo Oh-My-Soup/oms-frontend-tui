@@ -15,6 +15,110 @@ use crate::{
     overlay::{HostUiDialogState, SelectionStep},
 };
 
+/// Guard category of a classified [`HostUiKey`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum HostUiKeyKind {
+    /// Temporarily hides/shows the dialog (`Alt+H`).
+    ToggleHide,
+    /// Navigates options or scrolls dialog text without submitting.
+    Navigate,
+    /// Edits the text field of a `PromptInput` dialog.
+    Input,
+    /// Submits, acknowledges, or dismisses the dialog (`Enter`, `Esc`, or `Space` on `Notify`).
+    Answer,
+}
+
+/// Exact semantic action of a physical key while a [`HostUiRequest`] dialog is active.
+///
+/// Single source of truth shared by both the answer guard (`session_guard.rs`) and key
+/// dispatch (`dispatch_host_ui_key`) so no answer key can ever bypass the guard (`CS-85`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum HostUiKey {
+    ToggleHide,
+    StepOption(SelectionStep),
+    ScrollUpLines(usize),
+    ScrollDownLines(usize),
+    ScrollPageUp,
+    ScrollPageDown,
+    ScrollTop,
+    ScrollBottom,
+    Type(char),
+    Backspace,
+    ClearInput,
+    Accept,
+    Dismiss,
+}
+
+impl HostUiKey {
+    /// Guard classification derived directly from the semantic key meaning.
+    pub(super) const fn kind(self) -> HostUiKeyKind {
+        match self {
+            Self::ToggleHide => HostUiKeyKind::ToggleHide,
+            Self::StepOption(_)
+            | Self::ScrollUpLines(_)
+            | Self::ScrollDownLines(_)
+            | Self::ScrollPageUp
+            | Self::ScrollPageDown
+            | Self::ScrollTop
+            | Self::ScrollBottom => HostUiKeyKind::Navigate,
+            Self::Type(_) | Self::Backspace | Self::ClearInput => HostUiKeyKind::Input,
+            Self::Accept | Self::Dismiss => HostUiKeyKind::Answer,
+        }
+    }
+}
+
+/// Classify `key` against an open [`HostUiRequest`]. Returns `None` if the dialog has no action
+/// for `key`.
+pub(super) fn host_ui_key(request: &HostUiRequest, key: KeyEvent) -> Option<HostUiKey> {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    if alt && !ctrl && matches!(key.code, KeyCode::Char('h' | 'H')) {
+        return Some(HostUiKey::ToggleHide);
+    }
+    match request {
+        HostUiRequest::SelectOption { .. } => match key.code {
+            KeyCode::Up => Some(HostUiKey::StepOption(SelectionStep::Previous)),
+            KeyCode::Down => Some(HostUiKey::StepOption(SelectionStep::Next)),
+            KeyCode::Home => Some(HostUiKey::StepOption(SelectionStep::First)),
+            KeyCode::End => Some(HostUiKey::StepOption(SelectionStep::Last)),
+            KeyCode::PageUp => Some(HostUiKey::ScrollPageUp),
+            KeyCode::PageDown => Some(HostUiKey::ScrollPageDown),
+            KeyCode::Enter if key.modifiers.is_empty() => Some(HostUiKey::Accept),
+            KeyCode::Esc => Some(HostUiKey::Dismiss),
+            _ => None,
+        },
+        HostUiRequest::PromptInput { .. } => match key.code {
+            KeyCode::Enter if key.modifiers.is_empty() => Some(HostUiKey::Accept),
+            KeyCode::Esc => Some(HostUiKey::Dismiss),
+            KeyCode::PageUp => Some(HostUiKey::ScrollPageUp),
+            KeyCode::PageDown => Some(HostUiKey::ScrollPageDown),
+            KeyCode::Up => Some(HostUiKey::ScrollUpLines(1)),
+            KeyCode::Down => Some(HostUiKey::ScrollDownLines(1)),
+            KeyCode::Home => Some(HostUiKey::ScrollTop),
+            KeyCode::End => Some(HostUiKey::ScrollBottom),
+            KeyCode::Backspace | KeyCode::Char('\u{8}' | '\u{7f}') => Some(HostUiKey::Backspace),
+            KeyCode::Char('u' | 'U') if ctrl && !alt => Some(HostUiKey::ClearInput),
+            KeyCode::Char(ch) if (!ctrl && !alt) || is_altgr_text(ch, key.modifiers) => {
+                Some(HostUiKey::Type(ch))
+            }
+            _ => None,
+        },
+        HostUiRequest::Notify { .. } => match key.code {
+            KeyCode::Enter | KeyCode::Char(' ') if key.modifiers.is_empty() => {
+                Some(HostUiKey::Accept)
+            }
+            KeyCode::Esc => Some(HostUiKey::Dismiss),
+            KeyCode::PageUp => Some(HostUiKey::ScrollPageUp),
+            KeyCode::PageDown => Some(HostUiKey::ScrollPageDown),
+            KeyCode::Up => Some(HostUiKey::ScrollUpLines(1)),
+            KeyCode::Down => Some(HostUiKey::ScrollDownLines(1)),
+            KeyCode::Home => Some(HostUiKey::ScrollTop),
+            KeyCode::End => Some(HostUiKey::ScrollBottom),
+            _ => None,
+        },
+    }
+}
+
 /// Handle a key event for an active `dock.pending_host_ui` dialog.
 ///
 /// Returns `Some(outcome)` when the dialog consumed the key, or `None` when no `HostUiRequest`
@@ -26,11 +130,10 @@ pub(super) fn dispatch_host_ui_key(
     let request = state.dock.pending_host_ui.clone()?;
     state.host_ui_dialog.sync_with_request(&request);
 
-    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    let meaning = host_ui_key(&request, key);
 
     // `Alt+H` toggles hide/show of the active HostUiRequest dialog at any time.
-    if alt && !ctrl && matches!(key.code, KeyCode::Char('h' | 'H')) {
+    if meaning == Some(HostUiKey::ToggleHide) {
         state.host_ui_dialog.toggle_hidden();
         return Some(KeyDispatchOutcome::None);
     }
@@ -40,126 +143,79 @@ pub(super) fn dispatch_host_ui_key(
         return None;
     }
 
-    match &request {
-        HostUiRequest::SelectOption { options, .. } => {
-            if state.host_ui_dialog.is_editing_note() {
-                return Some(dispatch_text_edit_key(
-                    &mut state.host_ui_dialog,
-                    key,
-                    options.len(),
-                ));
-            }
-            match key.code {
-                KeyCode::Up => {
-                    state
-                        .host_ui_dialog
-                        .step_option(SelectionStep::Previous, options.len());
-                    Some(KeyDispatchOutcome::None)
-                }
-                KeyCode::Down => {
-                    state
-                        .host_ui_dialog
-                        .step_option(SelectionStep::Next, options.len());
-                    Some(KeyDispatchOutcome::None)
-                }
-                KeyCode::Char(' ') if !ctrl && !alt => {
-                    state.host_ui_dialog.toggle_current_option(options.len());
-                    Some(KeyDispatchOutcome::None)
-                }
-                KeyCode::Char('n' | 'N') if !ctrl && !alt => {
-                    state.host_ui_dialog.begin_option_note(options.len());
-                    Some(KeyDispatchOutcome::None)
-                }
-                KeyCode::Enter if key.modifiers.is_empty() => {
-                    let response = state.host_ui_dialog.build_accept_response(&request);
-                    state.resolve_pending_host_ui();
-                    Some(KeyDispatchOutcome::Action(TuiAction::HostUiResponded(
-                        response,
-                    )))
-                }
-                KeyCode::Esc => {
-                    let response = HostUiDialogState::build_dismiss_response(&request);
-                    state.resolve_pending_host_ui();
-                    Some(KeyDispatchOutcome::Action(TuiAction::HostUiResponded(
-                        response,
-                    )))
-                }
-                _ => Some(KeyDispatchOutcome::None),
-            }
-        }
-        HostUiRequest::PromptInput { .. } => match key.code {
-            KeyCode::Enter if key.modifiers.is_empty() => {
-                let response = state.host_ui_dialog.build_accept_response(&request);
-                state.resolve_pending_host_ui();
-                Some(KeyDispatchOutcome::Action(TuiAction::HostUiResponded(
-                    response,
-                )))
-            }
-            KeyCode::Esc => {
-                let response = HostUiDialogState::build_dismiss_response(&request);
-                state.resolve_pending_host_ui();
-                Some(KeyDispatchOutcome::Action(TuiAction::HostUiResponded(
-                    response,
-                )))
-            }
-            KeyCode::Backspace | KeyCode::Char('\u{8}' | '\u{7f}') => {
-                state.host_ui_dialog.backspace();
-                Some(KeyDispatchOutcome::None)
-            }
-            KeyCode::Char('u' | 'U') if ctrl && !alt => {
-                state.host_ui_dialog.clear_input();
-                Some(KeyDispatchOutcome::None)
-            }
-            KeyCode::Char(ch) if (!ctrl && !alt) || is_altgr_text(ch, key.modifiers) => {
-                state.host_ui_dialog.push_char(ch);
-                Some(KeyDispatchOutcome::None)
-            }
-            _ => Some(KeyDispatchOutcome::None),
-        },
-        HostUiRequest::Notify { .. } => match key.code {
-            KeyCode::Enter | KeyCode::Char(' ') if key.modifiers.is_empty() => {
-                let response = state.host_ui_dialog.build_accept_response(&request);
-                state.resolve_pending_host_ui();
-                Some(KeyDispatchOutcome::Action(TuiAction::HostUiResponded(
-                    response,
-                )))
-            }
-            KeyCode::Esc => {
-                let response = HostUiDialogState::build_dismiss_response(&request);
-                state.resolve_pending_host_ui();
-                Some(KeyDispatchOutcome::Action(TuiAction::HostUiResponded(
-                    response,
-                )))
-            }
-            _ => Some(KeyDispatchOutcome::None),
-        },
-    }
-}
+    let Some(action) = meaning else {
+        return Some(KeyDispatchOutcome::None);
+    };
 
-fn dispatch_text_edit_key(
-    dialog: &mut HostUiDialogState,
-    key: KeyEvent,
-    option_count: usize,
-) -> KeyDispatchOutcome {
-    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-    let alt = key.modifiers.contains(KeyModifiers::ALT);
-    match key.code {
-        KeyCode::Enter if key.modifiers.is_empty() => {
-            dialog.commit_option_note(option_count);
+    match action {
+        HostUiKey::ToggleHide => Some(KeyDispatchOutcome::None),
+        HostUiKey::StepOption(step) => {
+            if let HostUiRequest::SelectOption { options, .. } = &request {
+                state.host_ui_dialog.step_option(step, options.len());
+            }
+            Some(KeyDispatchOutcome::None)
         }
-        KeyCode::Esc => {
-            dialog.cancel_option_note();
+        HostUiKey::ScrollUpLines(rows) => {
+            state.host_ui_scroll_up(rows);
+            Some(KeyDispatchOutcome::None)
         }
-        KeyCode::Backspace | KeyCode::Char('\u{8}' | '\u{7f}') => {
-            dialog.backspace();
+        HostUiKey::ScrollDownLines(rows) => {
+            state.host_ui_scroll_down(rows);
+            Some(KeyDispatchOutcome::None)
         }
-        KeyCode::Char('u' | 'U') if ctrl && !alt => {
-            dialog.clear_input();
+        HostUiKey::ScrollPageUp => {
+            if state.host_ui_can_scroll() {
+                state.host_ui_page_up();
+            } else if let HostUiRequest::SelectOption { options, .. } = &request {
+                state
+                    .host_ui_dialog
+                    .step_option(SelectionStep::PreviousPage, options.len());
+            }
+            Some(KeyDispatchOutcome::None)
         }
-        KeyCode::Char(ch) if (!ctrl && !alt) || is_altgr_text(ch, key.modifiers) => {
-            dialog.push_char(ch);
+        HostUiKey::ScrollPageDown => {
+            if state.host_ui_can_scroll() {
+                state.host_ui_page_down();
+            } else if let HostUiRequest::SelectOption { options, .. } = &request {
+                state
+                    .host_ui_dialog
+                    .step_option(SelectionStep::NextPage, options.len());
+            }
+            Some(KeyDispatchOutcome::None)
         }
-        _ => {}
+        HostUiKey::ScrollTop => {
+            state.host_ui_scroll_top();
+            Some(KeyDispatchOutcome::None)
+        }
+        HostUiKey::ScrollBottom => {
+            state.host_ui_scroll_bottom();
+            Some(KeyDispatchOutcome::None)
+        }
+        HostUiKey::Type(ch) => {
+            state.host_ui_dialog.push_char(ch);
+            Some(KeyDispatchOutcome::None)
+        }
+        HostUiKey::Backspace => {
+            state.host_ui_dialog.backspace();
+            Some(KeyDispatchOutcome::None)
+        }
+        HostUiKey::ClearInput => {
+            state.host_ui_dialog.clear_input();
+            Some(KeyDispatchOutcome::None)
+        }
+        HostUiKey::Accept => {
+            let response = state.host_ui_dialog.build_accept_response(&request);
+            state.resolve_pending_host_ui();
+            Some(KeyDispatchOutcome::Action(TuiAction::HostUiResponded(
+                response,
+            )))
+        }
+        HostUiKey::Dismiss => {
+            let response = HostUiDialogState::build_dismiss_response(&request);
+            state.resolve_pending_host_ui();
+            Some(KeyDispatchOutcome::Action(TuiAction::HostUiResponded(
+                response,
+            )))
+        }
     }
-    KeyDispatchOutcome::None
 }

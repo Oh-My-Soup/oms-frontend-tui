@@ -378,8 +378,12 @@ fn transcript_search_highlights_matches_navigates_next_prev_and_restores_scroll_
 
     assert_eq!(
         dispatch_terminal_key(&mut state, alt('/')),
-        KeyDispatchOutcome::Action(TuiAction::OpenTranscriptSearch)
+        KeyDispatchOutcome::None
     );
+    assert!(matches!(
+        state.overlay(),
+        Some(Overlay::TranscriptSearch(_))
+    ));
     type_str(&mut state, "needle");
 
     let (count, initial_idx) = match state.overlay() {

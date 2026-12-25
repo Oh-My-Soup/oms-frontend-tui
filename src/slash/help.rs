@@ -1,4 +1,4 @@
-//! The texts of `/help` and `/hotkeys`.
+//! The text of `/help`.
 
 use std::fmt::Write as _;
 

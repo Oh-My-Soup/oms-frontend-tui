@@ -1,4 +1,4 @@
-//! Keyboard dispatch for the unified composer completion popup (`/`, `/skill:`, `@`, `#`, `:emoji:`).
+//! Keyboard dispatch for the unified composer completion popup (`/`, `#`, `:emoji:`).
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
@@ -9,7 +9,6 @@ use crate::{
         ActiveCompletionPopup, AutocompleteSuggestion, CompletionPopupKind, PromptActionKind,
         SuggestionKind,
     },
-    composer::AtomKind,
     overlay::SelectionStep,
     slash::PopupEntry,
 };
@@ -52,21 +51,6 @@ pub(super) fn dispatch_completion_popup_key(
             Some(KeyDispatchOutcome::None)
         }
         KeyCode::Tab => {
-            if let CompletionPopupKind::Mention { active_scope } = popup.kind {
-                // On bare `@`, Tab cycles populated mention scopes (skipping empty scopes); with a
-                // typed query, Tab accepts the highlighted selection.
-                let bare_at = popup
-                    .items
-                    .first()
-                    .is_some_and(|item| item.replace_end.saturating_sub(item.replace_start) <= 1);
-                if bare_at {
-                    state.mention_scope_lock = state
-                        .autocomplete
-                        .mentions
-                        .next_non_empty_scope(active_scope);
-                    return Some(KeyDispatchOutcome::None);
-                }
-            }
             if popup.kind == CompletionPopupKind::Slash {
                 if let Some(entry) = state
                     .composer
@@ -80,7 +64,6 @@ pub(super) fn dispatch_completion_popup_key(
             accept_non_slash_suggestion(state, popup, &entries)
         }
         KeyCode::Esc => {
-            state.mention_scope_lock = None;
             state.composer.dismiss_popup();
             Some(KeyDispatchOutcome::None)
         }
@@ -123,23 +106,7 @@ fn accept_non_slash_suggestion(
 ) -> Option<KeyDispatchOutcome> {
     let idx = state.composer.highlighted(entries).unwrap_or(0);
     let suggestion = popup.items.get(idx)?;
-    state.mention_scope_lock = None;
     match &suggestion.kind {
-        SuggestionKind::Mention { scope, target } => {
-            let label = scope.format_token(target);
-            state
-                .composer
-                .replace_range(suggestion.replace_start, suggestion.replace_end, "");
-            state.composer.insert_atom(
-                label,
-                AtomKind::Mention {
-                    scope: scope.label().to_owned(),
-                    target: target.clone(),
-                },
-            );
-            state.composer.insert_char(' ');
-            Some(KeyDispatchOutcome::None)
-        }
         SuggestionKind::PromptAction(action) => match action {
             PromptActionKind::Copy => {
                 state
@@ -177,7 +144,7 @@ fn accept_non_slash_suggestion(
                 Some(KeyDispatchOutcome::None)
             }
         },
-        SuggestionKind::Skill { .. } | SuggestionKind::Emoji { .. } | SuggestionKind::Slash => {
+        SuggestionKind::Emoji { .. } | SuggestionKind::Slash => {
             state.composer.replace_range(
                 suggestion.replace_start,
                 suggestion.replace_end,

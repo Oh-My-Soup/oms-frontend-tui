@@ -64,19 +64,17 @@ pub use approval::{
     UntrustedFrontendUiHandle, UntrustedUiEvent,
 };
 pub use autocomplete::{
-    ActiveCompletionPopup, ActiveEmojiQuery, ActiveHashQuery, ActiveMentionQuery,
-    AutocompleteCatalog, AutocompleteSuggestion, CompletionPopupKind, EMOJI_SHORTCODES,
-    EmojiSuggestion, HashSuggestion, MAX_MENTION_ITEMS_PER_SCOPE, MentionCandidate, MentionCatalog,
-    MentionScopeId, PromptActionKind, RefCandidate, SuggestionKind, emoji_suggestions,
-    hash_suggestions, lookup_emoji_shortcode, parse_emoji_at_cursor, parse_hash_at_cursor,
-    parse_mention_at_cursor, rank_mention_candidates, resolve_completion_popup,
-    resolve_mid_prompt_skill, try_inline_emoji_replace,
+    ActiveCompletionPopup, ActiveEmojiQuery, ActiveHashQuery, AutocompleteCatalog,
+    AutocompleteSuggestion, CompletionPopupKind, EMOJI_SHORTCODES, EmojiSuggestion, HashSuggestion,
+    PromptActionKind, RefCandidate, SuggestionKind, emoji_suggestions, hash_suggestions,
+    lookup_emoji_shortcode, parse_emoji_at_cursor, parse_hash_at_cursor, resolve_completion_popup,
+    try_inline_emoji_replace,
 };
 pub use composer::{
     AtomDocument, AtomKind, AttachmentKind, CharJumpDirection, ComposerAttachment, ComposerEditor,
     ComposerInputMode, ComposerShapeId, KillDirection, KillRing, LARGE_PASTE_MAX_CHARS,
-    LARGE_PASTE_MAX_LINES, MAX_ATOMS_PER_DOCUMENT, MAX_COMPOSER_ATTACHMENTS, MAX_KILL_ENTRY_BYTES,
-    MAX_KILL_RING_ENTRIES, MAX_UNDO_DEPTH, MAX_UNDO_TOTAL_BYTES, MAX_VIM_COMMAND_BYTES,
+    LARGE_PASTE_MAX_LINES, MAX_ATOMS_PER_DOCUMENT, MAX_COMPOSER_ATTACHMENTS, MAX_KILL_RING_ENTRIES,
+    MAX_KILL_RING_TOTAL_BYTES, MAX_UNDO_DEPTH, MAX_UNDO_TOTAL_BYTES, MAX_VIM_COMMAND_BYTES,
     MAX_VIM_COUNT, PastedSecretMatch, PendingSecretPaste, PositionedAtom, RenderedComposer,
     VimCommandAction, VimComposerState, VimDispatchResult, VimMode, VimOperator,
     composer_border_color, format_byte_size, redact_detected_secrets, render_completion_popup,
@@ -104,14 +102,13 @@ pub use overlay::{
     CopyExtractorOverlay, ExtractedCopyItem, ExtractedLink, FilterInput, HistorySearchOverlay,
     HostUiDialogState, HotkeysOverlay, KeybindingProfile, LinkBrowserOverlay,
     MAX_BRANCH_GRAPH_NODES, MAX_BTW_ANSWER_BYTES, MAX_CONTEXT_CATEGORIES, MAX_COPY_ITEMS,
-    MAX_LINK_BROWSER_ITEMS, MAX_MODEL_PICKER_ENTRIES, MAX_PTY_SCROLLBACK_LINES, MAX_REWIND_ENTRIES,
-    MAX_SUBAGENT_TREE_NODES, MAX_TRANSCRIPT_SEARCH_MATCHES, MAX_TREE_OVERLAY_NODES, ModelPicker,
-    ModelPickerEntry, Overlay, PtyConsoleOverlay, RewindEntry, RewindOverlay, SecretPasteChoice,
-    SecretPasteOverlay, SelectionStep, SessionEntry, SessionPicker, SessionScope, SettingChange,
-    SettingsPanel, SetupAuthMethod, SetupWizardResult, SetupWizardScene, SetupWizardState,
-    SubagentTreeNode, THINKING_EFFORT_OPTIONS, ThinkingSelector, TranscriptMatchSpan,
-    TranscriptSearchHit, TranscriptSearchOverlay, TreeFilter, TreeNodeEntry, TreeNodeRole,
-    TreeOverlay, encode_key_to_pty_bytes, request_id_of,
+    MAX_LINK_BROWSER_ITEMS, MAX_MODEL_PICKER_ENTRIES, MAX_REWIND_ENTRIES, MAX_SUBAGENT_TREE_NODES,
+    MAX_TRANSCRIPT_SEARCH_MATCHES, MAX_TREE_OVERLAY_NODES, ModelPicker, ModelPickerEntry, Overlay,
+    RewindEntry, RewindOverlay, SecretPasteChoice, SecretPasteOverlay, SelectionStep, SessionEntry,
+    SessionPicker, SessionScope, SettingChange, SettingsPanel, SetupAuthMethod, SetupWizardResult,
+    SetupWizardScene, SetupWizardState, SubagentTreeNode, THINKING_EFFORT_OPTIONS,
+    ThinkingSelector, TranscriptMatchSpan, TranscriptSearchHit, TranscriptSearchOverlay,
+    TreeFilter, TreeNodeEntry, TreeNodeRole, TreeOverlay, request_id_of,
 };
 pub use render::{
     COLLAPSED_TOOL_BODY_LIMIT, CodeLanguage, FrameLayoutMetrics, LexerState, MAX_LATEX_MATH_DEPTH,
@@ -125,9 +122,9 @@ pub use settings::{
     SettingsTab,
 };
 pub use slash::{
-    BUILTIN_SLASH_COMMANDS, FrecencyTracker, MAX_FRECENCY_COMMANDS, PopupEntry,
-    SkillCompletionEntry, SlashArgument, SlashBadgeContext, SlashCategory, SlashCommandSpec,
-    description_match_score, slash_popup_entries_with_context, subsequence_score,
+    BUILTIN_SLASH_COMMANDS, FrecencyTracker, MAX_FRECENCY_COMMANDS, PopupEntry, SlashArgument,
+    SlashBadgeContext, SlashCategory, SlashCommandSpec, description_match_score,
+    slash_popup_entries_with_context, subsequence_score,
 };
 pub use status_bar::{
     RenderedStatus, StatusAttachment, StatusBarInput, format_context_window, format_workspace_cwd,
@@ -146,9 +143,7 @@ pub use terminal_caps::{
 };
 pub use terminal_loop::{
     InteractiveRuntimeUpdate, InteractiveSessionError, InteractiveTuiSession, KeyDispatchOutcome,
-    MouseDispatchOutcome, ScrollbarGeometry, SelectionPoint, TerminalGuard, TerminalInputEvent,
-    TranscriptMouseController, TranscriptSelection, WheelVelocity, WorkerRequest,
-    dispatch_terminal_key, sanitize_pasted_text,
+    TerminalGuard, TerminalInputEvent, WorkerRequest, dispatch_terminal_key, sanitize_pasted_text,
 };
 pub use theme::{
     ASCII_SYMBOLS, AutoThemeSelector, BUILTIN_THEME_COUNT, BUILTIN_THEME_NAMES, BoxGlyphs,

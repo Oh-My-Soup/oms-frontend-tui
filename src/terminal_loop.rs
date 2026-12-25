@@ -10,7 +10,6 @@ mod host_ui_keys;
 mod input_pump;
 mod keys;
 mod messages;
-mod mouse;
 mod overlay_keys;
 mod panic_report;
 mod paste_detection;
@@ -27,9 +26,5 @@ pub use self::{
     guard::TerminalGuard,
     keys::{KeyDispatchOutcome, dispatch_terminal_key},
     messages::{InteractiveRuntimeUpdate, TerminalInputEvent, WorkerRequest},
-    mouse::{
-        MouseDispatchOutcome, ScrollbarGeometry, SelectionPoint, TranscriptMouseController,
-        TranscriptSelection, WheelVelocity,
-    },
     session::{InteractiveSessionError, InteractiveTuiSession, sanitize_pasted_text},
 };

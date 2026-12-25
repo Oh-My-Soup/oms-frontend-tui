@@ -1,4 +1,4 @@
-//! `:emoji:` shortcode completion and inline replacement (`P0-22`).
+//! `:emoji:` shortcode completion and inline replacement.
 
 use crate::slash::subsequence_score;
 

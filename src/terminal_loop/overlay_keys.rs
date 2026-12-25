@@ -1,4 +1,4 @@
-//! Keyboard dispatch for all interactive overlays (`P0-21`, `P0-24`, `P0-25`).
+//! Keyboard dispatch for all interactive overlays.
 //!
 //! **Security Note (`R16`)**: This module is ONLY invoked after `approval_modal` has been checked
 //! as `None`. An approval prompt always takes strict priority over every overlay.
@@ -15,7 +15,7 @@ use super::{
 use crate::{
     actions::TuiAction,
     app::TuiAppState,
-    overlay::{Overlay, SecretPasteChoice, SelectionStep, ValueStep, encode_key_to_pty_bytes},
+    overlay::{Overlay, SecretPasteChoice, SelectionStep, ValueStep},
 };
 
 /// What a key means in a filterable list panel.
@@ -26,7 +26,8 @@ enum PanelKey {
     Accept,
     ChangeValue(ValueStep),
     TabAction,
-    PinOrRoleAction,
+    PrevTabAction,
+    PinAction,
     DeleteAction,
     LabelEditAction,
     Type(char),
@@ -55,7 +56,7 @@ fn panel_key(overlay: &Overlay, key: KeyEvent) -> Option<PanelKey> {
     let settings_backtab = matches!(overlay, Overlay::Settings(_));
     Some(match key.code {
         KeyCode::Esc => PanelKey::Close,
-        KeyCode::BackTab if settings_backtab => PanelKey::PinOrRoleAction,
+        KeyCode::BackTab if settings_backtab => PanelKey::PrevTabAction,
         KeyCode::Up | KeyCode::BackTab => PanelKey::Select(SelectionStep::Previous),
         KeyCode::Tab if uses_tab_toggle => PanelKey::TabAction,
         KeyCode::Down | KeyCode::Tab => PanelKey::Select(SelectionStep::Next),
@@ -65,14 +66,9 @@ fn panel_key(overlay: &Overlay, key: KeyEvent) -> Option<PanelKey> {
         KeyCode::Char('p' | 'P') if ctrl && !alt => PanelKey::Select(SelectionStep::Previous),
         KeyCode::Char('n' | 'N') if ctrl && !alt => PanelKey::Select(SelectionStep::Next),
         KeyCode::Char('s' | 'S') if ctrl && !alt && matches!(overlay, Overlay::Sessions(_)) => {
-            PanelKey::PinOrRoleAction
+            PanelKey::PinAction
         }
-        KeyCode::F(2) if matches!(overlay, Overlay::Sessions(_) | Overlay::ModelPicker(_)) => {
-            PanelKey::PinOrRoleAction
-        }
-        KeyCode::Char('r' | 'R') if ctrl && !alt && matches!(overlay, Overlay::ModelPicker(_)) => {
-            PanelKey::PinOrRoleAction
-        }
+        KeyCode::F(2) if matches!(overlay, Overlay::Sessions(_)) => PanelKey::PinAction,
         KeyCode::Delete if matches!(overlay, Overlay::Sessions(_)) => PanelKey::DeleteAction,
         KeyCode::Char('d' | 'D') if ctrl && !alt && matches!(overlay, Overlay::Sessions(_)) => {
             PanelKey::DeleteAction
@@ -117,6 +113,27 @@ pub(super) enum PanelEffect {
     Harmless,
 }
 
+/// What a key means while the session picker asks to confirm deleting a session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeleteConfirmKey {
+    Confirm,
+    Cancel,
+}
+
+/// Single source of truth for session-delete confirmation keys (`CS-85`), shared by both
+/// [`effect_on_overlay`] and [`dispatch_session_delete_confirm_key`].
+fn session_delete_confirm_key(key: KeyEvent) -> DeleteConfirmKey {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    if (matches!(key.code, KeyCode::Char('y' | 'Y')) && !ctrl && !alt)
+        || (key.code == KeyCode::Enter && key.modifiers.is_empty())
+    {
+        DeleteConfirmKey::Confirm
+    } else {
+        DeleteConfirmKey::Cancel
+    }
+}
+
 /// What `key` would do in the open panel. Without one, keys do nothing here.
 pub(super) fn effect_on_overlay(state: &TuiAppState, key: KeyEvent) -> PanelEffect {
     let Some(overlay) = state.overlay().filter(|_| state.has_active_overlay()) else {
@@ -125,7 +142,12 @@ pub(super) fn effect_on_overlay(state: &TuiAppState, key: KeyEvent) -> PanelEffe
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let alt = key.modifiers.contains(KeyModifiers::ALT);
     match overlay {
-        Overlay::PtyConsole(_) => return PanelEffect::Harmless,
+        Overlay::Sessions(picker) if picker.pending_delete().is_some() => {
+            return match session_delete_confirm_key(key) {
+                DeleteConfirmKey::Confirm => PanelEffect::Act,
+                DeleteConfirmKey::Cancel => PanelEffect::Harmless,
+            };
+        }
         Overlay::Btw(_) => {
             if is_btw_inject_key(state, key) {
                 return PanelEffect::Act;
@@ -158,7 +180,8 @@ pub(super) fn effect_on_overlay(state: &TuiAppState, key: KeyEvent) -> PanelEffe
         Some(
             PanelKey::Close
             | PanelKey::TabAction
-            | PanelKey::PinOrRoleAction
+            | PanelKey::PrevTabAction
+            | PanelKey::PinAction
             | PanelKey::LabelEditAction
             | PanelKey::Type(_)
             | PanelKey::DeleteLast
@@ -169,7 +192,7 @@ pub(super) fn effect_on_overlay(state: &TuiAppState, key: KeyEvent) -> PanelEffe
     }
 }
 
-/// Give a key to the open overlay. `None` if no active (non-minimized) overlay is open.
+/// Give a key to the open overlay. `None` if no overlay is open.
 pub(super) fn dispatch_overlay_key(
     state: &mut TuiAppState,
     key: KeyEvent,
@@ -179,9 +202,6 @@ pub(super) fn dispatch_overlay_key(
     }
 
     // Specialized handlers for overlays with non-list input semantics
-    if matches!(state.overlay(), Some(Overlay::PtyConsole(_))) {
-        return Some(dispatch_pty_console_key(state, key));
-    }
     if matches!(state.overlay(), Some(Overlay::SecretPaste(_))) {
         return Some(dispatch_secret_paste_key(state, key));
     }
@@ -199,6 +219,11 @@ pub(super) fn dispatch_overlay_key(
             return Some(dispatch_tree_label_key(state, key));
         }
     }
+    if let Some(Overlay::Sessions(picker)) = state.overlay() {
+        if picker.pending_delete().is_some() {
+            return Some(dispatch_session_delete_confirm_key(state, key));
+        }
+    }
 
     let meaning = panel_key(state.overlay()?, key);
     Some(match meaning {
@@ -207,7 +232,8 @@ pub(super) fn dispatch_overlay_key(
         Some(PanelKey::Accept) => accept(state),
         Some(PanelKey::ChangeValue(step)) => change_setting(state, step),
         Some(PanelKey::TabAction) => handle_tab_action(state),
-        Some(PanelKey::PinOrRoleAction) => handle_pin_or_role_action(state),
+        Some(PanelKey::PrevTabAction) => handle_prev_tab_action(state),
+        Some(PanelKey::PinAction) => handle_pin_action(state),
         Some(PanelKey::DeleteAction) => handle_delete_action(state),
         Some(PanelKey::LabelEditAction) => {
             if let Some(Overlay::Tree(tree)) = state.overlay_mut() {
@@ -232,46 +258,6 @@ pub(super) fn dispatch_overlay_key(
             KeyDispatchOutcome::None
         }
     })
-}
-
-fn dispatch_pty_console_key(state: &mut TuiAppState, key: KeyEvent) -> KeyDispatchOutcome {
-    let alt = key.modifiers.contains(KeyModifiers::ALT);
-    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-    if key.code == KeyCode::F(12) || (alt && !ctrl && matches!(key.code, KeyCode::Char('b' | 'B')))
-    {
-        state.minimize_pty_console();
-        return KeyDispatchOutcome::None;
-    }
-    if key.code == KeyCode::PageUp {
-        if let Some(Overlay::PtyConsole(pty)) = state.overlay_mut() {
-            pty.scroll_up(8);
-        }
-        return KeyDispatchOutcome::None;
-    }
-    if key.code == KeyCode::PageDown {
-        if let Some(Overlay::PtyConsole(pty)) = state.overlay_mut() {
-            pty.scroll_down(8);
-        }
-        return KeyDispatchOutcome::None;
-    }
-    if key.code == KeyCode::Esc {
-        let is_exited = matches!(
-            state.overlay(),
-            Some(Overlay::PtyConsole(pty)) if pty.exited().is_some()
-        );
-        if is_exited {
-            state.close_overlay();
-            return KeyDispatchOutcome::None;
-        }
-    }
-    let Some(Overlay::PtyConsole(pty)) = state.overlay() else {
-        return KeyDispatchOutcome::None;
-    };
-    let pty_id = pty.pty_id().to_owned();
-    if let Some(data) = encode_key_to_pty_bytes(key) {
-        return KeyDispatchOutcome::Action(TuiAction::PtyInput { pty_id, data });
-    }
-    KeyDispatchOutcome::None
 }
 
 fn dispatch_secret_paste_key(state: &mut TuiAppState, key: KeyEvent) -> KeyDispatchOutcome {
@@ -394,7 +380,7 @@ fn move_overlay_selection(state: &mut TuiAppState, step: SelectionStep) {
         Some(Overlay::BranchGraph(graph)) => graph.move_selection(step),
         Some(Overlay::CopyExtractor(extractor)) => extractor.move_selection(step),
         Some(Overlay::LinkBrowser(browser)) => browser.move_selection(step),
-        Some(Overlay::PtyConsole(_) | Overlay::Btw(_) | Overlay::SetupWizard(_)) | None => {}
+        Some(Overlay::Btw(_) | Overlay::SetupWizard(_)) | None => {}
     }
 }
 
@@ -423,32 +409,46 @@ fn handle_tab_action(state: &mut TuiAppState) -> KeyDispatchOutcome {
     KeyDispatchOutcome::None
 }
 
-fn handle_pin_or_role_action(state: &mut TuiAppState) -> KeyDispatchOutcome {
-    match state.overlay_mut() {
-        Some(Overlay::Sessions(picker)) => {
-            if let Some((session_id, pinned)) = picker.toggle_pin_selected() {
-                return KeyDispatchOutcome::Action(TuiAction::TogglePinSession {
-                    session_id,
-                    pinned,
-                });
+fn handle_prev_tab_action(state: &mut TuiAppState) -> KeyDispatchOutcome {
+    if let Some(Overlay::Settings(panel)) = state.overlay_mut() {
+        panel.prev_tab();
+    }
+    KeyDispatchOutcome::None
+}
+
+fn handle_pin_action(state: &mut TuiAppState) -> KeyDispatchOutcome {
+    if let Some(Overlay::Sessions(picker)) = state.overlay_mut() {
+        if let Some((session_id, pinned)) = picker.toggle_pin_selected() {
+            return KeyDispatchOutcome::Action(TuiAction::TogglePinSession { session_id, pinned });
+        }
+    }
+    KeyDispatchOutcome::None
+}
+
+fn dispatch_session_delete_confirm_key(
+    state: &mut TuiAppState,
+    key: KeyEvent,
+) -> KeyDispatchOutcome {
+    match session_delete_confirm_key(key) {
+        DeleteConfirmKey::Confirm => {
+            if let Some(Overlay::Sessions(picker)) = state.overlay_mut() {
+                if let Some(session_id) = picker.confirm_pending_delete() {
+                    return KeyDispatchOutcome::Action(TuiAction::DeleteSession { session_id });
+                }
             }
         }
-        Some(Overlay::Settings(panel)) => {
-            panel.prev_tab();
+        DeleteConfirmKey::Cancel => {
+            if let Some(Overlay::Sessions(picker)) = state.overlay_mut() {
+                picker.cancel_pending_delete();
+            }
         }
-        Some(Overlay::ModelPicker(picker)) => {
-            picker.cycle_target_role();
-        }
-        _ => {}
     }
     KeyDispatchOutcome::None
 }
 
 fn handle_delete_action(state: &mut TuiAppState) -> KeyDispatchOutcome {
     if let Some(Overlay::Sessions(picker)) = state.overlay_mut() {
-        if let Some(session_id) = picker.delete_selected() {
-            return KeyDispatchOutcome::Action(TuiAction::DeleteSession { session_id });
-        }
+        let _ = picker.request_delete_selected();
     }
     KeyDispatchOutcome::None
 }
@@ -473,13 +473,7 @@ fn edit_filter(state: &mut TuiAppState, edit: impl FnOnce(&mut crate::overlay::F
         Some(Overlay::BranchGraph(graph)) => graph.edit_filter(edit),
         Some(Overlay::CopyExtractor(extractor)) => extractor.edit_filter(edit),
         Some(Overlay::LinkBrowser(browser)) => browser.edit_filter(edit),
-        Some(
-            Overlay::PtyConsole(_)
-            | Overlay::SecretPaste(_)
-            | Overlay::Btw(_)
-            | Overlay::SetupWizard(_),
-        )
-        | None => {}
+        Some(Overlay::SecretPaste(_) | Overlay::Btw(_) | Overlay::SetupWizard(_)) | None => {}
     }
 }
 
@@ -531,7 +525,6 @@ fn accept(state: &mut TuiAppState) -> KeyDispatchOutcome {
                 model_id: model.model_id.clone(),
                 provider: model.provider.clone(),
                 persistent: picker.is_persistent(),
-                role: picker.target_role().cloned(),
             };
             state.chrome.model_label.clone_from(&model.display_name);
             state.close_overlay();
@@ -587,9 +580,7 @@ fn accept(state: &mut TuiAppState) -> KeyDispatchOutcome {
                 .or_else(|| search.selected().map(|hit| hit.entry_index));
             state.close_overlay();
             if let Some(idx) = hit_index {
-                let from_end = state.transcript.len().saturating_sub(idx.saturating_add(1));
-                state.scroll_offset = from_end.saturating_mul(3);
-                state.clamp_scroll_to_last_layout();
+                state.scroll_to_transcript_entry(idx);
             }
             KeyDispatchOutcome::None
         }
@@ -626,7 +617,6 @@ fn accept(state: &mut TuiAppState) -> KeyDispatchOutcome {
         }
         Some(
             Overlay::Hotkeys(_)
-            | Overlay::PtyConsole(_)
             | Overlay::SecretPaste(_)
             | Overlay::Btw(_)
             | Overlay::SetupWizard(_),

@@ -141,8 +141,11 @@ pub struct TreeOverlay {
     mode: TreeFilter,
     filter: FilterInput,
     selected: usize,
-    /// Inline label draft when the operator pressed `Ctrl+L` to label the selected node.
-    editing_label: Option<String>,
+    /// Whether the operator explicitly moved selection, edited the filter, switched filter mode,
+    /// or started editing a label.
+    selection_moved: bool,
+    /// `(target_entry_id, draft_label)` when the operator pressed `Ctrl+L` to label a node.
+    editing_label: Option<(u64, String)>,
 }
 
 impl TreeOverlay {
@@ -158,6 +161,7 @@ impl TreeOverlay {
             mode,
             filter: FilterInput::default(),
             selected: 0,
+            selection_moved: false,
             editing_label: None,
         };
         if let Some(cur) = overlay.visible().iter().position(|node| node.is_current) {
@@ -166,15 +170,27 @@ impl TreeOverlay {
         overlay
     }
 
-    /// Replace tree nodes (e.g. from host update) while preserving current filter mode.
+    /// Replace tree nodes (e.g. from host update). Preserves the highlighted node by `entry_id`
+    /// only if the operator explicitly moved selection or edited a label; otherwise selects the
+    /// new list's `is_current` node.
     pub fn set_nodes(&mut self, nodes: Vec<TreeNodeEntry>) {
+        let prev_id = self
+            .selection_moved
+            .then(|| self.selected().map(|node| node.entry_id))
+            .flatten();
         self.nodes = nodes
             .into_iter()
             .take(MAX_TREE_OVERLAY_NODES)
             .map(TreeNodeEntry::sanitized)
             .collect();
-        let len = self.visible().len();
-        self.selected = self.selected.min(len.saturating_sub(1));
+        let visible = self.visible();
+        self.selected = match prev_id {
+            Some(id) => visible
+                .iter()
+                .position(|node| node.entry_id == id)
+                .unwrap_or_else(|| self.selected.min(visible.len().saturating_sub(1))),
+            None => visible.iter().position(|node| node.is_current).unwrap_or(0),
+        };
     }
 
     pub const fn mode(&self) -> TreeFilter {
@@ -185,12 +201,14 @@ impl TreeOverlay {
     pub fn cycle_mode(&mut self) {
         self.mode = self.mode.cycle_next();
         self.selected = 0;
+        self.selection_moved = true;
     }
 
     /// Switch explicitly to `mode`.
     pub fn set_mode(&mut self, mode: TreeFilter) {
         self.mode = mode;
         self.selected = 0;
+        self.selection_moved = true;
     }
 
     pub fn filter(&self) -> &FilterInput {
@@ -200,24 +218,35 @@ impl TreeOverlay {
     pub(crate) fn edit_filter(&mut self, edit: impl FnOnce(&mut FilterInput)) {
         edit(&mut self.filter);
         self.selected = 0;
+        self.selection_moved = true;
     }
 
     pub fn editing_label(&self) -> Option<&str> {
-        self.editing_label.as_deref()
+        self.editing_label.as_ref().map(|(_, text)| text.as_str())
     }
 
-    /// Begin editing the label on the currently selected node (`Ctrl+L`).
+    /// Entry ID targeted by an active inline label edit, if any.
+    pub fn editing_label_entry_id(&self) -> Option<u64> {
+        self.editing_label.as_ref().map(|(entry_id, _)| *entry_id)
+    }
+
+    /// Begin editing the label on the currently selected node (`Ctrl+L`), binding the edit to its
+    /// `entry_id` so subsequent node refreshes cannot redirect the label to another entry.
     pub fn start_label_edit(&mut self) -> bool {
-        let Some(node) = self.selected() else {
+        let Some((entry_id, current_label)) = self
+            .selected()
+            .map(|node| (node.entry_id, node.label.clone().unwrap_or_default()))
+        else {
             return false;
         };
-        self.editing_label = Some(node.label.clone().unwrap_or_default());
+        self.selection_moved = true;
+        self.editing_label = Some((entry_id, current_label));
         true
     }
 
     /// Append a character to the inline label editor.
     pub fn push_label_char(&mut self, ch: char) {
-        if let Some(buf) = &mut self.editing_label {
+        if let Some((_, buf)) = &mut self.editing_label {
             if !ch.is_control() && !is_unicode_bidi_control(ch) && buf.len() < 80 {
                 buf.push(ch);
             }
@@ -226,7 +255,7 @@ impl TreeOverlay {
 
     /// Remove the last character from the inline label editor.
     pub fn backspace_label(&mut self) {
-        if let Some(buf) = &mut self.editing_label {
+        if let Some((_, buf)) = &mut self.editing_label {
             buf.pop();
         }
     }
@@ -236,14 +265,15 @@ impl TreeOverlay {
         self.editing_label = None;
     }
 
-    /// Commit the edited label to the selected node, returning `(entry_id, clean_label)`.
+    /// Commit the edited label to the captured target entry, returning `(entry_id, clean_label)`.
     pub fn commit_label_edit(&mut self) -> Option<(u64, String)> {
-        let raw = self.editing_label.take()?;
+        let (entry_id, raw) = self.editing_label.take()?;
         let clean = sanitize_single_line(&raw);
-        let entry_id = self.selected()?.entry_id;
-        if let Some(node) = self.nodes.iter_mut().find(|node| node.entry_id == entry_id) {
-            node.label = (!clean.is_empty()).then_some(clean.clone());
-        }
+        let node = self
+            .nodes
+            .iter_mut()
+            .find(|node| node.entry_id == entry_id)?;
+        node.label = (!clean.is_empty()).then_some(clean.clone());
         Some((entry_id, clean))
     }
 
@@ -269,7 +299,11 @@ impl TreeOverlay {
     }
 
     pub(crate) fn move_selection(&mut self, step: SelectionStep) {
-        self.selected = step.apply(self.selected, self.visible().len());
+        let len = self.visible().len();
+        if len > 0 {
+            self.selection_moved = true;
+        }
+        self.selected = step.apply(self.selected, len);
     }
 }
 

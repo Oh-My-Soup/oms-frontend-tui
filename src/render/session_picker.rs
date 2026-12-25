@@ -75,6 +75,21 @@ pub(super) fn render_session_picker<'state>(
     };
     let entry_rows = if is_empty { 1 } else { rows_each };
     let start = selected * entry_rows;
+    let mut details = Vec::new();
+    let hints = if let Some(session_id) = picker.pending_delete() {
+        details.push(Row::text(
+            format!(
+                "Delete session #{}? Press y or Enter to confirm · n or Esc to cancel",
+                session_id.as_u64()
+            ),
+            style(theme, theme.warning).add_modifier(Modifier::BOLD),
+        ));
+        "y/enter confirm delete · n/esc cancel"
+    } else if picker.is_at_start() {
+        "↑/↓ choose · enter resume · tab folder/all · ctrl+s pin · del delete · esc new session"
+    } else {
+        "↑/↓ choose · enter resume · tab folder/all · ctrl+s pin · del delete · esc close"
+    };
     PanelContent {
         title: "Resume a session",
         count,
@@ -82,12 +97,8 @@ pub(super) fn render_session_picker<'state>(
         body,
         selected: start..start + entry_rows,
         entry_rows,
-        details: Vec::new(),
-        hints: if picker.is_at_start() {
-            "↑/↓ choose · enter resume · tab folder/all · ctrl+s pin · del delete · esc new session"
-        } else {
-            "↑/↓ choose · enter resume · tab folder/all · ctrl+s pin · del delete · esc close"
-        },
+        details,
+        hints,
     }
 }
 

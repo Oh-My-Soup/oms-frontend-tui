@@ -6,15 +6,13 @@
 //! key handlers, or approval tokens with [`crate::approval::TrustedTuiApprovalChannel`]
 //! or [`crate::render::approval_dialog`].
 
-use std::collections::{BTreeMap, BTreeSet};
-
 use oms_contracts::{HostUiRequest, HostUiResponse};
 use unicode_segmentation::UnicodeSegmentation;
 
 use super::SelectionStep;
 use crate::tsp::{is_unicode_bidi_control, sanitize_single_line};
 
-/// Maximum UTF-8 bytes accepted in a `HostUiRequest` text input or option note (`CS-37`).
+/// Maximum UTF-8 bytes accepted in a `HostUiRequest` text input (`CS-37`).
 const MAX_HOST_UI_INPUT_BYTES: usize = 2_048;
 
 /// Interactive state for an active [`HostUiRequest`] dialog (`DockStatus.pending_host_ui`).
@@ -22,11 +20,8 @@ const MAX_HOST_UI_INPUT_BYTES: usize = 2_048;
 pub struct HostUiDialogState {
     request_id: String,
     selected_option: usize,
-    multi_select_mode: bool,
-    multi_selected: BTreeSet<usize>,
-    option_notes: BTreeMap<usize, String>,
-    editing_note: bool,
     input_text: String,
+    scroll_offset: usize,
     hidden: bool,
 }
 
@@ -54,29 +49,34 @@ impl HostUiDialogState {
         self.selected_option
     }
 
-    /// Whether multi-select mode is active on `SelectOption`.
-    pub const fn is_multi_select(&self) -> bool {
-        self.multi_select_mode
-    }
-
-    /// Indices toggled on in multi-select mode.
-    pub fn multi_selected(&self) -> &BTreeSet<usize> {
-        &self.multi_selected
-    }
-
-    /// Custom per-option notes attached by the user.
-    pub fn option_notes(&self) -> &BTreeMap<usize, String> {
-        &self.option_notes
-    }
-
-    /// Whether the user is currently typing a custom note on the highlighted option.
-    pub const fn is_editing_note(&self) -> bool {
-        self.editing_note
-    }
-
-    /// Current text buffer for `PromptInput` or custom option note editing.
+    /// Current text buffer for `PromptInput`.
     pub fn input_text(&self) -> &str {
         &self.input_text
+    }
+
+    /// Current vertical line scroll offset within the dialog's prompt or notification body.
+    pub const fn scroll_offset(&self) -> usize {
+        self.scroll_offset
+    }
+
+    /// Scroll the dialog's prompt or body upward toward line 0, clamping first to `max_scroll`.
+    pub fn scroll_up(&mut self, rows: usize, max_scroll: usize) {
+        self.scroll_offset = self.scroll_offset.min(max_scroll).saturating_sub(rows);
+    }
+
+    /// Scroll the dialog's prompt or body downward, clamping to `max_scroll`.
+    pub fn scroll_down(&mut self, rows: usize, max_scroll: usize) {
+        self.scroll_offset = self.scroll_offset.saturating_add(rows).min(max_scroll);
+    }
+
+    /// Scroll the dialog's prompt or body to the first line.
+    pub fn scroll_to_top(&mut self) {
+        self.scroll_offset = 0;
+    }
+
+    /// Scroll the dialog's prompt or body to the last visible page (`max_scroll`).
+    pub fn scroll_to_bottom(&mut self, max_scroll: usize) {
+        self.scroll_offset = max_scroll;
     }
 
     /// Whether the dialog is temporarily hidden via `Alt+H`.
@@ -99,51 +99,7 @@ impl HostUiDialogState {
         self.selected_option = step.apply(self.selected_option, option_count);
     }
 
-    /// Toggle multi-select checkmark on the currently highlighted option (`Space`).
-    pub fn toggle_current_option(&mut self, option_count: usize) {
-        if option_count == 0 {
-            return;
-        }
-        let idx = self.selected_option.min(option_count.saturating_sub(1));
-        self.multi_select_mode = true;
-        if !self.multi_selected.remove(&idx) {
-            self.multi_selected.insert(idx);
-        }
-    }
-
-    /// Enter custom note editing for the currently highlighted option.
-    pub fn begin_option_note(&mut self, option_count: usize) {
-        if option_count == 0 {
-            return;
-        }
-        let idx = self.selected_option.min(option_count.saturating_sub(1));
-        self.editing_note = true;
-        self.input_text = self.option_notes.get(&idx).cloned().unwrap_or_default();
-    }
-
-    /// Save the active custom option note and exit note editing mode.
-    pub fn commit_option_note(&mut self, option_count: usize) {
-        if !self.editing_note {
-            return;
-        }
-        self.editing_note = false;
-        let idx = self.selected_option.min(option_count.saturating_sub(1));
-        let clean = sanitize_single_line(&self.input_text);
-        if clean.is_empty() {
-            self.option_notes.remove(&idx);
-        } else {
-            self.option_notes.insert(idx, clean);
-        }
-        self.input_text.clear();
-    }
-
-    /// Cancel active custom option note editing without saving.
-    pub fn cancel_option_note(&mut self) {
-        self.editing_note = false;
-        self.input_text.clear();
-    }
-
-    /// Append a printable character to `PromptInput` or the active custom option note.
+    /// Append a printable character to `PromptInput`.
     pub fn push_char(&mut self, ch: char) {
         if ch.is_control() || is_unicode_bidi_control(ch) {
             return;
@@ -153,7 +109,7 @@ impl HostUiDialogState {
         }
     }
 
-    /// Append sanitized text (e.g. from paste) into `PromptInput` or active option note.
+    /// Append sanitized text (e.g. from paste) into `PromptInput`.
     pub fn push_str(&mut self, text: &str) {
         let clean = sanitize_single_line(text);
         for ch in clean.chars() {
@@ -174,6 +130,9 @@ impl HostUiDialogState {
     }
 
     /// Build the [`HostUiResponse`] corresponding to accepting/confirming `request`.
+    ///
+    /// `SelectOption` always replies with [`HostUiResponse::OptionSelected`] (or
+    /// [`HostUiResponse::Dismissed`] if the request carries no options).
     pub fn build_accept_response(&self, request: &HostUiRequest) -> HostUiResponse {
         match request {
             HostUiRequest::SelectOption {
@@ -181,34 +140,12 @@ impl HostUiDialogState {
                 options,
                 ..
             } => {
-                let idx = self.selected_option.min(options.len().saturating_sub(1));
-                let has_multi = self.multi_select_mode && !self.multi_selected.is_empty();
-                let has_notes = !self.option_notes.is_empty();
-                if has_multi || has_notes {
-                    let chosen_indices: Vec<usize> = if has_multi {
-                        self.multi_selected
-                            .iter()
-                            .copied()
-                            .filter(|&opt| opt < options.len())
-                            .collect()
-                    } else {
-                        vec![idx]
-                    };
-                    let parts: Vec<String> = chosen_indices
-                        .into_iter()
-                        .map(|opt| {
-                            let label = options.get(opt).map_or("", String::as_str);
-                            match self.option_notes.get(&opt) {
-                                Some(note) => format!("{label} (note: {note})"),
-                                None => label.to_owned(),
-                            }
-                        })
-                        .collect();
-                    HostUiResponse::InputProvided {
+                if options.is_empty() {
+                    HostUiResponse::Dismissed {
                         request_id: request_id.clone(),
-                        value: parts.join(", "),
                     }
                 } else {
+                    let idx = self.selected_option.min(options.len() - 1);
                     HostUiResponse::OptionSelected {
                         request_id: request_id.clone(),
                         index: idx,
@@ -247,11 +184,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn select_option_supports_single_multi_select_and_custom_notes() {
+    fn select_option_always_responds_with_option_selected_or_dismissed() {
         let req = HostUiRequest::SelectOption {
             request_id: "req-1".to_owned(),
-            prompt: "Choose checks".to_owned(),
-            options: vec!["fmt".to_owned(), "clippy".to_owned(), "test".to_owned()],
+            prompt: "Choose check".to_owned(),
+            options: vec![
+                "fmt, lint".to_owned(),
+                "clippy".to_owned(),
+                "test".to_owned(),
+            ],
         };
         let mut dialog = HostUiDialogState::default();
         dialog.sync_with_request(&req);
@@ -263,19 +204,10 @@ mod tests {
                 index: 1,
             }
         );
-
-        // Toggle multi-select + attach custom note
-        dialog.toggle_current_option(3);
-        dialog.begin_option_note(3);
-        dialog.push_str("strict");
-        dialog.commit_option_note(3);
-        dialog.step_option(SelectionStep::Next, 3);
-        dialog.toggle_current_option(3);
         assert_eq!(
-            dialog.build_accept_response(&req),
-            HostUiResponse::InputProvided {
+            HostUiDialogState::build_dismiss_response(&req),
+            HostUiResponse::Dismissed {
                 request_id: "req-1".to_owned(),
-                value: "clippy (note: strict), test".to_owned(),
             }
         );
     }

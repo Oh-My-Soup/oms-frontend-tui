@@ -1,5 +1,5 @@
 //! Enhanced `/resume` session picker: `Tab` folder/all scope toggle, fuzzy search,
-//! pin/unpin, and delete actions (`P0-25`).
+//! pin/unpin, and confirmed delete actions.
 
 use std::collections::BTreeSet;
 
@@ -130,6 +130,8 @@ pub struct SessionPicker {
     scope: SessionScope,
     /// Pinned session IDs sorted to the top of the list.
     pinned: BTreeSet<SessionId>,
+    /// Session awaiting explicit user confirmation before emitting a delete request.
+    pending_delete: Option<SessionId>,
 }
 
 impl SessionPicker {
@@ -141,9 +143,24 @@ impl SessionPicker {
     }
 
     pub(crate) fn set_sessions(&mut self, sessions: Vec<SessionEntry>, has_more: bool) {
-        self.sessions = Some(sessions.into_iter().map(SessionEntry::sanitized).collect());
+        let prev_id = self.selected().map(|entry| entry.session_id);
+        let sanitized: Vec<SessionEntry> =
+            sessions.into_iter().map(SessionEntry::sanitized).collect();
+        if let Some(pending) = self.pending_delete {
+            if !sanitized.iter().any(|entry| entry.session_id == pending) {
+                self.pending_delete = None;
+            }
+        }
+        self.sessions = Some(sanitized);
         self.has_more = has_more;
-        self.selected = 0;
+        let visible = self.visible();
+        self.selected = match prev_id {
+            Some(id) => visible
+                .iter()
+                .position(|entry| entry.session_id == id)
+                .unwrap_or_else(|| self.selected.min(visible.len().saturating_sub(1))),
+            None => 0,
+        };
     }
 
     /// Whether the host has not sent the list yet.
@@ -169,6 +186,7 @@ impl SessionPicker {
     pub fn toggle_scope(&mut self) -> SessionScope {
         self.scope = self.scope.toggle();
         self.selected = 0;
+        self.pending_delete = None;
         self.scope
     }
 
@@ -179,6 +197,7 @@ impl SessionPicker {
 
     /// Toggle pin state on the selected session, returning `(session_id, is_now_pinned)`.
     pub fn toggle_pin_selected(&mut self) -> Option<(SessionId, bool)> {
+        self.pending_delete = None;
         let session_id = self.selected()?.session_id;
         let is_pinned = if self.pinned.remove(&session_id) {
             false
@@ -189,16 +208,32 @@ impl SessionPicker {
         Some((session_id, is_pinned))
     }
 
-    /// Remove the currently selected session from the picker list, returning its [`SessionId`].
-    pub fn delete_selected(&mut self) -> Option<SessionId> {
+    /// Session currently awaiting explicit delete confirmation, if any.
+    pub const fn pending_delete(&self) -> Option<SessionId> {
+        self.pending_delete
+    }
+
+    /// Arm delete confirmation for the currently selected session without removing it from the list.
+    pub fn request_delete_selected(&mut self) -> Option<SessionId> {
         let session_id = self.selected()?.session_id;
-        if let Some(list) = &mut self.sessions {
-            list.retain(|entry| entry.session_id != session_id);
-        }
-        self.pinned.remove(&session_id);
-        let len = self.visible().len();
-        self.selected = self.selected.min(len.saturating_sub(1));
+        self.pending_delete = Some(session_id);
         Some(session_id)
+    }
+
+    /// Confirm the armed delete request, returning its [`SessionId`] while keeping the row visible
+    /// until the host sends an updated session list.
+    pub fn confirm_pending_delete(&mut self) -> Option<SessionId> {
+        let session_id = self.pending_delete.take()?;
+        let still_exists = self
+            .sessions
+            .as_ref()
+            .is_some_and(|list| list.iter().any(|entry| entry.session_id == session_id));
+        still_exists.then_some(session_id)
+    }
+
+    /// Cancel any armed delete confirmation.
+    pub fn cancel_pending_delete(&mut self) {
+        self.pending_delete = None;
     }
 
     pub fn filter(&self) -> &FilterInput {
@@ -208,6 +243,7 @@ impl SessionPicker {
     pub(crate) fn edit_filter(&mut self, edit: impl FnOnce(&mut FilterInput)) {
         edit(&mut self.filter);
         self.selected = 0;
+        self.pending_delete = None;
     }
 
     /// How many sessions the host has sent.
@@ -246,6 +282,7 @@ impl SessionPicker {
 
     pub(crate) fn move_selection(&mut self, step: SelectionStep) {
         self.selected = step.apply(self.selected, self.visible().len());
+        self.pending_delete = None;
     }
 }
 
@@ -343,7 +380,12 @@ mod tests {
             Some((SessionId::new(20), true))
         );
         assert_eq!(picker.visible()[0].session_id.as_u64(), 20);
-        assert_eq!(picker.delete_selected(), Some(SessionId::new(10)));
-        assert_eq!(picker.visible().len(), 1);
+        // Delete requires explicit confirmation and keeps the row until the host refreshes the list.
+        assert_eq!(picker.request_delete_selected(), Some(SessionId::new(10)));
+        assert_eq!(picker.pending_delete(), Some(SessionId::new(10)));
+        assert_eq!(picker.visible().len(), 2);
+        assert_eq!(picker.confirm_pending_delete(), Some(SessionId::new(10)));
+        assert_eq!(picker.pending_delete(), None);
+        assert_eq!(picker.visible().len(), 2);
     }
 }

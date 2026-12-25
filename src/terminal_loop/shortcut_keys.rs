@@ -254,7 +254,6 @@ pub(super) fn dispatch_vim_composer_key(
         VimDispatchResult::Consumed(VimCommandAction::None) => Some(KeyDispatchOutcome::None),
         VimDispatchResult::Consumed(VimCommandAction::Quit) => Some(KeyDispatchOutcome::Quit),
         VimDispatchResult::Consumed(VimCommandAction::SubmitDraft) => {
-            state.mention_scope_lock = None;
             let submitted = state.composer.take_submission();
             if submitted.trim().is_empty() {
                 Some(KeyDispatchOutcome::None)
@@ -283,7 +282,7 @@ fn execute_bound_action(
         KeyActionId::AppExit => KeyDispatchOutcome::Quit,
         KeyActionId::AppTranscriptSearch => {
             state.open_transcript_search();
-            KeyDispatchOutcome::Action(TuiAction::OpenTranscriptSearch)
+            KeyDispatchOutcome::None
         }
         KeyActionId::AppRetry => KeyDispatchOutcome::Action(TuiAction::RetryLastTurn),
         KeyActionId::AppHistorySearch => {
@@ -300,12 +299,12 @@ fn execute_bound_action(
             }
         }
         KeyActionId::AppThinkingToggle => {
-            let visible = state.toggle_thinking();
-            KeyDispatchOutcome::Action(TuiAction::ToggleThinking { visible })
+            let _ = state.toggle_thinking();
+            KeyDispatchOutcome::None
         }
         KeyActionId::AppThinkingSelect => {
             state.open_thinking_selector();
-            KeyDispatchOutcome::Action(TuiAction::OpenThinkingSelector)
+            KeyDispatchOutcome::None
         }
         KeyActionId::AppModelSelect => {
             state.open_model_picker(true);
@@ -324,8 +323,8 @@ fn execute_bound_action(
             KeyDispatchOutcome::None
         }
         KeyActionId::AppToolsToggleVisibility => {
-            let visibility = state.cycle_tool_visibility();
-            KeyDispatchOutcome::Action(TuiAction::CycleToolVisibility { visibility })
+            let _ = state.cycle_tool_visibility();
+            KeyDispatchOutcome::None
         }
         KeyActionId::AppDisplayReset => {
             state.invalidate_render_cache();
@@ -372,9 +371,9 @@ fn execute_bound_action(
             KeyDispatchOutcome::Action(TuiAction::OpenBranchGraph)
         }
         KeyActionId::AppLinksHint => {
-            let enabled = state.toggle_link_hints();
+            let _ = state.toggle_link_hints();
             if LinkBrowserOverlay::from_transcript(&state.transcript).is_empty() {
-                KeyDispatchOutcome::Action(TuiAction::ToggleLinkHints { enabled })
+                KeyDispatchOutcome::None
             } else {
                 state.open_link_browser();
                 KeyDispatchOutcome::Action(TuiAction::OpenLinkBrowser)

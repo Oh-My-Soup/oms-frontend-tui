@@ -31,7 +31,7 @@ pub struct ComposerEditor {
     preferred_col: Option<usize>,
     history: Vec<String>,
     history_index: Option<usize>,
-    saved_draft: Option<(String, usize)>,
+    saved_draft: Option<(AtomDocument, usize)>,
     /// The popup entry that a key has chosen.
     popup_selected: Option<usize>,
     popup_dismissed: bool,
@@ -266,7 +266,7 @@ impl ComposerEditor {
         None
     }
 
-    /// Insert an inline atomic chip (mention or attachment reference) at the cursor.
+    /// Insert an inline atomic chip (paste or attachment reference) at the cursor.
     pub fn insert_atom(&mut self, label: impl Into<String>, kind: AtomKind) -> u64 {
         self.record_undo();
         let idx = self.cursor_byte();
@@ -389,9 +389,11 @@ impl ComposerEditor {
         let start = graphemes.get(pos).map_or(idx, |(byte_off, _)| *byte_off);
         if start < idx {
             self.record_undo();
-            let (snapped_start, _, killed) = self.doc.replace_plain_range(start, idx, "");
+            let (snapped_start, _, killed) =
+                self.doc.replace_range_extract_fragment(start, idx, "");
             self.cursor_byte = snapped_start;
-            self.kill_ring.push(&killed, KillDirection::Backward);
+            self.kill_ring
+                .push_fragment(&killed, KillDirection::Backward);
             self.after_mutation(false);
         }
     }
@@ -402,9 +404,10 @@ impl ComposerEditor {
         let end = word_right_byte(self.doc.text(), idx);
         if end > idx {
             self.record_undo();
-            let (snapped_start, _, killed) = self.doc.replace_plain_range(idx, end, "");
+            let (snapped_start, _, killed) = self.doc.replace_range_extract_fragment(idx, end, "");
             self.cursor_byte = snapped_start;
-            self.kill_ring.push(&killed, KillDirection::Forward);
+            self.kill_ring
+                .push_fragment(&killed, KillDirection::Forward);
             self.after_mutation(false);
         }
     }
@@ -422,9 +425,11 @@ impl ComposerEditor {
         let line_start = before.rfind('\n').map_or(0, |newline| newline + 1);
         if line_start < idx {
             self.record_undo();
-            let (snapped_start, _, killed) = self.doc.replace_plain_range(line_start, idx, "");
+            let (snapped_start, _, killed) =
+                self.doc.replace_range_extract_fragment(line_start, idx, "");
             self.cursor_byte = snapped_start;
-            self.kill_ring.push(&killed, KillDirection::Backward);
+            self.kill_ring
+                .push_fragment(&killed, KillDirection::Backward);
             self.after_mutation(false);
         }
     }
@@ -448,21 +453,23 @@ impl ComposerEditor {
         };
         if end > idx {
             self.record_undo();
-            let (snapped_start, _, killed) = self.doc.replace_plain_range(idx, end, "");
+            let (snapped_start, _, killed) = self.doc.replace_range_extract_fragment(idx, end, "");
             self.cursor_byte = snapped_start;
-            self.kill_ring.push(&killed, KillDirection::Forward);
+            self.kill_ring
+                .push_fragment(&killed, KillDirection::Forward);
             self.after_mutation(false);
         }
     }
 
-    /// Yank the most recently killed text from the kill ring at the cursor (`Ctrl+Y`).
+    /// Yank the most recently killed fragment (including collapsed chips) at the cursor (`Ctrl+Y`).
     pub fn yank(&mut self) -> bool {
         let idx = self.cursor_byte();
-        let Some(text) = self.kill_ring.start_yank(idx) else {
+        let Some(fragment) = self.kill_ring.start_yank(idx) else {
             return false;
         };
         self.record_undo();
-        let (_, new_cursor, _) = self.doc.replace_plain_range(idx, idx, &text);
+        let (snapped_start, new_cursor) = self.doc.replace_range_with_fragment(idx, idx, &fragment);
+        self.kill_ring.update_yank_bounds(snapped_start, new_cursor);
         self.cursor_byte = new_cursor;
         self.after_mutation(false);
         true
@@ -478,7 +485,10 @@ impl ComposerEditor {
             return false;
         }
         self.record_undo();
-        let (_, new_cursor, _) = self.doc.replace_plain_range(start, end, &replacement);
+        let (snapped_start, new_cursor) =
+            self.doc
+                .replace_range_with_fragment(start, end, &replacement);
+        self.kill_ring.update_yank_bounds(snapped_start, new_cursor);
         self.cursor_byte = new_cursor;
         self.after_mutation(false);
         true
@@ -688,7 +698,7 @@ impl ComposerEditor {
         }
         let next_idx = match self.history_index {
             None => {
-                self.saved_draft = Some((self.doc.text().to_owned(), self.cursor_byte()));
+                self.saved_draft = Some((self.doc.clone(), self.cursor_byte()));
                 self.history.len().saturating_sub(1)
             }
             Some(0) => 0,
@@ -723,7 +733,7 @@ impl ComposerEditor {
         } else {
             self.history_index = None;
             if let Some((draft, cursor)) = self.saved_draft.take() {
-                self.doc.set_plain_text(draft);
+                self.doc = draft;
                 self.cursor_byte = self.clamped_grapheme_boundary(cursor);
             } else {
                 self.doc.set_plain_text(String::new());
