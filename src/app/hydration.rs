@@ -7,25 +7,17 @@ use oms_contracts::{
 
 use super::{
     NoticeLevel, ToolExecutionView, TranscriptEntry, TuiAppState,
-    tool_output::{DetailLimit, apply_tool_outcome, format_details_within},
+    tool_output::{
+        DetailLimit, MAX_BLOCK_BYTES, MAX_DETAIL_LINES, OutcomeLimits, apply_tool_outcome,
+        format_details_within, shown_text,
+    },
 };
-use crate::tsp::sanitize_terminal_text;
 
 /// Most stored messages that are shown.
 const MAX_MESSAGES: usize = 1_000;
 
-/// Most stored text that is shown, in bytes. Every frame compares the text of the transcript with
-/// what it has drawn before.
+/// Most stored text that is shown, in bytes.
 const MAX_TEXT_BYTES: usize = 2 * 1024 * 1024;
-
-/// Longest part of one stored text that is shown, in bytes.
-const MAX_BLOCK_BYTES: usize = 64 * 1024;
-
-/// Room for the note behind a text that was cut, in bytes.
-const MAX_NOTE_BYTES: usize = 72;
-
-/// Most lines of structured tool details that are shown for one call.
-const MAX_DETAIL_LINES: usize = 1_000;
 
 impl TuiAppState {
     /// Replace the transcript by the stored messages of the session that was opened. The welcome
@@ -131,8 +123,7 @@ impl TuiAppState {
 
     /// Show a call. Its result is in a later message.
     fn push_stored_call(&mut self, logical_call_id: LogicalCallId, tool_name: &str, limit: usize) {
-        self.tool_index
-            .insert(logical_call_id, self.transcript.len());
+        let index = self.transcript.len();
         self.transcript
             .push(TranscriptEntry::Tool(ToolExecutionView {
                 logical_call_id,
@@ -147,6 +138,7 @@ impl TuiAppState {
                 is_error: false,
                 terminal_summary: Some("no result was stored".to_owned()),
             }));
+        self.tool_index.insert(logical_call_id, index);
     }
 
     fn apply_stored_result(
@@ -159,24 +151,11 @@ impl TuiAppState {
         if !self.tool_index.contains_key(&logical_call_id) {
             self.push_stored_call(logical_call_id, tool_name, limit);
         }
-        let entry = self
-            .tool_index
-            .get(&logical_call_id)
-            .and_then(|index| self.transcript.get_mut(*index));
-        if let Some(TranscriptEntry::Tool(view)) = entry {
-            let detail_limit = DetailLimit {
-                bytes: limit,
-                lines: MAX_DETAIL_LINES,
-            };
-            apply_tool_outcome(view, outcome, detail_limit);
-            let texts = view
-                .output_text
-                .iter_mut()
-                .chain(&mut view.artifacts)
-                .chain(&mut view.terminal_summary);
-            for text in texts.filter(|text| text.len() > limit) {
-                *text = shown_text(text, limit);
-            }
+        let Some(&index) = self.tool_index.get(&logical_call_id) else {
+            return;
+        };
+        if let Some(TranscriptEntry::Tool(view)) = self.transcript.get_mut(index) {
+            apply_tool_outcome(view, outcome, OutcomeLimits::for_hydration(limit));
         }
     }
 }
@@ -337,30 +316,4 @@ fn joined_text(content: &[ContentBlock], limit: usize) -> String {
         }
     }
     parts.join("\n\n")
-}
-
-/// At most `limit` bytes of a stored text, without control characters. If something is missing, the
-/// text says so.
-///
-/// Every text is cleaned alone, because an escape sequence without an end takes everything behind
-/// it away.
-fn shown_text(text: &str, limit: usize) -> String {
-    if text.len() <= limit {
-        return sanitize_terminal_text(text);
-    }
-    let cut_to = |bytes: usize| {
-        text.get(..text.floor_char_boundary(bytes))
-            .unwrap_or_default()
-    };
-    match limit.checked_sub(MAX_NOTE_BYTES) {
-        Some(room) => {
-            let shown = cut_to(room);
-            format!(
-                "{}\n… {} more bytes are stored but not shown.",
-                sanitize_terminal_text(shown),
-                text.len() - shown.len()
-            )
-        }
-        None => sanitize_terminal_text(cut_to(limit)),
-    }
 }

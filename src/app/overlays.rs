@@ -29,9 +29,6 @@ impl TuiAppState {
 
     /// Open the settings with what the host has reported last.
     pub fn open_settings(&mut self) {
-        if let Some(problem) = self.settings.problem.take() {
-            self.seen_problem = Some((self.settings.applied_change, problem));
-        }
         self.show_overlay(Overlay::Settings(SettingsPanel::default()));
     }
 
@@ -43,13 +40,24 @@ impl TuiAppState {
     }
 
     fn show_overlay(&mut self, overlay: Overlay) {
+        self.mark_settings_problem_seen();
         self.enable_oh_my_soup();
         self.overlay = Some(overlay);
         self.overlays_opened = self.overlays_opened.saturating_add(1);
     }
 
     pub fn close_overlay(&mut self) {
+        self.mark_settings_problem_seen();
         self.overlay = None;
+    }
+
+    /// Record any displayed settings problem as seen once an open settings panel is dismissed.
+    fn mark_settings_problem_seen(&mut self) {
+        if matches!(self.overlay, Some(Overlay::Settings(_))) {
+            if let Some(problem) = self.settings.problem.take() {
+                self.seen_problem = Some((self.settings.applied_change, problem));
+            }
+        }
     }
 
     /// Go back to the panel, or to none, that was open before a key.
@@ -76,6 +84,7 @@ impl TuiAppState {
 
     /// Take over the settings that are in effect now.
     pub fn apply_settings(&mut self, snapshot: SettingsSnapshot) {
+        let selected = self.selected_setting();
         self.settings = snapshot.sanitized();
         self.chrome.approval = self.settings.approval;
         self.pending_settings.confirm(self.settings.applied_change);
@@ -87,6 +96,20 @@ impl TuiAppState {
         if is_seen {
             self.settings.problem = None;
         }
+        if matches!(self.overlay, Some(Overlay::Settings(_))) {
+            let rows = self.settings_rows();
+            if let Some(Overlay::Settings(panel)) = &mut self.overlay {
+                panel.restore_selection(selected, &rows);
+            }
+        }
+    }
+
+    /// The setting that a key would change now, if the settings are open.
+    fn selected_setting(&self) -> Option<SettingKey> {
+        let Some(Overlay::Settings(panel)) = &self.overlay else {
+            return None;
+        };
+        panel.selected(&self.settings_rows()).map(|row| row.key)
     }
 
     /// The changes that the host has not dealt with yet.

@@ -645,6 +645,56 @@ async fn a_problem_that_was_seen_does_not_come_back() {
     assert!(is_shown(&harness));
 }
 
+#[tokio::test]
+async fn a_problem_that_arrived_while_closed_is_shown_when_settings_open() {
+    let mut harness = Harness::new(8);
+    let failed = |number| SettingsSnapshot {
+        problem: Some("the database is locked".to_owned()),
+        ..snapshot("default", "off", number)
+    };
+    let is_shown = |harness: &Harness| screen(&harness.session.state, 100, 36).contains("locked");
+
+    // 1. Queued change fails after the user closed the settings panel with Esc.
+    harness.update(InteractiveRuntimeUpdate::Settings(snapshot(
+        "default", "off", 0,
+    )));
+    harness.run("/settings").await;
+    harness.type_text("memory").await;
+    harness
+        .press([press(KeyCode::Enter), press(KeyCode::Esc)])
+        .await;
+    assert!(harness.session.state.overlay().is_none());
+
+    harness.update(InteractiveRuntimeUpdate::Settings(failed(1)));
+
+    // Opening and closing another overlay does not mark an unseen settings problem as seen.
+    harness.session.state.open_session_picker(false);
+    harness.press([press(KeyCode::Esc)]).await;
+
+    harness.run("/settings").await;
+    assert!(
+        is_shown(&harness),
+        "unseen problem arriving while closed must be shown when /settings opens"
+    );
+
+    // Closing the settings panel after viewing marks the problem as seen and suppresses repeats.
+    harness.press([press(KeyCode::Esc)]).await;
+    harness.run("/settings").await;
+    assert!(!is_shown(&harness), "seen problem must not come back");
+    harness.update(InteractiveRuntimeUpdate::Settings(failed(1)));
+    assert!(
+        !is_shown(&harness),
+        "repeated snapshot for the same failed change stays suppressed"
+    );
+
+    // 2. A later failure arriving while closed (e.g. via `/settings <k> <v>`) is shown on open.
+    harness.press([press(KeyCode::Esc)]).await;
+    harness.run("/settings memory mnemopi").await;
+    harness.update(InteractiveRuntimeUpdate::Settings(failed(2)));
+    harness.run("/settings").await;
+    assert!(is_shown(&harness));
+}
+
 /// The first pack on the list has the shell, and no key could bring the list of tools back.
 #[tokio::test]
 async fn a_key_does_not_replace_a_list_of_tools() {
@@ -714,6 +764,148 @@ async fn a_change_that_cannot_be_delivered_is_taken_back() {
     harness.run("/resume").await;
     assert!(harness.session.state.overlay().is_none());
     assert_eq!(harness.session.state.composer.text(), "/resume");
+}
+
+#[tokio::test]
+async fn modified_enter_does_not_accept_in_open_panel() {
+    let modified_enters = [
+        KeyModifiers::SHIFT,
+        KeyModifiers::ALT,
+        KeyModifiers::CONTROL,
+    ]
+    .map(|modifiers| KeyEvent::new(KeyCode::Enter, modifiers));
+
+    let mut settings_harness = Harness::new(8);
+    settings_harness.update(InteractiveRuntimeUpdate::Settings(snapshot(
+        "default", "off", 0,
+    )));
+    settings_harness.run("/settings").await;
+    settings_harness.press(modified_enters).await;
+    assert_eq!(
+        settings_harness.requests(),
+        [],
+        "modified Enter must not step settings"
+    );
+    settings_harness.press([press(KeyCode::Enter)]).await;
+    assert_eq!(
+        settings_harness.requests(),
+        [change(SettingKey::ApprovalMode, 1, "prompt-all")]
+    );
+
+    let mut sessions_harness = Harness::new(8);
+    sessions_harness.run("/resume").await;
+    sessions_harness.requests();
+    sessions_harness.update(InteractiveRuntimeUpdate::Sessions {
+        sessions: vec![entry(12, "Lexer")],
+        has_more: false,
+    });
+    sessions_harness.press(modified_enters).await;
+    assert!(
+        sessions_harness.session.state.overlay().is_some(),
+        "modified Enter must not resume a session"
+    );
+    assert_eq!(sessions_harness.requests(), []);
+    sessions_harness.press([press(KeyCode::Enter)]).await;
+    assert_eq!(
+        sessions_harness.requests(),
+        [WorkerRequest::Command("/resume 12".to_owned())]
+    );
+}
+
+#[tokio::test]
+async fn shrinking_settings_snapshot_keeps_selection_keys_and_projection_in_sync() {
+    // 1. Active filter matches a read-only row whose value changes, shrinking visible rows.
+    let mut harness = Harness::new(8);
+    harness.update(InteractiveRuntimeUpdate::Settings(SettingsSnapshot {
+        rows: vec![
+            SettingRow::editable(SettingKey::ToolPack, "standard"),
+            SettingRow::read_only(SettingKey::DeniedTools, "none"),
+            SettingRow::read_only(SettingKey::RestrictedPaths, "none"),
+        ],
+        ..SettingsSnapshot::default()
+    }));
+    harness.run("/settings").await;
+    harness.type_text("none").await;
+    harness.press([press(KeyCode::End)]).await;
+    assert_eq!(
+        harness.selected_setting(),
+        Some(SettingKey::RestrictedPaths)
+    );
+
+    harness.update(InteractiveRuntimeUpdate::Settings(SettingsSnapshot {
+        rows: vec![
+            SettingRow::editable(SettingKey::ToolPack, "standard"),
+            SettingRow::read_only(SettingKey::DeniedTools, "1: shell"),
+            SettingRow::read_only(SettingKey::RestrictedPaths, "1: /etc"),
+        ],
+        ..SettingsSnapshot::default()
+    }));
+    let snap = screen(&harness.session.state, 100, 36);
+    assert!(snap.contains("❯ Tool pack"), "{snap}");
+    assert!(snap.contains("‹ standard ›"), "{snap}");
+    assert_eq!(harness.selected_setting(), Some(SettingKey::ToolPack));
+    let layer = &harness.session.state.project_tsp_frames("surf")[2].body;
+    assert_eq!(layer["settings"].as_array().map(Vec::len), Some(1));
+    assert_eq!(layer["selected"], 0);
+
+    harness.press([press(KeyCode::Enter)]).await;
+    assert_eq!(
+        harness.requests(),
+        [change(SettingKey::ToolPack, 1, "safe")]
+    );
+
+    // 2. Unfiltered snapshot with fewer rows clamps selection onto the last remaining editable row.
+    let mut unfiltered = Harness::new(8);
+    unfiltered.update(InteractiveRuntimeUpdate::Settings(snapshot(
+        "default", "off", 0,
+    )));
+    unfiltered.run("/settings").await;
+    unfiltered.press([press(KeyCode::End)]).await;
+    assert_eq!(unfiltered.selected_setting(), Some(SettingKey::ConfigPath));
+
+    unfiltered.update(InteractiveRuntimeUpdate::Settings(
+        SettingsSnapshot::default(),
+    ));
+    assert_eq!(
+        unfiltered.selected_setting(),
+        Some(SettingKey::ExpandedOutput)
+    );
+    let layer = &unfiltered.session.state.project_tsp_frames("surf")[2].body;
+    assert_eq!(layer["settings"].as_array().map(Vec::len), Some(3));
+    assert_eq!(layer["selected"], 2);
+    unfiltered.press([press(KeyCode::Enter)]).await;
+    assert!(unfiltered.session.state.chrome.expanded);
+}
+
+/// The panel can be open before the host reports its settings, which come above the own ones.
+#[tokio::test]
+async fn rows_inserted_above_the_selection_do_not_redirect_a_key() {
+    let mut harness = Harness::new(8);
+    harness.run("/settings").await;
+    harness.press([press(KeyCode::Down)]).await;
+    assert_eq!(harness.selected_setting(), Some(SettingKey::ComposerShape));
+
+    harness.update(InteractiveRuntimeUpdate::Settings(SettingsSnapshot {
+        rows: vec![
+            SettingRow::editable(SettingKey::ApprovalMode, "default"),
+            SettingRow::editable(SettingKey::ShellSandbox, "on"),
+        ],
+        ..SettingsSnapshot::default()
+    }));
+    assert_eq!(harness.selected_setting(), Some(SettingKey::ComposerShape));
+
+    harness.press([press(KeyCode::Enter)]).await;
+    let requests = harness.requests();
+    assert!(
+        matches!(
+            requests.as_slice(),
+            [WorkerRequest::ChangeSetting {
+                key: SettingKey::ComposerShape,
+                ..
+            }]
+        ),
+        "{requests:?}"
+    );
 }
 
 // ============================================================================

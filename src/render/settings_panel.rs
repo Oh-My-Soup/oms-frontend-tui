@@ -29,7 +29,7 @@ pub(super) fn render_settings_panel<'state>(
     let rows = state.settings_rows();
     let pending = state.pending_settings();
     let visible = panel.visible(&rows);
-    let selected = panel.selected_index().min(visible.len().saturating_sub(1));
+    let selected = panel.clamped_selected_index(visible.len());
     let label_cols = LABEL_COLS.min(inner_cols(width) / 2);
 
     let mut body = Vec::with_capacity(visible.len() + 4);

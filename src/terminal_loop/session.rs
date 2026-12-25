@@ -480,7 +480,7 @@ impl InteractiveTuiSession {
     fn undo_key(&mut self, before: Option<BeforeKey>) {
         if let Some(before) = before {
             self.state.composer = before.composer;
-            self.state.transcript.truncate(before.transcript_len);
+            self.state.truncate_transcript(before.transcript_len);
             self.state.scroll_offset = before.scroll_offset;
             self.state.restore_overlay(before.overlay);
         }
@@ -1054,6 +1054,37 @@ mod tests {
             assert!(
                 matches!(answer, Some(ApprovalDecision::Denied { .. })),
                 "{code:?}: {answer:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn modified_enter_restarts_approval_wait_instead_of_approving() {
+        for modifiers in [
+            KeyModifiers::SHIFT,
+            KeyModifiers::ALT,
+            KeyModifiers::CONTROL,
+        ] {
+            let modified_enter = (
+                5_000,
+                TerminalInputEvent::Key(KeyEvent::new(KeyCode::Enter, modifiers)),
+            );
+            assert_eq!(
+                answer_after("draft", std::slice::from_ref(&modified_enter)).await,
+                None,
+                "{modifiers:?}"
+            );
+            let too_early = [modified_enter.clone(), (5_100, press(KeyCode::Enter))];
+            assert_eq!(
+                answer_after("draft", &too_early).await,
+                None,
+                "{modifiers:?}"
+            );
+            let after_pause = [modified_enter, (5_700, press(KeyCode::Enter))];
+            let answer = answer_after("draft", &after_pause).await;
+            assert!(
+                matches!(answer, Some(ApprovalDecision::ApprovedOnce { .. })),
+                "{modifiers:?}: {answer:?}"
             );
         }
     }

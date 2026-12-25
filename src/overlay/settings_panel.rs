@@ -60,8 +60,26 @@ impl SettingsPanel {
         self.selected
     }
 
+    /// Position of the selected row clamped to a visible list of length `visible_len`.
+    pub(crate) fn clamped_selected_index(&self, visible_len: usize) -> usize {
+        self.selected.min(visible_len.saturating_sub(1))
+    }
+
     pub fn selected<'row>(&self, rows: &'row [SettingRow]) -> Option<&'row SettingRow> {
-        self.visible(rows).into_iter().nth(self.selected)
+        let visible = self.visible(rows);
+        visible
+            .get(self.clamped_selected_index(visible.len()))
+            .copied()
+    }
+
+    /// Select `key` again after `rows` have changed, so that the next key does not change another
+    /// setting. If it is not visible any more, the position only stays within the visible rows.
+    pub(crate) fn restore_selection(&mut self, key: Option<SettingKey>, rows: &[SettingRow]) {
+        let visible = self.visible(rows);
+        self.selected = visible
+            .iter()
+            .position(|row| Some(row.key) == key)
+            .unwrap_or_else(|| self.clamped_selected_index(visible.len()));
     }
 
     pub(crate) fn move_selection(&mut self, step: SelectionStep, rows: &[SettingRow]) {
@@ -219,5 +237,29 @@ mod tests {
             let found: Vec<SettingKey> = panel.visible(&rows).iter().map(|row| row.key).collect();
             assert_eq!(found, expected, "{text}");
         }
+    }
+
+    #[test]
+    fn selected_clamps_when_visible_rows_shrink() {
+        let full = [
+            SettingRow::editable(SettingKey::ToolPack, "standard"),
+            SettingRow::read_only(SettingKey::DeniedTools, "none"),
+            SettingRow::read_only(SettingKey::RestrictedPaths, "none"),
+        ];
+        let mut panel = SettingsPanel::default();
+        panel.edit_filter(|filter| filter.push_str("none"));
+        panel.move_selection(SelectionStep::Last, &full);
+        assert_eq!(panel.selected_index(), 2);
+
+        let shrunk = [
+            SettingRow::editable(SettingKey::ToolPack, "standard"),
+            SettingRow::read_only(SettingKey::DeniedTools, "1: shell"),
+            SettingRow::read_only(SettingKey::RestrictedPaths, "1: /etc"),
+        ];
+        assert_eq!(
+            panel.selected(&shrunk).map(|row| row.key),
+            Some(SettingKey::ToolPack)
+        );
+        assert_eq!(panel.selected(&[]), None);
     }
 }

@@ -78,8 +78,8 @@ pub(super) fn prompt_key(key: KeyEvent, has_draft: bool) -> Option<PromptKey> {
     Some(match key.code {
         KeyCode::Up if !ctrl => PromptKey::SelectPrevious,
         KeyCode::Down if !ctrl => PromptKey::SelectNext,
-        KeyCode::Char('k') if !ctrl && !has_draft => PromptKey::SelectPrevious,
-        KeyCode::Char('j') if !ctrl && !has_draft => PromptKey::SelectNext,
+        KeyCode::Char('k') if !ctrl && !alt && !has_draft => PromptKey::SelectPrevious,
+        KeyCode::Char('j') if !ctrl && !alt && !has_draft => PromptKey::SelectNext,
         KeyCode::PageUp => PromptKey::PageUp,
         KeyCode::PageDown => PromptKey::PageDown,
         // With `Alt` or `Ctrl` it is no answer: terminals report control characters like that.
@@ -87,7 +87,8 @@ pub(super) fn prompt_key(key: KeyEvent, has_draft: bool) -> Option<PromptKey> {
         KeyCode::Char('s' | 'S') if !ctrl && !alt && !has_draft => PromptKey::ApproveForScope,
         KeyCode::Char('n' | 'N') if !ctrl && !alt => PromptKey::Deny,
         KeyCode::Esc => PromptKey::Deny,
-        KeyCode::Enter => PromptKey::Accept,
+        // Modified `Enter` inserts a new line or comes from `Esc` before `Enter`.
+        KeyCode::Enter if key.modifiers.is_empty() => PromptKey::Accept,
         KeyCode::Char('m' | 'M') if ctrl && !alt => PromptKey::Accept,
         _ => return None,
     })
