@@ -69,12 +69,12 @@ impl TuiAppState {
     /// Open the interactive `/rewind` overlay (falling back to transcript user prompts if the host
     /// has not supplied explicit checkpoints).
     pub fn open_rewind_overlay(&mut self) {
-        let points = if self.rewind_points.is_empty() {
-            self.fallback_rewind_points()
+        let overlay = if self.rewind_points.is_empty() {
+            RewindOverlay::new_fallback(self.fallback_rewind_points())
         } else {
-            self.rewind_points.clone()
+            RewindOverlay::new(self.rewind_points.clone())
         };
-        self.show_overlay(Overlay::Rewind(RewindOverlay::new(points)));
+        self.show_overlay(Overlay::Rewind(overlay));
     }
 
     /// Open the `Ctrl+R` fuzzy prompt history search picker.

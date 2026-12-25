@@ -7,7 +7,7 @@ use ratatui::layout::Rect;
 
 use super::{
     answer_guard::Question,
-    host_ui_keys::{HostUiKeyKind, classify_host_ui_key},
+    host_ui_keys::{HostUiKey, HostUiKeyKind, host_ui_key},
     keys::{ends_session, is_navigation, prompt_key},
     messages::TerminalInputEvent,
     overlay_keys::{PanelEffect, effect_on_overlay},
@@ -98,50 +98,61 @@ impl InteractiveTuiSession {
         }
     }
 
-    /// Whether `event` must not reach the open `HostUiRequest` dialog. Pasted keys, burst keys,
-    /// and unrelated typing restart the settle window just like an approval prompt so a
-    /// late-arriving dialog never steals the user's `Enter`.
+    /// Whether `event` must not reach the open `HostUiRequest` dialog.
+    ///
+    /// - Typed text (`Key` and slow-connection `BurstKey`) and `Paste` into `PromptInput` always
+    ///   reach the input field immediately and restart the settle window if not yet settled so an
+    ///   immediately following `Enter` cannot submit accidentally.
+    /// - Only `Answer` keys (`Enter`, `Esc`, and `Space` on `Notify`) are blocked when early,
+    ///   held repeat, `PastedKey`, or `BurstKey`.
     fn is_early_for_host_ui(
         &mut self,
         dialog: Question,
         event: &TerminalInputEvent,
         now: Instant,
     ) -> bool {
-        let key = match event {
+        let (key, is_pasted_key, is_burst_key) = match event {
             TerminalInputEvent::Resize(_, _) => return false,
-            TerminalInputEvent::Key(key)
-                if key.kind == KeyEventKind::Release || ends_session(*key) =>
-            {
-                return false;
-            }
-            TerminalInputEvent::Key(key) => *key,
-            TerminalInputEvent::PastedKey(_) | TerminalInputEvent::BurstKey(_) => {
-                self.answer_guard.restart(dialog, now);
-                return true;
-            }
+            TerminalInputEvent::Key(key) => (*key, false, false),
+            TerminalInputEvent::PastedKey(key) => (*key, true, false),
+            TerminalInputEvent::BurstKey(key) => (*key, false, true),
             TerminalInputEvent::Paste(_) => {
                 self.answer_guard.restart(dialog, now);
                 return false;
             }
         };
+        if key.kind == KeyEventKind::Release || ends_session(key) {
+            return false;
+        }
         let Some(request) = self.state.dock.pending_host_ui.as_ref() else {
             return false;
         };
-        match classify_host_ui_key(request, key) {
-            HostUiKeyKind::ToggleHide => false,
-            HostUiKeyKind::Navigate => {
+        match host_ui_key(request, key).map(HostUiKey::kind) {
+            Some(HostUiKeyKind::ToggleHide) => false,
+            Some(HostUiKeyKind::Navigate) => {
+                if is_pasted_key || is_burst_key {
+                    self.answer_guard.restart(dialog, now);
+                    return true;
+                }
                 let _ = self.answer_guard.accepts_key(dialog, now);
                 false
             }
-            HostUiKeyKind::Input => !self.answer_guard.accepts_key(dialog, now),
-            HostUiKeyKind::Answer => {
-                if key.kind == KeyEventKind::Repeat {
+            Some(HostUiKeyKind::Input) => {
+                if is_pasted_key {
+                    self.answer_guard.restart(dialog, now);
+                } else {
+                    let _ = self.answer_guard.accepts_key(dialog, now);
+                }
+                false
+            }
+            Some(HostUiKeyKind::Answer) => {
+                if is_pasted_key || is_burst_key || key.kind == KeyEventKind::Repeat {
                     self.answer_guard.restart(dialog, now);
                     return true;
                 }
                 !self.answer_guard.accepts_key(dialog, now)
             }
-            HostUiKeyKind::Other => {
+            None => {
                 self.answer_guard.restart(dialog, now);
                 true
             }

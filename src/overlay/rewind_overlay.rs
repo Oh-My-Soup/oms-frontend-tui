@@ -41,11 +41,25 @@ pub struct RewindOverlay {
     entries: Vec<RewindEntry>,
     filter: FilterInput,
     selected: usize,
+    /// Whether the operator has explicitly moved selection or filtered this overlay.
+    selection_moved: bool,
+    /// Whether the current entries are synthetic transcript-position fallbacks whose IDs must
+    /// never be matched against real host `entry_id`s when host checkpoints arrive.
+    is_fallback: bool,
 }
 
 impl RewindOverlay {
     /// Construct a `/rewind` overlay (newest rewindable turn first).
     pub fn new(entries: Vec<RewindEntry>) -> Self {
+        Self::build(entries, false)
+    }
+
+    /// Construct a `/rewind` overlay populated with synthetic fallback transcript positions.
+    pub(crate) fn new_fallback(entries: Vec<RewindEntry>) -> Self {
+        Self::build(entries, true)
+    }
+
+    fn build(entries: Vec<RewindEntry>, is_fallback: bool) -> Self {
         Self {
             entries: entries
                 .into_iter()
@@ -54,12 +68,22 @@ impl RewindOverlay {
                 .collect(),
             filter: FilterInput::default(),
             selected: 0,
+            selection_moved: false,
+            is_fallback,
         }
     }
 
-    /// Replace rewind points while preserving the highlighted checkpoint by `entry_id`.
+    /// Replace rewind points. Preserves the highlighted checkpoint by `entry_id` only if the
+    /// operator explicitly moved selection on real (non-fallback) entries; otherwise resets to
+    /// the newest checkpoint (`0`).
     pub fn set_entries(&mut self, entries: Vec<RewindEntry>) {
-        let prev_id = self.selected().map(|entry| entry.entry_id);
+        let prev_id = (self.selection_moved && !self.is_fallback)
+            .then(|| self.selected().map(|entry| entry.entry_id))
+            .flatten();
+        if self.is_fallback {
+            self.is_fallback = false;
+            self.selection_moved = false;
+        }
         self.entries = entries
             .into_iter()
             .take(MAX_REWIND_ENTRIES)
@@ -82,6 +106,7 @@ impl RewindOverlay {
     pub(crate) fn edit_filter(&mut self, edit: impl FnOnce(&mut FilterInput)) {
         edit(&mut self.filter);
         self.selected = 0;
+        self.selection_moved = true;
     }
 
     pub fn total(&self) -> usize {
@@ -110,6 +135,10 @@ impl RewindOverlay {
     }
 
     pub(crate) fn move_selection(&mut self, step: SelectionStep) {
-        self.selected = step.apply(self.selected, self.visible().len());
+        let len = self.visible().len();
+        if len > 0 {
+            self.selection_moved = true;
+        }
+        self.selected = step.apply(self.selected, len);
     }
 }

@@ -89,15 +89,13 @@ pub(super) fn render_visible_transcript(
         }
         total = total.saturating_add(count);
     }
-    cache.entry_start_rows = entry_starts
+    let entry_start_rows: Vec<usize> = entry_starts
         .into_iter()
         .map(|opt| opt.unwrap_or(total))
         .collect();
-    cache.total_rows = total;
-    cache.last_viewport_height = height;
 
     let max_scroll = total.saturating_sub(height);
-    let offset = state.record_transcript_layout(max_scroll, has_same_rows, &cache.entry_start_rows);
+    let offset = state.record_transcript_layout(max_scroll, has_same_rows, &entry_start_rows);
     let mut skip = max_scroll.saturating_sub(offset);
     let mut lines = Vec::with_capacity(height.min(total));
     let mut visible_links = Vec::new();

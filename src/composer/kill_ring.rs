@@ -7,14 +7,11 @@ use super::atom_doc::AtomFragment;
 /// Maximum entries retained in the kill ring (`CS-37`).
 pub const MAX_KILL_RING_ENTRIES: usize = 64;
 
-/// Maximum display UTF-8 bytes retained per kill-ring entry (`CS-37`).
-pub const MAX_KILL_ENTRY_BYTES: usize = 64 * 1024;
-
-/// Maximum total payload bytes (including collapsed paste chips) retained per kill entry (`CS-37`).
-const MAX_KILL_ENTRY_TOTAL_BYTES: usize = 1024 * 1024;
-
-/// Maximum cumulative bytes retained across the entire kill ring (`CS-37`).
-const MAX_KILL_RING_TOTAL_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum cumulative bytes retained across older entries in the kill ring (`CS-37`).
+///
+/// The newest killed entry is always retained in full so `Ctrl+U`/`Ctrl+K` followed by `Ctrl+Y`
+/// never drops large killed text or collapsed pastes.
+pub const MAX_KILL_RING_TOTAL_BYTES: usize = 2 * 1024 * 1024;
 
 /// Direction of a kill operation used to merge consecutive kills cleanly.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,23 +70,21 @@ impl KillRing {
 
     /// Record a killed [`AtomFragment`] (preserving inline collapsed paste chips),
     /// merging into the top entry if the previous edit was also a kill.
+    ///
+    /// Always keeps the newest entry in full (matching [`Self::evict_over_budget`]) even when a
+    /// collapsed paste exceeds the ring byte budget; older entries are evicted when over budget.
     pub(crate) fn push_fragment(&mut self, fragment: &AtomFragment, direction: KillDirection) {
         if fragment.is_empty() {
             return;
         }
         self.active_yank = None;
-        let clipped = fragment.clipped(MAX_KILL_ENTRY_BYTES, MAX_KILL_ENTRY_TOTAL_BYTES);
-        if clipped.is_empty() {
-            return;
-        }
         if self.last_kill_direction.is_some() {
             if let Some(front) = self.entries.front_mut() {
                 let old_bytes = front.approx_bytes();
-                let merged = match direction {
-                    KillDirection::Forward => front.concat(&clipped),
-                    KillDirection::Backward => clipped.concat(front),
+                let next = match direction {
+                    KillDirection::Forward => front.concat(fragment),
+                    KillDirection::Backward => fragment.concat(front),
                 };
-                let next = merged.clipped(MAX_KILL_ENTRY_BYTES, MAX_KILL_ENTRY_TOTAL_BYTES);
                 self.total_bytes = self
                     .total_bytes
                     .saturating_sub(old_bytes)
@@ -100,8 +95,9 @@ impl KillRing {
                 return;
             }
         }
-        self.total_bytes = self.total_bytes.saturating_add(clipped.approx_bytes());
-        self.entries.push_front(clipped);
+        let next = fragment.clone();
+        self.total_bytes = self.total_bytes.saturating_add(next.approx_bytes());
+        self.entries.push_front(next);
         self.evict_over_budget();
         self.last_kill_direction = Some(direction);
     }

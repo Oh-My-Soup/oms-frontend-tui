@@ -792,3 +792,116 @@ async fn host_ui_dialog_answer_guard_blocks_premature_enter_pasted_keys_and_burs
         })
     );
 }
+
+#[tokio::test]
+async fn prompt_input_accepts_early_typing_and_burst_keys_while_still_guarding_enter() {
+    use oms_contracts::{HostUiRequest, HostUiResponse};
+
+    use crate::approval::UntrustedFrontendUiHandle;
+
+    let (session, _channel) = new_session(4);
+    let (untrusted_handle, mut host_ui_rx) = UntrustedFrontendUiHandle::new_channel(8);
+    let mut session = session.with_untrusted_ui_handle(untrusted_handle);
+
+    // Scenario 1: Typing "v2.0.1" starting 300ms after PromptInput opens (120ms between keys)
+    // must populate the input field immediately while still guarding premature Enter.
+    session
+        .state
+        .apply_event(&EngineEvent::HostUiRequested(HostUiRequest::PromptInput {
+            request_id: "prompt-early-1".to_owned(),
+            prompt: "Release tag".to_owned(),
+            placeholder: Some("v0.1.0".to_owned()),
+        }));
+    let start = Instant::now();
+    let at = |millis| start + Duration::from_millis(millis);
+    session.frame_drawn(SCREEN, at(0));
+
+    let mut ts = 300u64;
+    for ch in "v2.0.1".chars() {
+        session
+            .receive(press(KeyCode::Char(ch)), at(ts))
+            .await
+            .unwrap();
+        ts += 120;
+    }
+    assert_eq!(session.state.host_ui_dialog.input_text(), "v2.0.1");
+
+    // Enter immediately after early typing is still held back until the settle pause elapses.
+    session
+        .receive(press(KeyCode::Enter), at(ts))
+        .await
+        .unwrap();
+    assert!(session.state.dock.pending_host_ui.is_some());
+    assert_eq!(host_ui_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+
+    // After the settle pause, Enter submits the typed value intact.
+    session
+        .receive(press(KeyCode::Enter), at(ts + 700))
+        .await
+        .unwrap();
+    assert!(session.state.dock.pending_host_ui.is_none());
+    assert_eq!(
+        host_ui_rx.try_recv().ok(),
+        Some(HostUiResponse::InputProvided {
+            request_id: "prompt-early-1".to_owned(),
+            value: "v2.0.1".to_owned(),
+        })
+    );
+
+    // Scenario 2: Slow-connection / PTY burst ("json" in one write -> BurstKey for j, s, n)
+    // into a dialog open >1s must insert every letter and let a following Enter submit "json".
+    session
+        .state
+        .apply_event(&EngineEvent::HostUiRequested(HostUiRequest::PromptInput {
+            request_id: "prompt-burst-2".to_owned(),
+            prompt: "Output format".to_owned(),
+            placeholder: None,
+        }));
+    let start2 = Instant::now();
+    let at2 = |millis| start2 + Duration::from_millis(millis);
+    session.frame_drawn(SCREEN, at2(0));
+
+    let mut detector = BurstDetector::default();
+    let mut burst_events = Vec::new();
+    for ch in "json".chars() {
+        detector.push(
+            Event::Key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE)),
+            &mut burst_events,
+        );
+    }
+    detector.finish(&mut burst_events);
+    assert!(
+        burst_events
+            .iter()
+            .any(|ev| matches!(ev, TerminalInputEvent::BurstKey(_))),
+        "expected BurstDetector to emit BurstKey events for `json`: {burst_events:?}"
+    );
+    for event in burst_events {
+        session.receive(event, at2(1_500)).await.unwrap();
+    }
+    assert_eq!(session.state.host_ui_dialog.input_text(), "json");
+
+    // BurstKey(Enter) from an unmarked paste MUST still be blocked!
+    session
+        .receive(
+            TerminalInputEvent::BurstKey(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            at2(1_510),
+        )
+        .await
+        .unwrap();
+    assert!(session.state.dock.pending_host_ui.is_some());
+    assert_eq!(host_ui_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+
+    // Deliberate Key(Enter) after settle submits "json".
+    session
+        .receive(press(KeyCode::Enter), at2(2_300))
+        .await
+        .unwrap();
+    assert_eq!(
+        host_ui_rx.try_recv().ok(),
+        Some(HostUiResponse::InputProvided {
+            request_id: "prompt-burst-2".to_owned(),
+            value: "json".to_owned(),
+        })
+    );
+}

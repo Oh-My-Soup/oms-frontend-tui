@@ -183,13 +183,7 @@ pub fn render_oh_my_soup_frame_with_metrics(
             [width, total_height],
             APPROVAL_MIN_ROWS,
             |budget| PanelRows {
-                lines: render_host_ui_dialog(
-                    &theme,
-                    host_req,
-                    &state.host_ui_dialog,
-                    width,
-                    budget,
-                ),
+                lines: render_host_ui_dialog(&theme, state, host_req, width, budget),
                 cursor: None,
             },
         )
@@ -366,13 +360,7 @@ fn lay_out_composer_first(
     };
     if let Some(host_req) = state.dock.pending_host_ui.as_ref() {
         if state.host_ui_dialog.is_hidden() {
-            dock.extend(render_host_ui_dialog(
-                theme,
-                host_req,
-                &state.host_ui_dialog,
-                width,
-                1,
-            ));
+            dock.extend(render_host_ui_dialog(theme, state, host_req, width, 1));
         }
     }
     let dock_reserve = if height >= popup_h + dock.len() + 3 {

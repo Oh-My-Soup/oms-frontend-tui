@@ -1071,6 +1071,115 @@ fn host_ui_dialog_scrolls_selected_option_reserves_input_and_splits_multiline_pr
 }
 
 #[test]
+fn host_ui_dialog_scrolls_long_notify_and_select_option_prompt_with_overflow_indicators() {
+    let mut state = TuiAppState::oh_my_soup();
+    state.chrome.show_welcome = false;
+
+    // 1. Long 40-line Notify on a 24-row terminal: shows overflow indicator and scrolls via PageDown/PageUp/Up/Down/End/Home.
+    let body = (1..=40)
+        .map(|idx| format!("notify-line-{idx:02}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    state.apply_event(&EngineEvent::HostUiRequested(HostUiRequest::Notify {
+        request_id: "long-notify".to_owned(),
+        title: "Release Notes".to_owned(),
+        body,
+    }));
+
+    let top_snap = buffer_to_string(&render_oh_my_soup_to_test_buffer(&state, 80, 24));
+    assert!(top_snap.contains("notify-line-01"), "{top_snap}");
+    assert!(!top_snap.contains("notify-line-40"), "{top_snap}");
+    assert!(
+        top_snap.contains("more lines below") && top_snap.contains("PgUp/PgDn"),
+        "expected visible overflow indicator on long Notify:\n{top_snap}"
+    );
+    assert!(
+        top_snap.contains("/40"),
+        "expected line range total in Notify title:\n{top_snap}"
+    );
+
+    // PageDown advances to later lines and reveals both above/below indicators.
+    dispatch_terminal_key(&mut state, press(KeyCode::PageDown));
+    let mid_snap = buffer_to_string(&render_oh_my_soup_to_test_buffer(&state, 80, 24));
+    assert!(!mid_snap.contains("notify-line-01"), "{mid_snap}");
+    assert!(
+        mid_snap.contains("above") && mid_snap.contains("below"),
+        "expected above+below scroll indicator mid-document:\n{mid_snap}"
+    );
+
+    // End jumps all the way to line 40; Home returns cleanly to line 1.
+    dispatch_terminal_key(&mut state, press(KeyCode::End));
+    let end_snap = buffer_to_string(&render_oh_my_soup_to_test_buffer(&state, 80, 24));
+    assert!(end_snap.contains("notify-line-40"), "{end_snap}");
+    assert!(end_snap.contains("more lines above"), "{end_snap}");
+
+    dispatch_terminal_key(&mut state, press(KeyCode::Home));
+    let back_top = buffer_to_string(&render_oh_my_soup_to_test_buffer(&state, 80, 24));
+    assert!(back_top.contains("notify-line-01"), "{back_top}");
+
+    // 2. Long 30-line SelectOption prompt on 24-row terminal: PageDown scrolls prompt text while
+    //    Up/Down still select options and never silently truncate without scrollability.
+    let long_prompt = (1..=30)
+        .map(|idx| format!("question-detail-{idx:02}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    state.apply_event(&EngineEvent::HostUiRequested(HostUiRequest::SelectOption {
+        request_id: "long-select".to_owned(),
+        prompt: long_prompt,
+        options: vec![
+            "Approve Plan A".to_owned(),
+            "Approve Plan B".to_owned(),
+            "Cancel".to_owned(),
+        ],
+    }));
+
+    let sel_top = buffer_to_string(&render_oh_my_soup_to_test_buffer(&state, 80, 24));
+    assert!(sel_top.contains("question-detail-01"), "{sel_top}");
+    assert!(!sel_top.contains("question-detail-30"), "{sel_top}");
+    assert!(
+        sel_top.contains("more lines below") && sel_top.contains("Approve Plan A"),
+        "SelectOption must show both overflow indicator and options:\n{sel_top}"
+    );
+
+    // PageDown scrolls prompt text until line 30 is visible; Down still selects option 2!
+    for _ in 0..4 {
+        dispatch_terminal_key(&mut state, press(KeyCode::PageDown));
+        let _ = render_oh_my_soup_to_test_buffer(&state, 80, 24);
+    }
+    let sel_bottom = buffer_to_string(&render_oh_my_soup_to_test_buffer(&state, 80, 24));
+    assert!(
+        sel_bottom.contains("question-detail-30"),
+        "PageDown must scroll SelectOption prompt to its final line:\n{sel_bottom}"
+    );
+    dispatch_terminal_key(&mut state, press(KeyCode::Down));
+    assert_eq!(
+        dispatch_terminal_key(&mut state, press(KeyCode::Enter)),
+        KeyDispatchOutcome::Action(TuiAction::HostUiResponded(HostUiResponse::OptionSelected {
+            request_id: "long-select".to_owned(),
+            index: 1,
+        }))
+    );
+
+    // 3. Long PromptInput prompt also scrolls via PageDown/Up/Down while keeping input visible.
+    let input_prompt = (1..=30)
+        .map(|idx| format!("input-instruction-{idx:02}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    state.apply_event(&EngineEvent::HostUiRequested(HostUiRequest::PromptInput {
+        request_id: "long-prompt-input".to_owned(),
+        prompt: input_prompt,
+        placeholder: Some("answer".to_owned()),
+    }));
+    let inp_top = buffer_to_string(&render_oh_my_soup_to_test_buffer(&state, 80, 18));
+    assert!(inp_top.contains("input-instruction-01"), "{inp_top}");
+    assert!(inp_top.contains("more lines below"), "{inp_top}");
+    dispatch_terminal_key(&mut state, press(KeyCode::End));
+    let inp_end = buffer_to_string(&render_oh_my_soup_to_test_buffer(&state, 80, 18));
+    assert!(inp_end.contains("input-instruction-30"), "{inp_end}");
+    assert!(inp_end.contains("> answer"), "{inp_end}");
+}
+
+#[test]
 fn select_option_never_emits_input_provided_even_with_commas_or_space_and_n_keys() {
     let mut state = TuiAppState::oh_my_soup();
     state.apply_event(&EngineEvent::HostUiRequested(HostUiRequest::SelectOption {
@@ -1428,6 +1537,66 @@ async fn external_editor_active_flag_tracks_lifecycle_across_success_and_error()
     assert_eq!(session.state.composer.text(), "first edit");
 }
 
+#[tokio::test]
+async fn external_editor_active_flag_holds_post_exit_grace_window_while_session_stays_open() {
+    let (_ch, driver, _untrusted) =
+        TrustedTuiApprovalChannel::new_isolated(4, Duration::from_secs(10));
+    let (_upd_tx, upd_rx) = mpsc::channel(4);
+    let (prompt_tx, _prompt_rx) = mpsc::channel(4);
+    let (input_tx, mut input_rx) = mpsc::channel(16);
+
+    let mut session =
+        InteractiveTuiSession::new(UiChromeConfig::default(), driver, upd_rx, prompt_tx)
+            .with_frame_interval(Duration::from_millis(10));
+    let active_flag = session.external_editor_active_flag();
+    let probe_flag = Arc::clone(&active_flag);
+
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+    let probe = tokio::spawn(async move {
+        input_tx
+            .send(Ok(TerminalInputEvent::Key(ctrl('g'))))
+            .await
+            .unwrap();
+        done_rx.await.unwrap();
+        // Immediately after editor returns (within 250ms grace window), flag MUST still be true!
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let during_grace = probe_flag.load(Ordering::SeqCst);
+        // After the 250ms grace window elapses, flag clears while session is still open.
+        tokio::time::sleep(Duration::from_millis(320)).await;
+        let after_grace = probe_flag.load(Ordering::SeqCst);
+        input_tx
+            .send(Ok(TerminalInputEvent::Key(ctrl('q'))))
+            .await
+            .unwrap();
+        (during_grace, after_grace)
+    });
+
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    let mut notify_done = Some(done_tx);
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        session.run_with_external_editor_handler(&mut terminal, &mut input_rx, |_draft| {
+            if let Some(tx) = notify_done.take() {
+                tx.send(()).unwrap();
+            }
+            Ok("edited".to_owned())
+        }),
+    )
+    .await
+    .expect("session exits promptly")
+    .unwrap();
+    let (during_grace, after_grace) = probe.await.unwrap();
+    assert!(
+        during_grace,
+        "external_editor_active_flag must stay true during post-exit grace window"
+    );
+    assert!(
+        !after_grace,
+        "external_editor_active_flag must clear after post-exit grace window elapses"
+    );
+    assert!(!active_flag.load(Ordering::SeqCst));
+}
+
 // ============================================================================
 // Transcript search jumps to exact rendered row offset across variable-height entries
 // ============================================================================
@@ -1652,6 +1821,132 @@ fn tree_label_binds_entry_id_and_all_pickers_preserve_selection_by_id_across_ref
 }
 
 // ============================================================================
+// Overlay refresh defaults when selection untouched vs ID preservation when moved
+// ============================================================================
+
+#[test]
+fn overlay_refresh_uses_new_default_until_user_moves_selection_and_ignores_fallback_rewind_ids() {
+    let mut state = TuiAppState::oh_my_soup();
+
+    // 1. RewindOverlay: untouched selection resets to newest checkpoint (index 0) on refresh.
+    let make_rewind = |id: u64, prompt: &str| RewindEntry {
+        entry_id: id,
+        turn_id: TurnId::new(id),
+        prompt_text: prompt.to_owned(),
+        attachments: Vec::new(),
+        summary: prompt.to_owned(),
+        timestamp_ms: 100,
+    };
+    state.set_rewind_points(vec![
+        make_rewind(20, "second prompt"),
+        make_rewind(10, "first prompt"),
+    ]);
+    state.open_rewind_overlay();
+    // User did NOT move selection; host delivers fresher list with newer prompt #30 at top.
+    state.set_rewind_points(vec![
+        make_rewind(30, "newest prompt"),
+        make_rewind(20, "second prompt"),
+        make_rewind(10, "first prompt"),
+    ]);
+    if let Some(Overlay::Rewind(rewind)) = state.overlay() {
+        assert_eq!(
+            rewind.selected().map(|entry| entry.entry_id),
+            Some(30),
+            "untouched RewindOverlay must highlight the newest prompt after host refresh"
+        );
+    } else {
+        panic!("expected RewindOverlay");
+    }
+    state.close_overlay();
+
+    // 2. Fallback rewind ID collision: synthetic positional IDs (1, 2) MUST NEVER match real host entry IDs!
+    let mut fresh = TuiAppState::oh_my_soup();
+    fresh.push_user_message("older prompt");
+    fresh.push_user_message("newer prompt");
+    // No host rewind_points yet -> fallback creates synthetic IDs 2 ("newer") and 1 ("older").
+    fresh.open_rewind_overlay();
+    // Even if user moves selection to synthetic ID 1, real host data replaces fallback cleanly at index 0.
+    dispatch_terminal_key(&mut fresh, press(KeyCode::Down));
+    fresh.set_rewind_points(vec![
+        make_rewind(50, "real newest"),
+        make_rewind(2, "real older colliding with synthetic id 2"),
+        make_rewind(1, "real oldest colliding with synthetic id 1"),
+    ]);
+    if let Some(Overlay::Rewind(rewind)) = fresh.overlay() {
+        assert_eq!(
+            rewind.selected().map(|entry| entry.entry_id),
+            Some(50),
+            "fallback positional IDs must never match real host entry_ids"
+        );
+    } else {
+        panic!("expected RewindOverlay");
+    }
+
+    // 3. TreeOverlay: untouched selection switches to new list's `is_current` node on refresh.
+    let make_node = |id: u64, summary: &str, is_current: bool| TreeNodeEntry {
+        entry_id: id,
+        parent_entry_id: None,
+        branch_id: BranchId::initial(),
+        depth: 0,
+        role: TreeNodeRole::User,
+        summary: summary.to_owned(),
+        label: None,
+        is_current,
+        timestamp_ms: 100,
+    };
+    state.set_tree_nodes(vec![
+        make_node(10, "old head", true),
+        make_node(20, "other", false),
+    ]);
+    state.open_tree_overlay(TreeFilter::All);
+    state.set_tree_nodes(vec![
+        make_node(10, "old head", false),
+        make_node(20, "new head", true),
+    ]);
+    if let Some(Overlay::Tree(tree)) = state.overlay() {
+        assert_eq!(
+            tree.selected().map(|node| node.entry_id),
+            Some(20),
+            "untouched TreeOverlay must highlight the new is_current node after refresh"
+        );
+    } else {
+        panic!("expected TreeOverlay");
+    }
+    state.close_overlay();
+
+    // 4. ModelPicker: untouched selection switches to new list's `is_active` model on refresh.
+    let make_model = |provider: &str, id: &str, active: bool| ModelPickerEntry {
+        model_id: id.to_owned(),
+        display_name: id.to_owned(),
+        provider: provider.to_owned(),
+        context_window: 128_000,
+        input_cost_per_million: None,
+        output_cost_per_million: None,
+        supports_thinking: true,
+        supports_vision: false,
+        is_active: active,
+    };
+    state.set_available_models(vec![
+        make_model("anthropic", "claude-old", true),
+        make_model("openai", "gpt-new", false),
+    ]);
+    state.open_model_picker(false);
+    state.set_available_models(vec![
+        make_model("anthropic", "claude-old", false),
+        make_model("openai", "gpt-new", true),
+    ]);
+    if let Some(Overlay::ModelPicker(picker)) = state.overlay() {
+        assert_eq!(
+            picker.selected().map(|entry| entry.model_id.as_str()),
+            Some("gpt-new"),
+            "untouched ModelPicker must highlight the newly active model after refresh"
+        );
+    } else {
+        panic!("expected ModelPicker");
+    }
+}
+
+// ============================================================================
 // Inline Markdown renders shell variables verbatim without math mangling
 // ============================================================================
 
@@ -1662,7 +1957,13 @@ fn rendered_assistant_markdown_preserves_shell_paths_and_variables_verbatim() {
     state.apply_event(&EngineEvent::AssistantTextDelta {
         session_id: SessionId::initial(),
         turn_id: TurnId::initial(),
-        delta: "Run PATH=$HOME/bin:$PATH and check $FOO_BAR/$BAZ before $\\alpha^2$.".to_owned(),
+        delta: [
+            "Run PATH=$HOME/bin:$PATH and check $FOO_BAR/$BAZ before $\\alpha^2$.",
+            "exec \"$BIN\" \"$@\"",
+            "PATH=$HOME/bin:$(npm bin)",
+            "Status $? count $# all $*",
+        ]
+        .join("\n"),
     });
     state.apply_event(&EngineEvent::TurnCompleted {
         session_id: SessionId::initial(),
@@ -1671,8 +1972,44 @@ fn rendered_assistant_markdown_preserves_shell_paths_and_variables_verbatim() {
         finish_reason: ProviderFinishReason::Stop,
     });
 
-    let snap = buffer_to_string(&render_oh_my_soup_to_test_buffer(&state, 96, 12));
+    let snap = buffer_to_string(&render_oh_my_soup_to_test_buffer(&state, 96, 16));
     assert!(snap.contains("PATH=$HOME/bin:$PATH"), "{snap}");
     assert!(snap.contains("$FOO_BAR/$BAZ"), "{snap}");
+    assert!(snap.contains("exec \"$BIN\" \"$@\""), "{snap}");
+    assert!(snap.contains("PATH=$HOME/bin:$(npm bin)"), "{snap}");
+    assert!(snap.contains("Status $? count $# all $*"), "{snap}");
     assert!(snap.contains("α²"), "{snap}");
+}
+
+// ============================================================================
+// Kill ring keeps oversized (>1 MiB) collapsed paste in full across Ctrl+U / Ctrl+Y
+// ============================================================================
+
+#[tokio::test]
+async fn kill_ring_keeps_oversized_collapsed_paste_in_full_for_ctrl_u_and_ctrl_y() {
+    let (_ch, driver, _untrusted) =
+        TrustedTuiApprovalChannel::new_isolated(4, Duration::from_secs(10));
+    let (_upd_tx, upd_rx) = mpsc::channel(4);
+    let (prompt_tx, _prompt_rx) = mpsc::channel(4);
+    let mut session =
+        InteractiveTuiSession::new(UiChromeConfig::default(), driver, upd_rx, prompt_tx);
+
+    // Build a >1 MiB multi-line paste (~1.2 MiB).
+    let line = "x".repeat(1_024);
+    let oversized = std::iter::repeat_n(line.as_str(), 1_200)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(oversized.len() > 1024 * 1024);
+
+    session.handle_paste(&oversized);
+    assert_eq!(session.state.composer.text(), "[Paste #1 · 1200 lines]");
+    assert_eq!(session.state.composer.document().atoms().len(), 1);
+
+    // Ctrl+U kills the >1 MiB collapsed paste; Ctrl+Y MUST restore the full payload!
+    session.handle_key_event(ctrl('u')).await.unwrap();
+    assert!(session.state.composer.is_empty());
+    session.handle_key_event(ctrl('y')).await.unwrap();
+    assert_eq!(session.state.composer.text(), "[Paste #1 · 1200 lines]");
+    assert_eq!(session.state.composer.document().atoms().len(), 1);
+    assert_eq!(session.state.composer.expanded_text(), oversized);
 }

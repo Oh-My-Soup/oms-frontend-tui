@@ -21,6 +21,7 @@ pub struct HostUiDialogState {
     request_id: String,
     selected_option: usize,
     input_text: String,
+    scroll_offset: usize,
     hidden: bool,
 }
 
@@ -51,6 +52,31 @@ impl HostUiDialogState {
     /// Current text buffer for `PromptInput`.
     pub fn input_text(&self) -> &str {
         &self.input_text
+    }
+
+    /// Current vertical line scroll offset within the dialog's prompt or notification body.
+    pub const fn scroll_offset(&self) -> usize {
+        self.scroll_offset
+    }
+
+    /// Scroll the dialog's prompt or body upward toward line 0, clamping first to `max_scroll`.
+    pub fn scroll_up(&mut self, rows: usize, max_scroll: usize) {
+        self.scroll_offset = self.scroll_offset.min(max_scroll).saturating_sub(rows);
+    }
+
+    /// Scroll the dialog's prompt or body downward, clamping to `max_scroll`.
+    pub fn scroll_down(&mut self, rows: usize, max_scroll: usize) {
+        self.scroll_offset = self.scroll_offset.saturating_add(rows).min(max_scroll);
+    }
+
+    /// Scroll the dialog's prompt or body to the first line.
+    pub fn scroll_to_top(&mut self) {
+        self.scroll_offset = 0;
+    }
+
+    /// Scroll the dialog's prompt or body to the last visible page (`max_scroll`).
+    pub fn scroll_to_bottom(&mut self, max_scroll: usize) {
+        self.scroll_offset = max_scroll;
     }
 
     /// Whether the dialog is temporarily hidden via `Alt+H`.

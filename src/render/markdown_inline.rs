@@ -355,7 +355,8 @@ pub(super) fn parse_inline_markdown_with_links(
                     .get(end_rel + 1..)
                     .and_then(|tail| tail.chars().next())
                     .is_some_and(|ch| {
-                        ch.is_ascii_alphanumeric() || ch == '_' || ch == '$' || ch == '{'
+                        ch.is_ascii_alphanumeric()
+                            || matches!(ch, '_' | '$' | '{' | '(' | '@' | '?' | '#' | '*')
                     });
                 let looks_like_math = !followed_by_var_or_dollar
                     && !inner.is_empty()

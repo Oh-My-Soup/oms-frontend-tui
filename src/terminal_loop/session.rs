@@ -22,9 +22,11 @@ use super::{
     answer_guard::{AnswerGuard, SETTLE_TIME},
     clipboard,
     external_editor::{
-        EditorSignalShield, ExternalEditorActiveGuard, run_external_editor_with_shield,
+        EditorSignalShield, ExternalEditorActiveGuard, ExternalEditorTracker,
+        run_external_editor_with_shield,
     },
     guard::{TerminalGuard, env_lacks_true_color},
+    host_ui_keys::{HostUiKey, HostUiKeyKind, host_ui_key},
     input_pump::pump_terminal_input,
     keys::{KeyDispatchOutcome, dispatch_terminal_key_inner},
     messages::{InteractiveRuntimeUpdate, TerminalInputEvent, WorkerRequest},
@@ -96,8 +98,8 @@ pub struct InteractiveTuiSession {
     owns_terminal_lifecycle: bool,
     /// Draft captured when `Ctrl+G` requests suspending the terminal to invoke `$EDITOR`.
     pending_external_editor: Option<String>,
-    /// Shared flag set to `true` while the terminal is suspended for an external `$EDITOR`.
-    external_editor_active: Arc<AtomicBool>,
+    /// Shared flag & grace-window tracker active while an external `$EDITOR` runs (`Ctrl+G`).
+    external_editor_tracker: ExternalEditorTracker,
     pub(super) answer_guard: AnswerGuard,
 }
 
@@ -158,18 +160,18 @@ impl InteractiveTuiSession {
             needs_full_redraw: false,
             owns_terminal_lifecycle: false,
             pending_external_editor: None,
-            external_editor_active: Arc::new(AtomicBool::new(false)),
+            external_editor_tracker: ExternalEditorTracker::default(),
             answer_guard: AnswerGuard::new(SETTLE_TIME),
         }
     }
 
     /// Shared flag set to `true` while the terminal is suspended for an external `$EDITOR`
-    /// invocation (`Ctrl+G`).
+    /// invocation (`Ctrl+G`) and for a brief post-exit grace window after raw mode resumes.
     ///
     /// Hosts listening for `SIGINT` / `SIGQUIT` can check this flag so signals sent to the
     /// foreground editor do not terminate the parent TUI session.
     pub fn external_editor_active_flag(&self) -> Arc<AtomicBool> {
-        Arc::clone(&self.external_editor_active)
+        self.external_editor_tracker.flag()
     }
 
     /// Attach an [`UntrustedFrontendUiHandle`] for routing `HostUiResponse` replies cleanly
@@ -272,17 +274,17 @@ impl InteractiveTuiSession {
             TerminalInputEvent::Key(key) => self.handle_key_event(key).await,
             TerminalInputEvent::PastedKey(key) => {
                 let acts = effect_on_overlay(&self.state, key) == PanelEffect::Act;
-                if self.state.approval_modal.is_some()
-                    || acts
-                    || self.state.open_host_ui_dialog().is_some()
-                {
+                let blocked_host_ui =
+                    self.state.open_host_ui_dialog().is_some() && !self.is_host_ui_input_key(key);
+                if self.state.approval_modal.is_some() || acts || blocked_host_ui {
                     return Ok(false);
                 }
                 self.handle_key_event(key).await
             }
             TerminalInputEvent::BurstKey(key) => {
-                if self.state.approval_modal.is_some() || self.state.open_host_ui_dialog().is_some()
-                {
+                let blocked_host_ui =
+                    self.state.open_host_ui_dialog().is_some() && !self.is_host_ui_input_key(key);
+                if self.state.approval_modal.is_some() || blocked_host_ui {
                     return Ok(false);
                 }
                 self.handle_key_event(key).await
@@ -296,6 +298,18 @@ impl InteractiveTuiSession {
                 Ok(false)
             }
         }
+    }
+
+    /// Whether `key` edits text inside an open `PromptInput` `HostUiRequest` dialog rather than
+    /// submitting or dismissing it.
+    fn is_host_ui_input_key(&self, key: KeyEvent) -> bool {
+        self.state
+            .dock
+            .pending_host_ui
+            .as_ref()
+            .and_then(|request| host_ui_key(request, key))
+            .map(HostUiKey::kind)
+            == Some(HostUiKeyKind::Input)
     }
 
     /// Process a single physical [`KeyEvent`], forwarding prompt submissions, runtime commands,
@@ -615,37 +629,51 @@ impl InteractiveTuiSession {
 
         let result = loop {
             let mut guard = TerminalGuard::enter()?;
-            // Terminal raw mode has been restored; clear the external-editor flag & signal shield.
+            // Raw mode is restored: drop the editor guard to start the post-exit grace window
+            // and release the signal shield.
             drop(editor_guard.take());
             let _ = signal_shield.take();
             let backend = CrosstermBackend::new(io::stdout());
             let mut terminal: Terminal<CrosstermBackend<Stdout>> = Terminal::new(backend)?;
             terminal.clear()?;
 
-            let loop_res = self.event_loop(&mut terminal).await;
+            let next_step = loop {
+                match self.event_loop(&mut terminal).await {
+                    Ok(FrameLoopExit::Quit) => break Ok(None),
+                    Ok(FrameLoopExit::OpenExternalEditor(draft)) => {
+                        // Arm Unix SIGINT/SIGQUIT shielding BEFORE leaving raw mode. If arming
+                        // fails, stay in raw mode, warn the operator, and do not launch the editor.
+                        match EditorSignalShield::arm() {
+                            Ok(shield) => break Ok(Some((draft, shield))),
+                            Err(err) => {
+                                self.state.push_notice(
+                                    NoticeLevel::Warning,
+                                    "EDITOR",
+                                    format!(
+                                        "External editor aborted: failed to install signal shield: {err}"
+                                    ),
+                                );
+                                self.needs_full_redraw = true;
+                            }
+                        }
+                    }
+                    Err(err) => break Err(err),
+                }
+            };
             #[expect(
                 clippy::let_underscore_must_use,
                 reason = "best-effort; guard.restore() shows the cursor again and reports its result"
             )]
             let _ = terminal.show_cursor();
 
-            // Arm the shared flag and Unix SIGINT/SIGQUIT shield BEFORE leaving raw mode.
-            if matches!(loop_res, Ok(FrameLoopExit::OpenExternalEditor(_))) {
-                editor_guard = Some(ExternalEditorActiveGuard::enter(
-                    &self.external_editor_active,
-                ));
-                signal_shield = Some(EditorSignalShield::arm());
-            }
-            let restore_res = guard.restore();
-
-            match loop_res {
-                Ok(FrameLoopExit::Quit) => {
-                    restore_res?;
+            match next_step {
+                Ok(None) => {
+                    guard.restore()?;
                     break Ok(());
                 }
-                Ok(FrameLoopExit::OpenExternalEditor(draft)) => {
-                    restore_res?;
-                    let mut shield = signal_shield.take().unwrap_or_else(EditorSignalShield::arm);
+                Ok(Some((draft, mut shield))) => {
+                    editor_guard = Some(self.external_editor_tracker.enter());
+                    guard.restore()?;
                     let editor_cmd = resolve_external_editor();
                     let edit_res =
                         run_external_editor_with_shield(editor_cmd, draft, &mut shield).await;
@@ -668,7 +696,7 @@ impl InteractiveTuiSession {
                         clippy::let_underscore_must_use,
                         reason = "return the primary loop error after attempting terminal restore"
                     )]
-                    let _ = restore_res;
+                    let _ = guard.restore();
                     break Err(err);
                 }
             }
@@ -676,6 +704,7 @@ impl InteractiveTuiSession {
 
         drop(editor_guard);
         let _ = signal_shield.take();
+        self.external_editor_tracker.clear_now();
         self.owns_terminal_lifecycle = prev_lifecycle;
         result
     }
@@ -729,8 +758,7 @@ impl InteractiveTuiSession {
             {
                 Ok(FrameLoopExit::Quit) => break Ok(()),
                 Ok(FrameLoopExit::OpenExternalEditor(draft)) => {
-                    let _editor_guard =
-                        ExternalEditorActiveGuard::enter(&self.external_editor_active);
+                    let _editor_guard = self.external_editor_tracker.enter();
                     match suspend_and_edit(draft) {
                         Ok(edited) => {
                             self.state.composer.apply_external_edit(edited);
@@ -750,6 +778,7 @@ impl InteractiveTuiSession {
                 Err(err) => break Err(err),
             }
         };
+        self.external_editor_tracker.clear_now();
         self.owns_terminal_lifecycle = prev_lifecycle;
         result
     }

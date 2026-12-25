@@ -59,8 +59,8 @@ pub use autocomplete::{
 pub use composer::{
     AtomDocument, AtomKind, AttachmentKind, CharJumpDirection, ComposerAttachment, ComposerEditor,
     ComposerInputMode, ComposerShapeId, KillDirection, KillRing, LARGE_PASTE_MAX_CHARS,
-    LARGE_PASTE_MAX_LINES, MAX_ATOMS_PER_DOCUMENT, MAX_COMPOSER_ATTACHMENTS, MAX_KILL_ENTRY_BYTES,
-    MAX_KILL_RING_ENTRIES, MAX_UNDO_DEPTH, MAX_UNDO_TOTAL_BYTES, PastedSecretMatch,
+    LARGE_PASTE_MAX_LINES, MAX_ATOMS_PER_DOCUMENT, MAX_COMPOSER_ATTACHMENTS, MAX_KILL_RING_ENTRIES,
+    MAX_KILL_RING_TOTAL_BYTES, MAX_UNDO_DEPTH, MAX_UNDO_TOTAL_BYTES, PastedSecretMatch,
     PendingSecretPaste, PositionedAtom, RenderedComposer, composer_border_color, format_byte_size,
     redact_detected_secrets, render_completion_popup, render_composer, render_composer_in_height,
     render_slash_popup, scan_pasted_secrets,

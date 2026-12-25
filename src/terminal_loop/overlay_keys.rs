@@ -99,6 +99,27 @@ pub(super) enum PanelEffect {
     Harmless,
 }
 
+/// What a key means while the session picker asks to confirm deleting a session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeleteConfirmKey {
+    Confirm,
+    Cancel,
+}
+
+/// Single source of truth for session-delete confirmation keys (`CS-85`), shared by both
+/// [`effect_on_overlay`] and [`dispatch_session_delete_confirm_key`].
+fn session_delete_confirm_key(key: KeyEvent) -> DeleteConfirmKey {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    if (matches!(key.code, KeyCode::Char('y' | 'Y')) && !ctrl && !alt)
+        || (key.code == KeyCode::Enter && key.modifiers.is_empty())
+    {
+        DeleteConfirmKey::Confirm
+    } else {
+        DeleteConfirmKey::Cancel
+    }
+}
+
 /// What `key` would do in the open panel. Without one, keys do nothing here.
 pub(super) fn effect_on_overlay(state: &TuiAppState, key: KeyEvent) -> PanelEffect {
     let Some(overlay) = state.overlay().filter(|_| state.has_active_overlay()) else {
@@ -106,12 +127,9 @@ pub(super) fn effect_on_overlay(state: &TuiAppState, key: KeyEvent) -> PanelEffe
     };
     if let Overlay::Sessions(picker) = overlay {
         if picker.pending_delete().is_some() {
-            let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-            let alt = key.modifiers.contains(KeyModifiers::ALT);
-            return match key.code {
-                KeyCode::Char('y' | 'Y') if !ctrl && !alt => PanelEffect::Act,
-                KeyCode::Enter if key.modifiers.is_empty() => PanelEffect::Act,
-                _ => PanelEffect::Harmless,
+            return match session_delete_confirm_key(key) {
+                DeleteConfirmKey::Confirm => PanelEffect::Act,
+                DeleteConfirmKey::Cancel => PanelEffect::Harmless,
             };
         }
     }
@@ -341,18 +359,19 @@ fn dispatch_session_delete_confirm_key(
     state: &mut TuiAppState,
     key: KeyEvent,
 ) -> KeyDispatchOutcome {
-    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-    let alt = key.modifiers.contains(KeyModifiers::ALT);
-    let confirmed = (matches!(key.code, KeyCode::Char('y' | 'Y')) && !ctrl && !alt)
-        || (key.code == KeyCode::Enter && key.modifiers.is_empty());
-    if confirmed {
-        if let Some(Overlay::Sessions(picker)) = state.overlay_mut() {
-            if let Some(session_id) = picker.confirm_pending_delete() {
-                return KeyDispatchOutcome::Action(TuiAction::DeleteSession { session_id });
+    match session_delete_confirm_key(key) {
+        DeleteConfirmKey::Confirm => {
+            if let Some(Overlay::Sessions(picker)) = state.overlay_mut() {
+                if let Some(session_id) = picker.confirm_pending_delete() {
+                    return KeyDispatchOutcome::Action(TuiAction::DeleteSession { session_id });
+                }
             }
         }
-    } else if let Some(Overlay::Sessions(picker)) = state.overlay_mut() {
-        picker.cancel_pending_delete();
+        DeleteConfirmKey::Cancel => {
+            if let Some(Overlay::Sessions(picker)) = state.overlay_mut() {
+                picker.cancel_pending_delete();
+            }
+        }
     }
     KeyDispatchOutcome::None
 }

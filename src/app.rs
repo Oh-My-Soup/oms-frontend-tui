@@ -345,21 +345,40 @@ impl ScrollBounds {
     }
 }
 
-/// Interior-mutable record of how the renderer last laid out the approval request text.
+/// Interior-mutable record of how the renderer last laid out scrollable dock dialog text.
 ///
-/// Both values are zero until a prompt has been drawn, so it cannot scroll before then.
+/// Both values are zero until a dialog has been drawn, so it cannot scroll before then.
 #[derive(Debug, Default)]
-struct ApprovalViewport {
+struct ScrollViewport {
     max_scroll: AtomicUsize,
     page_rows: AtomicUsize,
 }
 
-impl Clone for ApprovalViewport {
+impl Clone for ScrollViewport {
     fn clone(&self) -> Self {
         Self {
             max_scroll: AtomicUsize::new(self.max_scroll.load(Ordering::Relaxed)),
             page_rows: AtomicUsize::new(self.page_rows.load(Ordering::Relaxed)),
         }
+    }
+}
+
+impl ScrollViewport {
+    fn reset(&self) {
+        self.max_scroll.store(0, Ordering::Relaxed);
+        self.page_rows.store(0, Ordering::Relaxed);
+    }
+
+    fn record(&self, max_scroll: usize, page_rows: usize) {
+        self.max_scroll.store(max_scroll, Ordering::Relaxed);
+        self.page_rows.store(page_rows, Ordering::Relaxed);
+    }
+
+    fn get(&self) -> (usize, usize) {
+        (
+            self.max_scroll.load(Ordering::Relaxed),
+            self.page_rows.load(Ordering::Relaxed),
+        )
     }
 }
 
@@ -381,12 +400,6 @@ pub(crate) struct TranscriptRenderCacheInner {
     pub tool_visibility: ToolOutputVisibility,
     pub show_link_hints: bool,
     pub entries: HashMap<usize, CachedTranscriptEntry>,
-    /// First top-down row index of each transcript entry in the most recent layout pass.
-    pub entry_start_rows: Vec<usize>,
-    /// Total rendered transcript rows in the most recent layout pass.
-    pub total_rows: usize,
-    /// Viewport height (rows) used in the most recent layout pass.
-    pub last_viewport_height: usize,
     pub hits: u64,
     pub misses: u64,
 }
@@ -435,7 +448,8 @@ pub struct TuiAppState {
     pub(crate) turn_cancel_connected: bool,
     tool_index: BTreeMap<LogicalCallId, usize>,
     scroll_bounds: ScrollBounds,
-    approval_viewport: ApprovalViewport,
+    approval_viewport: ScrollViewport,
+    host_ui_viewport: ScrollViewport,
     /// How many approval prompts were shown. Tells apart prompts with the same ID.
     approval_prompts: u64,
     /// How many `HostUiRequest` dialogs were shown. Tells apart consecutive dialogs.
@@ -698,11 +712,61 @@ impl TuiAppState {
     pub fn resolve_pending_host_ui(&mut self) {
         self.dock.pending_host_ui = None;
         self.host_ui_dialog.clear();
+        self.host_ui_viewport.reset();
         if self.dock.active_turn_id.is_some() {
             "Running".clone_into(&mut self.dock.status_label);
         } else {
             "Ready".clone_into(&mut self.dock.status_label);
         }
+    }
+
+    pub(crate) fn reset_host_ui_viewport(&self) {
+        self.host_ui_viewport.reset();
+    }
+
+    /// Record how far the active `HostUiRequest` dialog text can scroll and its visible page rows.
+    pub(crate) fn record_host_ui_layout(&self, max_scroll: usize, page_rows: usize) {
+        self.host_ui_viewport.record(max_scroll, page_rows);
+    }
+
+    /// Whether the active `HostUiRequest` dialog text currently overflows its viewport.
+    pub(crate) fn host_ui_can_scroll(&self) -> bool {
+        self.host_ui_viewport.get().0 > 0
+    }
+
+    /// Scroll the active `HostUiRequest` dialog text upward by `rows`.
+    pub(crate) fn host_ui_scroll_up(&mut self, rows: usize) {
+        let (max_scroll, _) = self.host_ui_viewport.get();
+        self.host_ui_dialog.scroll_up(rows, max_scroll);
+    }
+
+    /// Scroll the active `HostUiRequest` dialog text downward by `rows`.
+    pub(crate) fn host_ui_scroll_down(&mut self, rows: usize) {
+        let (max_scroll, _) = self.host_ui_viewport.get();
+        self.host_ui_dialog.scroll_down(rows, max_scroll);
+    }
+
+    /// Scroll the active `HostUiRequest` dialog text upward by one page.
+    pub(crate) fn host_ui_page_up(&mut self) {
+        let (max_scroll, page_rows) = self.host_ui_viewport.get();
+        self.host_ui_dialog.scroll_up(page_rows, max_scroll);
+    }
+
+    /// Scroll the active `HostUiRequest` dialog text downward by one page.
+    pub(crate) fn host_ui_page_down(&mut self) {
+        let (max_scroll, page_rows) = self.host_ui_viewport.get();
+        self.host_ui_dialog.scroll_down(page_rows, max_scroll);
+    }
+
+    /// Scroll the active `HostUiRequest` dialog text to the top line.
+    pub(crate) fn host_ui_scroll_top(&mut self) {
+        self.host_ui_dialog.scroll_to_top();
+    }
+
+    /// Scroll the active `HostUiRequest` dialog text to the bottom line.
+    pub(crate) fn host_ui_scroll_bottom(&mut self) {
+        let (max_scroll, _) = self.host_ui_viewport.get();
+        self.host_ui_dialog.scroll_to_bottom(max_scroll);
     }
 
     /// Jump transcript scroll to the top-most row (`Ctrl+Home` when composer is empty).
@@ -719,29 +783,12 @@ impl TuiAppState {
         self.scroll_offset = 0;
     }
 
-    /// Scroll the transcript so the entry at `entry_index` starts at the top of the viewport,
-    /// using the exact starting row recorded by the most recent layout pass.
+    /// Scroll the transcript so the entry at `entry_index` starts at the top of the viewport
+    /// on the next layout pass.
     pub fn scroll_to_transcript_entry(&mut self, entry_index: usize) {
         self.clamp_scroll_to_last_layout();
         if entry_index >= self.transcript.len() {
             return;
-        }
-        let recorded = self.render_cache.inner.lock().ok().and_then(|guard| {
-            let start_row = *guard.entry_start_rows.get(entry_index)?;
-            Some((start_row, guard.total_rows, guard.last_viewport_height))
-        });
-        if let Some((start_row, total_rows, last_h)) = recorded {
-            let max_scroll = match self.scroll_bounds.get() {
-                Some(ms) if ms > 0 || total_rows <= last_h => ms,
-                _ => total_rows.saturating_sub(last_h),
-            };
-            self.scroll_offset = max_scroll.saturating_sub(start_row);
-        } else {
-            let from_end = self
-                .transcript
-                .len()
-                .saturating_sub(entry_index.saturating_add(1));
-            self.scroll_offset = from_end.saturating_mul(3);
         }
         self.scroll_bounds
             .override_offset
@@ -865,7 +912,7 @@ impl TuiAppState {
             selected: default_sel,
             scroll: 0,
         });
-        self.approval_viewport = ApprovalViewport::default();
+        self.approval_viewport = ScrollViewport::default();
         self.approval_prompts = self.approval_prompts.saturating_add(1);
         "Awaiting Trusted Approval".clone_into(&mut self.dock.status_label);
     }
@@ -899,18 +946,12 @@ impl TuiAppState {
 
     /// Record how far the approval request text can scroll and how many of its rows are visible.
     pub(crate) fn record_approval_layout(&self, max_scroll: usize, page_rows: usize) {
-        self.approval_viewport
-            .max_scroll
-            .store(max_scroll, Ordering::Relaxed);
-        self.approval_viewport
-            .page_rows
-            .store(page_rows, Ordering::Relaxed);
+        self.approval_viewport.record(max_scroll, page_rows);
     }
 
     /// Scroll the approval request text up by one page (display-only; `R16`).
     pub fn approval_page_up(&mut self) {
-        let max_scroll = self.approval_viewport.max_scroll.load(Ordering::Relaxed);
-        let page_rows = self.approval_viewport.page_rows.load(Ordering::Relaxed);
+        let (max_scroll, page_rows) = self.approval_viewport.get();
         if let Some(modal) = &mut self.approval_modal {
             modal.scroll = modal.scroll.min(max_scroll).saturating_sub(page_rows);
         }
@@ -918,8 +959,7 @@ impl TuiAppState {
 
     /// Scroll the approval request text down by one page (display-only; `R16`).
     pub fn approval_page_down(&mut self) {
-        let max_scroll = self.approval_viewport.max_scroll.load(Ordering::Relaxed);
-        let page_rows = self.approval_viewport.page_rows.load(Ordering::Relaxed);
+        let (max_scroll, page_rows) = self.approval_viewport.get();
         if let Some(modal) = &mut self.approval_modal {
             modal.scroll = modal.scroll.saturating_add(page_rows).min(max_scroll);
         }

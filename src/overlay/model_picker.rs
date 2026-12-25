@@ -105,6 +105,8 @@ pub struct ModelPicker {
     selected: usize,
     /// `false` = `Alt+P` session-temporary switch, `true` = `Alt+M` persistent default.
     persistent: bool,
+    /// Whether the operator explicitly moved selection or edited the filter.
+    selection_moved: bool,
 }
 
 impl ModelPicker {
@@ -130,20 +132,28 @@ impl ModelPicker {
             filter: FilterInput::default(),
             selected,
             persistent,
+            selection_moved: false,
         }
     }
 
-    /// Replace model list while preserving active filter and highlighted model by
-    /// `(provider, model_id)`.
+    /// Replace model list. Preserves the highlighted model by `(provider, model_id)` only if the
+    /// operator explicitly moved selection or filtered; otherwise highlights the new list's
+    /// `is_active` model.
     pub fn set_entries(&mut self, entries: Vec<ModelPickerEntry>) {
         let prev_key = self
-            .selected()
-            .map(|entry| (entry.provider.clone(), entry.model_id.clone()));
+            .selection_moved
+            .then(|| {
+                self.selected()
+                    .map(|entry| (entry.provider.clone(), entry.model_id.clone()))
+            })
+            .flatten();
         let prev_idx = self.selected;
         let persistent = self.persistent;
         let filter = self.filter.clone();
+        let selection_moved = self.selection_moved;
         *self = Self::new(entries, persistent);
         self.filter = filter;
+        self.selection_moved = selection_moved;
         let visible = self.visible();
         self.selected = match prev_key {
             Some((provider, model_id)) => visible
@@ -174,6 +184,7 @@ impl ModelPicker {
     pub(crate) fn edit_filter(&mut self, edit: impl FnOnce(&mut FilterInput)) {
         edit(&mut self.filter);
         self.selected = 0;
+        self.selection_moved = true;
     }
 
     pub fn total(&self) -> usize {
@@ -206,7 +217,11 @@ impl ModelPicker {
     }
 
     pub(crate) fn move_selection(&mut self, step: SelectionStep) {
-        self.selected = step.apply(self.selected, self.visible().len());
+        let len = self.visible().len();
+        if len > 0 {
+            self.selection_moved = true;
+        }
+        self.selected = step.apply(self.selected, len);
     }
 }
 

@@ -105,47 +105,6 @@ impl AtomFragment {
         }
         Self { text, atoms }
     }
-
-    /// Clip this fragment so display text fits within `max_text_bytes` and total payload bytes fit
-    /// within `max_total_bytes` without slicing through UTF-8 scalars or atomic chips.
-    pub(crate) fn clipped(&self, max_text_bytes: usize, max_total_bytes: usize) -> Self {
-        let mut end = self.text.len().min(max_text_bytes);
-        while end > 0 && !self.text.is_char_boundary(end) {
-            end -= 1;
-        }
-        // Never slice through the interior of an atomic chip label.
-        for atom in &self.atoms {
-            if atom.byte_start < end && atom.byte_end > end {
-                end = atom.byte_start;
-                break;
-            }
-        }
-        let clipped_text = self.text.get(..end).unwrap_or("").to_owned();
-        let mut kept_atoms = Vec::new();
-        let mut used_bytes = clipped_text.len();
-        for atom in &self.atoms {
-            if atom.byte_end > clipped_text.len() {
-                break;
-            }
-            let atom_bytes = atom.approx_bytes();
-            if used_bytes.saturating_add(atom_bytes) > max_total_bytes {
-                // Stop before a chip that would overflow the byte cap; trim trailing label so we
-                // never turn a paste chip silently into plain label text.
-                let trim_to = atom.byte_start.min(clipped_text.len());
-                let trimmed_text = clipped_text.get(..trim_to).unwrap_or("").to_owned();
-                return Self {
-                    text: trimmed_text,
-                    atoms: kept_atoms,
-                };
-            }
-            used_bytes = used_bytes.saturating_add(atom_bytes);
-            kept_atoms.push(atom.clone());
-        }
-        Self {
-            text: clipped_text,
-            atoms: kept_atoms,
-        }
-    }
 }
 
 /// Draft text paired with positioned atomic chips that never split under cursor motion or deletion.

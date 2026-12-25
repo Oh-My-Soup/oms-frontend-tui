@@ -270,6 +270,7 @@ impl TuiAppState {
                 self.host_ui_dialog.sync_with_request(req);
                 self.dock.pending_host_ui = Some(req.clone());
                 if is_new {
+                    self.reset_host_ui_viewport();
                     self.host_ui_dialogs = self.host_ui_dialogs.saturating_add(1);
                 }
                 "Host UI Request".clone_into(&mut self.dock.status_label);
