@@ -84,6 +84,7 @@ impl TuiAppState {
 
     /// Take over the settings that are in effect now.
     pub fn apply_settings(&mut self, snapshot: SettingsSnapshot) {
+        let selected = self.selected_setting();
         self.settings = snapshot.sanitized();
         self.chrome.approval = self.settings.approval;
         self.pending_settings.confirm(self.settings.applied_change);
@@ -98,9 +99,17 @@ impl TuiAppState {
         if matches!(self.overlay, Some(Overlay::Settings(_))) {
             let rows = self.settings_rows();
             if let Some(Overlay::Settings(panel)) = &mut self.overlay {
-                panel.clamp_selection(&rows);
+                panel.restore_selection(selected, &rows);
             }
         }
+    }
+
+    /// The setting that a key would change now, if the settings are open.
+    fn selected_setting(&self) -> Option<SettingKey> {
+        let Some(Overlay::Settings(panel)) = &self.overlay else {
+            return None;
+        };
+        panel.selected(&self.settings_rows()).map(|row| row.key)
     }
 
     /// The changes that the host has not dealt with yet.

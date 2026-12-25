@@ -72,8 +72,14 @@ impl SettingsPanel {
             .copied()
     }
 
-    pub(crate) fn clamp_selection(&mut self, rows: &[SettingRow]) {
-        self.selected = self.clamped_selected_index(self.visible(rows).len());
+    /// Select `key` again after `rows` have changed, so that the next key does not change another
+    /// setting. If it is not visible any more, the position only stays within the visible rows.
+    pub(crate) fn restore_selection(&mut self, key: Option<SettingKey>, rows: &[SettingRow]) {
+        let visible = self.visible(rows);
+        self.selected = visible
+            .iter()
+            .position(|row| Some(row.key) == key)
+            .unwrap_or_else(|| self.clamped_selected_index(visible.len()));
     }
 
     pub(crate) fn move_selection(&mut self, step: SelectionStep, rows: &[SettingRow]) {

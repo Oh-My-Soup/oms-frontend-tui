@@ -877,6 +877,37 @@ async fn shrinking_settings_snapshot_keeps_selection_keys_and_projection_in_sync
     assert!(unfiltered.session.state.chrome.expanded);
 }
 
+/// The panel can be open before the host reports its settings, which come above the own ones.
+#[tokio::test]
+async fn rows_inserted_above_the_selection_do_not_redirect_a_key() {
+    let mut harness = Harness::new(8);
+    harness.run("/settings").await;
+    harness.press([press(KeyCode::Down)]).await;
+    assert_eq!(harness.selected_setting(), Some(SettingKey::ComposerShape));
+
+    harness.update(InteractiveRuntimeUpdate::Settings(SettingsSnapshot {
+        rows: vec![
+            SettingRow::editable(SettingKey::ApprovalMode, "default"),
+            SettingRow::editable(SettingKey::ShellSandbox, "on"),
+        ],
+        ..SettingsSnapshot::default()
+    }));
+    assert_eq!(harness.selected_setting(), Some(SettingKey::ComposerShape));
+
+    harness.press([press(KeyCode::Enter)]).await;
+    let requests = harness.requests();
+    assert!(
+        matches!(
+            requests.as_slice(),
+            [WorkerRequest::ChangeSetting {
+                key: SettingKey::ComposerShape,
+                ..
+            }]
+        ),
+        "{requests:?}"
+    );
+}
+
 // ============================================================================
 // Session picker
 // ============================================================================
