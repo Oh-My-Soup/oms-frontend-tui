@@ -355,7 +355,7 @@ impl VimComposerState {
         if self.pending_g {
             self.pending_g = false;
             if ch == 'g' {
-                let target_line = self.count.take().unwrap_or(1).saturating_sub(1);
+                let target_line = self.take_optional_count().unwrap_or(1).saturating_sub(1);
                 self.apply_line_motion(editor, target_line);
                 return VimDispatchResult::Consumed(VimCommandAction::None);
             }
@@ -407,7 +407,7 @@ impl VimComposerState {
             }
             'G' => {
                 let spans_len = line_spans(editor.text()).len();
-                let target_line = match self.count.take() {
+                let target_line = match self.take_optional_count() {
                     Some(num) => num.saturating_sub(1),
                     None => spans_len.saturating_sub(1),
                 };
@@ -568,9 +568,11 @@ impl VimComposerState {
         if self.pending_g {
             self.pending_g = false;
             if ch == 'g' {
-                let target_line = self.count.take().unwrap_or(1).saturating_sub(1);
+                let target_line = self.take_optional_count().unwrap_or(1).saturating_sub(1);
                 let dest = motion_goto_line(editor.text(), target_line);
                 editor.set_cursor_byte(dest);
+            } else {
+                self.reset_pending();
             }
             return VimDispatchResult::Consumed(VimCommandAction::None);
         }
@@ -601,7 +603,7 @@ impl VimComposerState {
             'V' => self.mode = VimMode::VisualLine,
             'g' => self.pending_g = true,
             'G' => {
-                let target = match self.count.take() {
+                let target = match self.take_optional_count() {
                     Some(num) => num.saturating_sub(1),
                     None => line_spans(editor.text()).len().saturating_sub(1),
                 };
@@ -893,6 +895,20 @@ impl VimComposerState {
         let op_count = self.operator_count.take().unwrap_or(1).max(1);
         let motion_count = self.count.take().unwrap_or(1).max(1);
         op_count.saturating_mul(motion_count).min(MAX_VIM_COUNT)
+    }
+
+    fn take_optional_count(&mut self) -> Option<usize> {
+        match (self.operator_count.take(), self.count.take()) {
+            (None, None) => None,
+            (Some(op_count), None) => Some(op_count.clamp(1, MAX_VIM_COUNT)),
+            (None, Some(motion_count)) => Some(motion_count.clamp(1, MAX_VIM_COUNT)),
+            (Some(op_count), Some(motion_count)) => Some(
+                op_count
+                    .max(1)
+                    .saturating_mul(motion_count.max(1))
+                    .min(MAX_VIM_COUNT),
+            ),
+        }
     }
 
     fn reset_pending(&mut self) {

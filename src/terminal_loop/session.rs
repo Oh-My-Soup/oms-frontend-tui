@@ -11,7 +11,7 @@ use std::{
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use oms_contracts::{HostUiRequest, RunId};
-use ratatui::{Frame, Terminal, backend::CrosstermBackend};
+use ratatui::{Frame, Terminal, TerminalOptions, Viewport, backend::CrosstermBackend};
 use thiserror::Error;
 use tokio::{
     sync::{mpsc, mpsc::error::TrySendError, watch},
@@ -34,12 +34,14 @@ use crate::{
     app::{NoticeLevel, TuiAppState, UiChromeConfig},
     approval::{ApprovalChannelError, TrustedApprovalDriver, UntrustedFrontendUiHandle},
     composer::{ComposerEditor, PendingSecretPaste, scan_pasted_secrets},
+    keybindings::KeyActionId,
     overlay::{HostUiDialogState, Overlay, SettingChange},
     render::{
         RenderedHyperlink, reduce_to_256_colors, render_oh_my_soup_frame_with_metrics,
         write_osc8_hyperlinks,
     },
     settings::SettingKey,
+    terminal_caps::ViewportMode,
     theme::OmsTheme,
     tsp::sanitize_terminal_text,
 };
@@ -344,7 +346,19 @@ impl InteractiveTuiSession {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let may_submit = matches!(key.code, KeyCode::Enter | KeyCode::BackTab | KeyCode::Esc)
-            || (ctrl && !alt && matches!(key.code, KeyCode::Char('m' | 'M')));
+            || (ctrl && !alt && matches!(key.code, KeyCode::Char('m' | 'M')))
+            || self
+                .state
+                .keybindings
+                .matches(KeyActionId::TuiInputSubmit, key)
+            || self
+                .state
+                .keybindings
+                .matches(KeyActionId::AppThinkingCycle, key)
+            || self
+                .state
+                .keybindings
+                .matches(KeyActionId::AppInterrupt, key);
         let before = may_submit.then(|| BeforeKey {
             composer: self.state.composer.clone(),
             transcript_len: self.state.transcript.len(),
@@ -638,13 +652,13 @@ impl InteractiveTuiSession {
         let prev_lifecycle = std::mem::replace(&mut self.owns_terminal_lifecycle, true);
 
         let result = loop {
-            let mut guard = TerminalGuard::enter_with_mode(
-                self.state.chrome.viewport_mode,
-                self.state.chrome.mouse_capture,
-            )?;
+            let viewport_mode = self.state.chrome.viewport_mode;
+            let mut guard =
+                TerminalGuard::enter_with_mode(viewport_mode, self.state.chrome.mouse_capture)?;
             let backend = CrosstermBackend::new(io::stdout());
-            let mut terminal: Terminal<CrosstermBackend<Stdout>> = Terminal::new(backend)?;
-            terminal.clear()?;
+            let terminal_rows = crossterm::terminal::size().map_or(24, |(_, rows)| rows);
+            let mut terminal: Terminal<CrosstermBackend<Stdout>> =
+                create_terminal_for_viewport(backend, viewport_mode, terminal_rows)?;
 
             let loop_res = self.event_loop(&mut terminal).await;
             #[expect(
@@ -879,6 +893,42 @@ fn write_osc8_hyperlinks_to_stdout(
 ) -> io::Result<()> {
     let mut stdout = io::stdout().lock();
     write_osc8_hyperlinks(&mut stdout, links, theme, reduced_colors, restore_cursor)
+}
+
+/// Compute [`TerminalOptions`] for `viewport_mode`, preserving primary terminal scrollback in
+/// [`ViewportMode::Inline`] by selecting a bounded inline viewport height.
+pub(super) fn terminal_options_for_viewport(
+    viewport_mode: ViewportMode,
+    terminal_rows: u16,
+) -> TerminalOptions {
+    match viewport_mode {
+        ViewportMode::Fullscreen => TerminalOptions {
+            viewport: Viewport::Fullscreen,
+        },
+        ViewportMode::Inline => {
+            let max_rows = terminal_rows.max(1);
+            let inline_height = (max_rows / 2).clamp(8, 24).min(max_rows);
+            TerminalOptions {
+                viewport: Viewport::Inline(inline_height),
+            }
+        }
+    }
+}
+
+/// Construct a [`Terminal`] configured for `viewport_mode`. Only [`ViewportMode::Fullscreen`]
+/// clears the full screen buffer on startup; [`ViewportMode::Inline`] preserves existing primary
+/// terminal scrollback history above the inline viewport.
+pub(super) fn create_terminal_for_viewport<B: ratatui::backend::Backend>(
+    backend: B,
+    viewport_mode: ViewportMode,
+    terminal_rows: u16,
+) -> io::Result<Terminal<B>> {
+    let options = terminal_options_for_viewport(viewport_mode, terminal_rows);
+    let mut terminal = Terminal::with_options(backend, options)?;
+    if viewport_mode == ViewportMode::Fullscreen {
+        terminal.clear()?;
+    }
+    Ok(terminal)
 }
 
 #[expect(

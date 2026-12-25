@@ -9,6 +9,7 @@ use super::{
     keys::{KeyDispatchOutcome, is_altgr_text},
     rich_overlay_keys::{
         dispatch_btw_key, dispatch_setup_wizard_key, dispatch_transcript_search_step,
+        is_btw_inject_key,
     },
 };
 use crate::{
@@ -121,8 +122,32 @@ pub(super) fn effect_on_overlay(state: &TuiAppState, key: KeyEvent) -> PanelEffe
     let Some(overlay) = state.overlay().filter(|_| state.has_active_overlay()) else {
         return PanelEffect::Harmless;
     };
-    if matches!(overlay, Overlay::PtyConsole(_)) {
-        return PanelEffect::Harmless;
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    match overlay {
+        Overlay::PtyConsole(_) => return PanelEffect::Harmless,
+        Overlay::Btw(_) => {
+            if is_btw_inject_key(state, key) {
+                return PanelEffect::Act;
+            }
+            return match key.code {
+                KeyCode::Char('c' | 'C' | 'b' | 'B') if !ctrl && !alt => PanelEffect::Act,
+                KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown => {
+                    PanelEffect::Look
+                }
+                _ => PanelEffect::Harmless,
+            };
+        }
+        Overlay::SetupWizard(_) => {
+            return match key.code {
+                KeyCode::Left | KeyCode::Right | KeyCode::Backspace => PanelEffect::Act,
+                KeyCode::Char(' ') if !ctrl && !alt => PanelEffect::Act,
+                KeyCode::Enter if key.modifiers.is_empty() => PanelEffect::Act,
+                KeyCode::Up | KeyCode::Down => PanelEffect::Look,
+                _ => PanelEffect::Harmless,
+            };
+        }
+        _ => {}
     }
     let meaning = panel_key(overlay, key);
     match meaning {

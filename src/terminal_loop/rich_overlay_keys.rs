@@ -7,13 +7,43 @@ use super::keys::KeyDispatchOutcome;
 use crate::{
     actions::TuiAction,
     app::TuiAppState,
-    overlay::{BtwStatus, Overlay},
+    keybindings::KeyActionId,
+    overlay::{BtwStatus, Overlay, SetupWizardScene},
 };
+
+/// Whether `key` triggers the `/btw` side-panel inject-as-steer action under active keybindings.
+pub(super) fn is_btw_inject_key(state: &TuiAppState, key: KeyEvent) -> bool {
+    if state.keybindings.matches(KeyActionId::AppBtwInject, key) {
+        return true;
+    }
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    !state.keybindings.is_overridden(KeyActionId::AppBtwInject)
+        && !ctrl
+        && !alt
+        && matches!(key.code, KeyCode::Char('i' | 'I'))
+}
 
 /// Handle keys specific to `Overlay::Btw`.
 pub(super) fn dispatch_btw_key(state: &mut TuiAppState, key: KeyEvent) -> KeyDispatchOutcome {
     let alt = key.modifiers.contains(KeyModifiers::ALT);
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+
+    if is_btw_inject_key(state, key) {
+        let text = if let Some(Overlay::Btw(panel)) = state.overlay_mut() {
+            if panel.answer().trim().is_empty() {
+                None
+            } else {
+                panel.mark_injected();
+                Some(panel.answer().to_owned())
+            }
+        } else {
+            None
+        };
+        return text.map_or(KeyDispatchOutcome::None, |answer| {
+            KeyDispatchOutcome::Action(TuiAction::BtwInject { text: answer })
+        });
+    }
 
     match key.code {
         KeyCode::Esc => {
@@ -67,21 +97,6 @@ pub(super) fn dispatch_btw_key(state: &mut TuiAppState, key: KeyEvent) -> KeyDis
             };
             text.map_or(KeyDispatchOutcome::None, KeyDispatchOutcome::Copy)
         }
-        KeyCode::Char('i' | 'I') if !ctrl => {
-            let text = if let Some(Overlay::Btw(panel)) = state.overlay_mut() {
-                if panel.answer().trim().is_empty() {
-                    None
-                } else {
-                    panel.mark_injected();
-                    Some(panel.answer().to_owned())
-                }
-            } else {
-                None
-            };
-            text.map_or(KeyDispatchOutcome::None, |answer| {
-                KeyDispatchOutcome::Action(TuiAction::BtwInject { text: answer })
-            })
-        }
         KeyCode::Char('b' | 'B') if !ctrl && !alt => {
             let qa = match state.overlay() {
                 Some(Overlay::Btw(panel)) if !panel.answer().trim().is_empty() => {
@@ -105,6 +120,8 @@ pub(super) fn dispatch_setup_wizard_key(
     state: &mut TuiAppState,
     key: KeyEvent,
 ) -> KeyDispatchOutcome {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
     match key.code {
         KeyCode::Esc => {
             state.close_overlay();
@@ -124,11 +141,21 @@ pub(super) fn dispatch_setup_wizard_key(
         }
         KeyCode::Left => {
             if let Some(Overlay::SetupWizard(wizard)) = state.overlay_mut() {
-                wizard.cycle_focused(false);
+                if wizard.scene() == SetupWizardScene::Confirm {
+                    let _ = wizard.prev_scene();
+                } else {
+                    wizard.cycle_focused(false);
+                }
             }
             KeyDispatchOutcome::None
         }
-        KeyCode::Right | KeyCode::Char(' ') => {
+        KeyCode::Right => {
+            if let Some(Overlay::SetupWizard(wizard)) = state.overlay_mut() {
+                wizard.cycle_focused(true);
+            }
+            KeyDispatchOutcome::None
+        }
+        KeyCode::Char(' ') if !ctrl && !alt => {
             if let Some(Overlay::SetupWizard(wizard)) = state.overlay_mut() {
                 wizard.cycle_focused(true);
             }

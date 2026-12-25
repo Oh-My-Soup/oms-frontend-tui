@@ -8,7 +8,7 @@ use super::{
     overlay_keys::dispatch_overlay_key,
     popup_keys::dispatch_completion_popup_key,
     shortcut_keys::{
-        dispatch_steering_key, dispatch_vim_composer_key, dispatch_wave2_global_shortcuts,
+        dispatch_keybound_shortcuts, dispatch_steering_key, dispatch_vim_composer_key,
     },
 };
 use crate::{
@@ -17,6 +17,7 @@ use crate::{
     approval::ApprovalChoice,
     autocomplete::{parse_mention_at_cursor, try_inline_emoji_replace},
     composer::CharJumpDirection,
+    keybindings::KeyActionId,
     overlay::SettingChange,
     settings::SettingKey,
     slash::find_slash_command,
@@ -139,16 +140,15 @@ pub(super) fn dispatch_terminal_key_inner(
 
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let alt = key.modifiers.contains(KeyModifiers::ALT);
-    let shift = key.modifiers.contains(KeyModifiers::SHIFT);
 
-    if key.code != KeyCode::Esc {
+    if !state.keybindings.matches(KeyActionId::AppInterrupt, key) {
         state.last_idle_esc_ms = None;
     }
 
     // 1. Active Dock Approval Dialog intercepts physical keyboard input (`R16`).
     // Global quit chords (`Ctrl+Q`, `Ctrl+C`) still exit cleanly even during an approval modal.
     if let Some(modal) = state.approval_modal.clone() {
-        if ctrl && matches!(key.code, KeyCode::Char('q' | 'Q' | 'c' | 'C')) {
+        if ends_session(key) {
             return KeyDispatchOutcome::Quit;
         }
         return dispatch_approval_key(state, modal, key);
@@ -162,18 +162,24 @@ pub(super) fn dispatch_terminal_key_inner(
         }
     }
 
-    // 3. Global exit / draft-clear (`Ctrl+C`), expand toggles, and mid-turn steering/follow-up
-    //    queue (`Ctrl+Enter`, `Ctrl+Q`, `Alt+Up`). Note: `Ctrl+Q` on an empty composer still quits.
-    if ctrl && matches!(key.code, KeyCode::Char('c' | 'C')) {
+    // 3. Global clear/cancel/exit (`AppClear`, default `Ctrl+C`) and global `Ctrl+Q` exit
+    //    whenever any overlay or visible `HostUiRequest` dialog is open.
+    if state.keybindings.matches(KeyActionId::AppClear, key)
+        && (state.keybindings.is_overridden(KeyActionId::AppClear)
+            || !state
+                .keybindings
+                .has_other_override_matching(KeyActionId::AppClear, key))
+    {
         return handle_ctrl_c(state);
     }
-    if ctrl && shift && !alt && matches!(key.code, KeyCode::Char('o' | 'O')) {
-        let visibility = state.cycle_tool_visibility();
-        return KeyDispatchOutcome::Action(TuiAction::CycleToolVisibility { visibility });
-    }
-    if ctrl && !alt && matches!(key.code, KeyCode::Char('o' | 'O')) {
-        state.toggle_expanded();
-        return KeyDispatchOutcome::None;
+    let has_visible_host_ui =
+        state.dock.pending_host_ui.is_some() && !state.host_ui_dialog.is_hidden();
+    if (state.has_active_overlay() || has_visible_host_ui)
+        && ctrl
+        && !alt
+        && matches!(key.code, KeyCode::Char('q' | 'Q'))
+    {
+        return KeyDispatchOutcome::Quit;
     }
 
     // 4. The open panel takes every key that is left, so it never competes with an approval.
@@ -186,16 +192,13 @@ pub(super) fn dispatch_terminal_key_inner(
         return outcome;
     }
 
-    // 4c. Mid-turn steering (`Ctrl+Enter`), follow-up queue (`Ctrl+Q` with draft, quit when empty),
-    //     and dequeue-to-composer (`Alt+Up` / `Shift+Up`).
+    // 4c. Mid-turn steering (`AppMessageSteer`), follow-up queue (`AppMessageFollowUp`),
+    //     and dequeue-to-composer (`AppMessageDequeue`).
     if let Some(outcome) = dispatch_steering_key(state, key) {
         return outcome;
     }
-    if ctrl && matches!(key.code, KeyCode::Char('q' | 'Q')) {
-        return KeyDispatchOutcome::Quit;
-    }
 
-    // 4c. Open or restore a docked/minimized PTY console overlay (`F12` or `Alt+B`).
+    // 4d. Open or restore a docked/minimized PTY console overlay (`F12` or `Alt+B`).
     if (key.code == KeyCode::F(12)
         || (alt && !ctrl && matches!(key.code, KeyCode::Char('b' | 'B'))))
         && state.restore_pty_console()
@@ -203,7 +206,7 @@ pub(super) fn dispatch_terminal_key_inner(
         return KeyDispatchOutcome::None;
     }
 
-    // 4. Armed `Ctrl+]` character jump consumes the next printable char (or `Esc` cancels it).
+    // 4e. Armed `Ctrl+]` character jump consumes the next printable char (or `Esc` cancels it).
     if state.composer.pending_char_jump().is_some() {
         match key.code {
             KeyCode::Esc => {
@@ -220,12 +223,18 @@ pub(super) fn dispatch_terminal_key_inner(
         }
     }
 
-    // 5. Wave 2A keybinding overrides & shortcuts, then Wave 1 global shortcuts (`P0-21`)
-    if let Some(outcome) = dispatch_wave2_global_shortcuts(state, key, delegate_runtime_slash) {
+    // 5. Unified `KeybindingMap`-driven global / transcript / composer / overlay shortcuts
+    if let Some(outcome) = dispatch_keybound_shortcuts(state, key, delegate_runtime_slash) {
         return outcome;
     }
-    if let Some(outcome) = dispatch_global_shortcut(state, key, delegate_runtime_slash) {
-        return outcome;
+
+    // 5b. Fallback global `Ctrl+Q` quit when not bound to an active composer shortcut.
+    if ctrl
+        && !alt
+        && matches!(key.code, KeyCode::Char('q' | 'Q'))
+        && !state.keybindings.matches_composer_action(key)
+    {
+        return KeyDispatchOutcome::Quit;
     }
 
     // 6. Active unified completion popup (`/`, `/skill:`, `@` mentions, `#` actions/refs, `:emoji:`)
@@ -319,98 +328,6 @@ fn dispatch_approval_key(
     }
 }
 
-fn dispatch_global_shortcut(
-    state: &mut TuiAppState,
-    key: KeyEvent,
-    delegate_runtime_slash: bool,
-) -> Option<KeyDispatchOutcome> {
-    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-    let alt = key.modifiers.contains(KeyModifiers::ALT);
-    let shift = key.modifiers.contains(KeyModifiers::SHIFT);
-
-    if key.code == KeyCode::BackTab {
-        let next = state.chrome.thinking_effort.cycle_next();
-        if delegate_runtime_slash {
-            return Some(KeyDispatchOutcome::RuntimeCommand(format!(
-                "/model {}",
-                next.as_str()
-            )));
-        }
-        state.chrome.thinking_effort = next;
-        return Some(KeyDispatchOutcome::None);
-    }
-    if key.code == KeyCode::PageUp {
-        state.scroll_up(if alt { 16 } else { 8 });
-        return Some(KeyDispatchOutcome::None);
-    }
-    if key.code == KeyCode::PageDown {
-        state.scroll_down(if alt { 16 } else { 8 });
-        return Some(KeyDispatchOutcome::None);
-    }
-    if key.code == KeyCode::F(5) || (alt && !ctrl && matches!(key.code, KeyCode::Char('r' | 'R'))) {
-        return Some(KeyDispatchOutcome::Action(TuiAction::RetryLastTurn));
-    }
-    if ctrl && !alt && matches!(key.code, KeyCode::Char('z' | 'Z')) {
-        return Some(KeyDispatchOutcome::Action(TuiAction::Suspend));
-    }
-    if ctrl && !alt && !shift && matches!(key.code, KeyCode::Char('t' | 'T')) {
-        let visible = state.toggle_thinking();
-        return Some(KeyDispatchOutcome::Action(TuiAction::ToggleThinking {
-            visible,
-        }));
-    }
-    if alt && !ctrl && matches!(key.code, KeyCode::Char('t' | 'T')) {
-        state.open_thinking_selector();
-        return Some(KeyDispatchOutcome::Action(TuiAction::OpenThinkingSelector));
-    }
-    if ctrl && !alt && matches!(key.code, KeyCode::Char('g' | 'G')) {
-        return Some(KeyDispatchOutcome::Action(TuiAction::OpenExternalEditor {
-            draft: state.composer.expanded_text(),
-        }));
-    }
-    if ctrl && shift && !alt && matches!(key.code, KeyCode::Char('v' | 'V')) {
-        state.composer.arm_raw_paste();
-        return Some(KeyDispatchOutcome::None);
-    }
-    if alt && !ctrl && matches!(key.code, KeyCode::Char('l' | 'L')) {
-        state.invalidate_render_cache();
-        return Some(KeyDispatchOutcome::Action(TuiAction::RedrawScreen));
-    }
-    if alt && !ctrl && matches!(key.code, KeyCode::Char('o' | 'O')) {
-        let enabled = state.toggle_link_hints();
-        return Some(KeyDispatchOutcome::Action(TuiAction::ToggleLinkHints {
-            enabled,
-        }));
-    }
-    if alt && !ctrl && matches!(key.code, KeyCode::Char('/')) {
-        state.open_transcript_search();
-        return Some(KeyDispatchOutcome::Action(TuiAction::OpenTranscriptSearch));
-    }
-    if ctrl && !alt && !shift && matches!(key.code, KeyCode::Char('r' | 'R')) {
-        state.open_history_search();
-        return Some(KeyDispatchOutcome::None);
-    }
-    if (alt && !ctrl && matches!(key.code, KeyCode::Char('a' | 'A')))
-        || (ctrl && !alt && matches!(key.code, KeyCode::Char('s' | 'S')))
-    {
-        state.open_model_picker(false);
-        return Some(KeyDispatchOutcome::Action(TuiAction::OpenAgentHub));
-    }
-    if alt && !ctrl && matches!(key.code, KeyCode::Char('p' | 'P')) {
-        state.open_model_picker(false);
-        return Some(KeyDispatchOutcome::Action(TuiAction::OpenModelPicker {
-            persistent: false,
-        }));
-    }
-    if alt && !ctrl && matches!(key.code, KeyCode::Char('m' | 'M')) {
-        state.open_model_picker(true);
-        return Some(KeyDispatchOutcome::Action(TuiAction::OpenModelPicker {
-            persistent: true,
-        }));
-    }
-    None
-}
-
 fn dispatch_composer_key(
     state: &mut TuiAppState,
     key: KeyEvent,
@@ -444,12 +361,18 @@ fn dispatch_composer_key_with_altgr(
     let alt = key.modifiers.contains(KeyModifiers::ALT);
     let shift = key.modifiers.contains(KeyModifiers::SHIFT);
 
+    if state.keybindings.matches(KeyActionId::TuiInputNewLine, key) {
+        state.composer.insert_newline();
+        return KeyDispatchOutcome::None;
+    }
+    if state.keybindings.matches(KeyActionId::TuiInputSubmit, key) {
+        return submit_composer(state, delegate_runtime_slash);
+    }
+    if state.keybindings.matches(KeyActionId::AppInterrupt, key) {
+        return handle_composer_esc(state);
+    }
+
     match key.code {
-        KeyCode::Enter if shift || alt => {
-            state.composer.insert_newline();
-            KeyDispatchOutcome::None
-        }
-        KeyCode::Enter => submit_composer(state, delegate_runtime_slash),
         KeyCode::Backspace if ctrl || alt => {
             state.composer.delete_word_backward();
             KeyDispatchOutcome::None
@@ -507,18 +430,9 @@ fn dispatch_composer_key_with_altgr(
             state.composer.arm_char_jump(dir);
             KeyDispatchOutcome::None
         }
-        KeyCode::Char('j' | 'J') if ctrl && !alt => {
-            state.composer.insert_newline();
-            KeyDispatchOutcome::None
-        }
-        KeyCode::Char('m' | 'M') if ctrl && !alt => submit_composer(state, delegate_runtime_slash),
         KeyCode::Char('d' | 'D') if ctrl && !alt => {
-            if state.composer.is_empty() {
-                KeyDispatchOutcome::Quit
-            } else {
-                state.composer.delete_char();
-                KeyDispatchOutcome::None
-            }
+            state.composer.delete_char();
+            KeyDispatchOutcome::None
         }
         KeyCode::Char('d' | 'D') if alt && !ctrl => {
             state.composer.delete_word_forward();
@@ -561,19 +475,11 @@ fn dispatch_composer_key_with_altgr(
             KeyDispatchOutcome::None
         }
         KeyCode::Home if ctrl => {
-            if state.composer.is_empty() {
-                state.scroll_to_top();
-            } else {
-                state.composer.move_doc_start();
-            }
+            state.composer.move_doc_start();
             KeyDispatchOutcome::None
         }
         KeyCode::End if ctrl => {
-            if state.composer.is_empty() {
-                state.scroll_to_bottom();
-            } else {
-                state.composer.move_doc_end();
-            }
+            state.composer.move_doc_end();
             KeyDispatchOutcome::None
         }
         KeyCode::Home => {
@@ -584,7 +490,6 @@ fn dispatch_composer_key_with_altgr(
             state.composer.move_end();
             KeyDispatchOutcome::None
         }
-        KeyCode::Esc => handle_composer_esc(state),
         KeyCode::Up => {
             if !state.composer.move_up() {
                 state.composer.history_prev();
@@ -617,7 +522,7 @@ fn dispatch_composer_key_with_altgr(
     }
 }
 
-fn handle_composer_esc(state: &mut TuiAppState) -> KeyDispatchOutcome {
+pub(super) fn handle_composer_esc(state: &mut TuiAppState) -> KeyDispatchOutcome {
     if let Some(run_id) = state.run_cancelled_by_esc() {
         state.last_idle_esc_ms = None;
         "Cancelling".clone_into(&mut state.dock.status_label);

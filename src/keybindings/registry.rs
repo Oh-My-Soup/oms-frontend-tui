@@ -1,6 +1,6 @@
 //! Active keybinding registry, conflict detection, and binding-aware `/hotkeys` formatting.
 
-use std::{collections::BTreeMap, fs, path::Path};
+use std::{collections::BTreeMap, fs, io::Read, path::Path};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
@@ -345,14 +345,11 @@ impl KeybindingMap {
     }
 
     /// Load `keybindings.yml` from an explicit file path.
+    ///
+    /// Fails closed on symlinks, non-regular files (directories/FIFOs/devices), TOCTOU file
+    /// swaps, or files exceeding [`super::parser::MAX_KEYBINDINGS_FILE_BYTES`].
     pub fn load_from_path(path: &Path) -> Result<Self, KeybindingLoadError> {
-        let metadata =
-            fs::metadata(path).map_err(|err| KeybindingLoadError::Io(err.to_string()))?;
-        if metadata.len() > super::parser::MAX_KEYBINDINGS_FILE_BYTES as u64 {
-            return Err(KeybindingLoadError::FileTooLarge);
-        }
-        let raw =
-            fs::read_to_string(path).map_err(|err| KeybindingLoadError::Io(err.to_string()))?;
+        let raw = read_bounded_regular_file(path, super::parser::MAX_KEYBINDINGS_FILE_BYTES)?;
         Self::from_yaml_str(&raw)
     }
 
@@ -361,8 +358,10 @@ impl KeybindingMap {
     pub fn load_from_dir(dir: &Path) -> Result<Self, KeybindingLoadError> {
         for filename in ["keybindings.yml", "keybindings.yaml", "keybindings.json"] {
             let candidate = dir.join(filename);
-            if candidate.is_file() {
-                return Self::load_from_path(&candidate);
+            match fs::symlink_metadata(&candidate) {
+                Ok(_) => return Self::load_from_path(&candidate),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(KeybindingLoadError::Io(err.to_string())),
             }
         }
         Ok(Self::defaults())
@@ -413,6 +412,29 @@ impl KeybindingMap {
             .any(|chord| chord.matches(event))
     }
 
+    /// Whether any action other than `excluded` was explicitly overridden to match `event`.
+    pub(crate) fn has_other_override_matching(
+        &self,
+        excluded: KeyActionId,
+        event: KeyEvent,
+    ) -> bool {
+        KeyActionId::ALL.into_iter().any(|action| {
+            action != excluded && self.is_overridden(action) && self.matches(action, event)
+        })
+    }
+
+    /// Whether any composer-level action (`TuiInputSubmit`, `TuiInputNewLine`, `AppInterrupt`)
+    /// is currently bound to `event`.
+    pub(crate) fn matches_composer_action(&self, event: KeyEvent) -> bool {
+        [
+            KeyActionId::TuiInputSubmit,
+            KeyActionId::TuiInputNewLine,
+            KeyActionId::AppInterrupt,
+        ]
+        .into_iter()
+        .any(|action| self.matches(action, event))
+    }
+
     /// Find the first matching action in `scope` for `event`.
     pub fn action_for_in_scope(
         &self,
@@ -427,14 +449,11 @@ impl KeybindingMap {
 
     /// Detect all chord conflicts within the same scope (or overlapping with `Global`).
     pub fn detect_conflicts(&self) -> Vec<KeybindingConflict> {
-        let mut by_scope_chord: BTreeMap<(KeybindingScope, String), (KeyChord, Vec<KeyActionId>)> =
-            BTreeMap::new();
+        let mut by_chord: BTreeMap<String, (KeyChord, Vec<KeyActionId>)> = BTreeMap::new();
         for action in KeyActionId::ALL {
-            let scope = action.scope();
             for &chord in self.bindings_for(action) {
-                let key = (scope, chord.canonical_id());
-                let entry = by_scope_chord
-                    .entry(key)
+                let entry = by_chord
+                    .entry(chord.canonical_id())
                     .or_insert_with(|| (chord, Vec::new()));
                 if !entry.1.contains(&action) {
                     entry.1.push(action);
@@ -443,15 +462,40 @@ impl KeybindingMap {
         }
 
         let mut conflicts = Vec::new();
-        for ((scope, _), (chord, actions)) in by_scope_chord {
-            if actions.len() > 1 {
+        for (_, (chord, actions)) in by_chord {
+            if actions.len() <= 1 {
+                continue;
+            }
+            let has_global = actions
+                .iter()
+                .any(|action| action.scope() == KeybindingScope::Global);
+            if has_global {
                 conflicts.push(KeybindingConflict {
-                    scope,
+                    scope: KeybindingScope::Global,
                     chord,
                     actions,
                 });
+            } else {
+                let mut by_scope: BTreeMap<KeybindingScope, Vec<KeyActionId>> = BTreeMap::new();
+                for action in actions {
+                    by_scope.entry(action.scope()).or_default().push(action);
+                }
+                for (scope, scope_actions) in by_scope {
+                    if scope_actions.len() > 1 {
+                        conflicts.push(KeybindingConflict {
+                            scope,
+                            chord,
+                            actions: scope_actions,
+                        });
+                    }
+                }
             }
         }
+        conflicts.sort_by(|lhs, rhs| {
+            lhs.scope
+                .cmp(&rhs.scope)
+                .then_with(|| lhs.chord.canonical_id().cmp(&rhs.chord.canonical_id()))
+        });
         conflicts
     }
 
@@ -527,4 +571,54 @@ impl KeybindingMap {
         }
         lines.join("\n")
     }
+}
+
+fn read_bounded_regular_file(path: &Path, max_bytes: usize) -> Result<String, KeybindingLoadError> {
+    let sym_meta =
+        fs::symlink_metadata(path).map_err(|err| KeybindingLoadError::Io(err.to_string()))?;
+    if sym_meta.file_type().is_symlink() {
+        return Err(KeybindingLoadError::Io(
+            "refusing to load symlinked keybindings file".to_owned(),
+        ));
+    }
+    if !sym_meta.file_type().is_file() {
+        return Err(KeybindingLoadError::Io(
+            "refusing to load non-regular keybindings file".to_owned(),
+        ));
+    }
+    let file = fs::File::open(path).map_err(|err| KeybindingLoadError::Io(err.to_string()))?;
+    let file_meta = file
+        .metadata()
+        .map_err(|err| KeybindingLoadError::Io(err.to_string()))?;
+    if !file_meta.file_type().is_file() {
+        return Err(KeybindingLoadError::Io(
+            "refusing to load non-regular keybindings file".to_owned(),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if sym_meta.dev() != file_meta.dev() || sym_meta.ino() != file_meta.ino() {
+            return Err(KeybindingLoadError::Io(
+                "keybindings file changed while opening".to_owned(),
+            ));
+        }
+    }
+    if file_meta.len() > max_bytes as u64 {
+        return Err(KeybindingLoadError::FileTooLarge);
+    }
+    let initial_cap = usize::try_from(file_meta.len())
+        .unwrap_or(max_bytes)
+        .min(max_bytes);
+    let mut buf = Vec::with_capacity(initial_cap);
+    let read_cap = (max_bytes as u64).saturating_add(1);
+    file.take(read_cap)
+        .read_to_end(&mut buf)
+        .map_err(|err| KeybindingLoadError::Io(err.to_string()))?;
+    if buf.len() > max_bytes {
+        return Err(KeybindingLoadError::FileTooLarge);
+    }
+    String::from_utf8(buf).map_err(|err| {
+        KeybindingLoadError::Io(format!("keybindings file is not valid UTF-8: {err}"))
+    })
 }
