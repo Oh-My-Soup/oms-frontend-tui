@@ -12,7 +12,8 @@ use super::{
         ensure_cached, fingerprint_assistant, fingerprint_notice, fingerprint_theme,
         fingerprint_tool, fingerprint_user,
     },
-    markdown::render_assistant_markdown,
+    markdown::{MarkdownRenderOptions, render_assistant_markdown_with_options},
+    markdown_inline::EntryHyperlink,
     tool_card::render_tool_card,
 };
 use crate::{
@@ -26,14 +27,27 @@ use crate::{
 
 /// Rows of the transcript, from top to bottom.
 enum Section {
-    /// Rows that change with the time.
-    Fresh(Vec<Line<'static>>),
+    /// Rows that change with the time, optionally belonging to a transcript entry.
+    Fresh {
+        entry_index: Option<usize>,
+        lines: Vec<Line<'static>>,
+    },
     /// The cached rows of the entry with this index.
     Cached(usize),
 }
 
-/// Lay out the transcript and take the `height` rows that are visible. `state` learns how far it can
-/// scroll.
+impl Section {
+    const fn entry_index(&self) -> Option<usize> {
+        match self {
+            Self::Fresh { entry_index, .. } => *entry_index,
+            Self::Cached(index) => Some(*index),
+        }
+    }
+}
+
+/// Lay out the transcript and take the `height` rows that are visible alongside their visible
+/// viewport-relative OSC 8 hyperlinks. `state` learns how far it can scroll and where each
+/// transcript entry begins.
 ///
 /// Only visible rows are copied, because the transcript of a long session has many thousand rows
 /// and this runs for every frame.
@@ -42,7 +56,7 @@ pub(super) fn render_visible_transcript(
     state: &TuiAppState,
     width: usize,
     height: usize,
-) -> Vec<Line<'static>> {
+) -> (Vec<Line<'static>>, Vec<EntryHyperlink>) {
     // A panic while the cache was locked leaves entries that are missing, but none that are wrong.
     let mut guard = state
         .render_cache
@@ -54,31 +68,72 @@ pub(super) fn render_visible_transcript(
     let sections = lay_out_sections(theme, state, width, cache);
     let rows_of = |section: &Section| -> usize {
         match section {
-            Section::Fresh(lines) => lines.len(),
-            Section::Cached(index) => cache.entries.get(index).map_or(0, |(_, lines)| lines.len()),
-        }
-    };
-
-    let total: usize = sections.iter().map(rows_of).sum();
-    let max_scroll = total.saturating_sub(height);
-    let offset = state.record_transcript_layout(max_scroll, has_same_rows);
-    let mut skip = max_scroll.saturating_sub(offset);
-    let mut lines = Vec::with_capacity(height.min(total));
-    for section in &sections {
-        let rows = match section {
-            Section::Fresh(rows) => rows.as_slice(),
+            Section::Fresh { lines, .. } => lines.len(),
             Section::Cached(index) => cache
                 .entries
                 .get(index)
-                .map_or(&[][..], |(_, rows)| rows.as_slice()),
+                .map_or(0, |entry| entry.lines.len()),
+        }
+    };
+
+    let mut entry_starts: Vec<Option<usize>> = vec![None; state.transcript.len()];
+    let mut total = 0usize;
+    for section in &sections {
+        let count = rows_of(section);
+        if let Some(entry_idx) = section.entry_index() {
+            if let Some(slot) = entry_starts.get_mut(entry_idx) {
+                if slot.is_none() {
+                    *slot = Some(total);
+                }
+            }
+        }
+        total = total.saturating_add(count);
+    }
+    let entry_start_rows: Vec<usize> = entry_starts
+        .into_iter()
+        .map(|opt| opt.unwrap_or(total))
+        .collect();
+
+    let max_scroll = total.saturating_sub(height);
+    let offset = state.record_transcript_layout(max_scroll, has_same_rows, &entry_start_rows);
+    let mut skip = max_scroll.saturating_sub(offset);
+    let mut lines = Vec::with_capacity(height.min(total));
+    let mut visible_links = Vec::new();
+    for section in &sections {
+        let (rows, section_links): (&[Line<'static>], &[EntryHyperlink]) = match section {
+            Section::Fresh { lines: rows, .. } => (rows.as_slice(), &[]),
+            Section::Cached(index) => cache
+                .entries
+                .get(index)
+                .map_or((&[][..], &[][..]), |entry| {
+                    (entry.lines.as_slice(), entry.hyperlinks.as_slice())
+                }),
         };
-        lines.extend(rows.iter().skip(skip).take(height - lines.len()).cloned());
+        let row_offset = lines.len();
+        let take_count = height.saturating_sub(row_offset);
+        let taken = rows.len().saturating_sub(skip).min(take_count);
+        if taken > 0 {
+            let section_end = skip.saturating_add(taken);
+            for link in section_links {
+                if link.line_idx >= skip && link.line_idx < section_end {
+                    visible_links.push(EntryHyperlink {
+                        line_idx: row_offset.saturating_add(link.line_idx.saturating_sub(skip)),
+                        col: link.col,
+                        label: link.label.clone(),
+                        url: link.url.clone(),
+                        id: link.id.clone(),
+                        osc8: link.osc8.clone(),
+                    });
+                }
+            }
+            lines.extend(rows.iter().skip(skip).take(taken).cloned());
+        }
         skip = skip.saturating_sub(rows.len());
         if lines.len() == height {
             break;
         }
     }
-    lines
+    (lines, visible_links)
 }
 
 /// Drop the rows of entries that are gone, or all rows if the layout has changed. Returns whether it is
@@ -93,7 +148,9 @@ fn keep_valid_rows(
     let is_same = cache.width == width
         && cache.theme_fingerprint == theme_fingerprint
         && cache.expanded == state.chrome.expanded
-        && cache.show_thinking == state.chrome.show_thinking;
+        && cache.show_thinking == state.chrome.show_thinking
+        && cache.tool_visibility == state.chrome.tool_visibility
+        && cache.show_link_hints == state.chrome.show_link_hints;
     if is_same {
         let len = state.transcript.len();
         cache.entries.retain(|&idx, _| idx < len);
@@ -102,6 +159,8 @@ fn keep_valid_rows(
         cache.theme_fingerprint = theme_fingerprint;
         cache.expanded = state.chrome.expanded;
         cache.show_thinking = state.chrome.show_thinking;
+        cache.tool_visibility = state.chrome.tool_visibility;
+        cache.show_link_hints = state.chrome.show_link_hints;
         cache.entries.clear();
     }
     is_same
@@ -137,7 +196,10 @@ fn lay_out_sections(
         if !state.transcript.is_empty() {
             welcome.push(Line::from(""));
         }
-        sections.push(Section::Fresh(welcome));
+        sections.push(Section::Fresh {
+            entry_index: None,
+            lines: welcome,
+        });
     }
 
     let expanded = state.chrome.expanded;
@@ -147,16 +209,21 @@ fn lay_out_sections(
                 ensure_cached(cache, entry_index, fingerprint_user(text), || {
                     let mut rendered = render_user_bubble(theme, text, width);
                     rendered.push(Line::from(""));
-                    rendered
+                    (rendered, Vec::new())
                 });
             }
-            TranscriptEntry::Assistant { turn_id, text, .. } => {
+            TranscriptEntry::Assistant {
+                turn_id,
+                text,
+                completed,
+                ..
+            } => {
                 let trace = state
                     .thinking_traces
                     .get(turn_id)
                     .filter(|trace| !trace.thinking_text.is_empty());
                 let visible_thought = trace
-                    .filter(|_| expanded || state.chrome.show_thinking)
+                    .filter(|_| state.chrome.show_thinking)
                     .map(|trace| trace.thinking_text.as_str());
                 if let (Some(trace), None) = (trace, visible_thought) {
                     // The animated glyph depends on `now_ms`.
@@ -169,35 +236,71 @@ fn lay_out_sections(
                     if !text.is_empty() {
                         pulse.push(Line::from(""));
                     }
-                    sections.push(Section::Fresh(pulse));
+                    sections.push(Section::Fresh {
+                        entry_index: Some(entry_index),
+                        lines: pulse,
+                    });
                 }
-                let fp = fingerprint_assistant(*turn_id, text, visible_thought);
+                let show_hints = state.chrome.show_link_hints;
+                let fp = fingerprint_assistant(*turn_id, text, visible_thought, *completed);
                 ensure_cached(cache, entry_index, fp, || {
                     let mut rendered = Vec::new();
+                    let mut hyperlinks = Vec::new();
                     if let Some(thinking) = visible_thought {
                         rendered.extend(render_expanded_thinking(theme, thinking, width));
                         rendered.push(Line::from(""));
                     }
                     if !text.is_empty() {
-                        rendered.extend(render_assistant_markdown(theme, text, width));
+                        let md_offset = rendered.len();
+                        let (md_lines, md_hyperlinks) = render_assistant_markdown_with_options(
+                            theme,
+                            text,
+                            width,
+                            MarkdownRenderOptions {
+                                entry_index,
+                                completed: *completed,
+                                show_link_hints: show_hints,
+                            },
+                        );
+                        rendered.extend(md_lines);
+                        for mut link in md_hyperlinks {
+                            link.line_idx = link.line_idx.saturating_add(md_offset);
+                            hyperlinks.push(link);
+                        }
                     }
                     rendered.push(Line::from(""));
-                    rendered
+                    (rendered, hyperlinks)
                 });
             }
             TranscriptEntry::Tool(tool) if tool.is_pending() => {
                 // The spinner depends on `now_ms`.
-                let mut card = render_tool_card(theme, tool, expanded, state.chrome.now_ms, width);
+                let mut card = render_tool_card(
+                    theme,
+                    tool,
+                    expanded,
+                    state.chrome.tool_visibility,
+                    state.chrome.now_ms,
+                    width,
+                );
                 card.push(Line::from(""));
-                sections.push(Section::Fresh(card));
+                sections.push(Section::Fresh {
+                    entry_index: Some(entry_index),
+                    lines: card,
+                });
                 continue;
             }
             TranscriptEntry::Tool(tool) => {
                 ensure_cached(cache, entry_index, fingerprint_tool(tool), || {
-                    let mut card =
-                        render_tool_card(theme, tool, expanded, state.chrome.now_ms, width);
+                    let mut card = render_tool_card(
+                        theme,
+                        tool,
+                        expanded,
+                        state.chrome.tool_visibility,
+                        state.chrome.now_ms,
+                        width,
+                    );
                     card.push(Line::from(""));
-                    card
+                    (card, Vec::new())
                 });
             }
             TranscriptEntry::Notice {
@@ -209,7 +312,7 @@ fn lay_out_sections(
                 ensure_cached(cache, entry_index, fp, || {
                     let mut rendered = render_notice_lines(theme, *level, code, message, width);
                     rendered.push(Line::from(""));
-                    rendered
+                    (rendered, Vec::new())
                 });
             }
         }

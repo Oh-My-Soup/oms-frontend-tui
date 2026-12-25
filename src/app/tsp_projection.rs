@@ -93,11 +93,26 @@ impl TuiAppState {
                     "lease_epoch": modal.request.binding.lease_epoch.as_u64(),
                 }),
             ));
-        } else if let Some(overlay) = self.overlay() {
+        } else if let Some(overlay) = self.overlay().filter(|_| self.has_active_overlay()) {
             frames.push(TspFrame::for_region(
                 TspVerb::Frame,
                 SurfaceRegion::Layer,
                 self.project_panel(surface_id, overlay),
+            ));
+        } else if let Some(host_req) = self
+            .dock
+            .pending_host_ui
+            .as_ref()
+            .filter(|_| !self.host_ui_dialog.is_hidden())
+        {
+            frames.push(TspFrame::for_region(
+                TspVerb::Frame,
+                SurfaceRegion::Layer,
+                json!({
+                    "surface_id": surface_id,
+                    "modal": "host_ui",
+                    "request": host_req,
+                }),
             ));
         }
 
@@ -150,6 +165,54 @@ impl TuiAppState {
                     "settings": settings,
                 })
             }
+            Overlay::ModelPicker(picker) => json!({
+                "surface_id": surface_id,
+                "modal": "model_picker",
+                "persistent": picker.is_persistent(),
+                "filter": picker.filter().text(),
+                "selected": picker.selected_index(),
+                "count": picker.visible().len(),
+            }),
+            Overlay::Thinking(selector) => json!({
+                "surface_id": surface_id,
+                "modal": "thinking_selector",
+                "current": selector.current().as_str(),
+                "selected": selector.selected_index(),
+            }),
+            Overlay::Tree(tree) => json!({
+                "surface_id": surface_id,
+                "modal": "tree",
+                "mode": tree.mode().as_str(),
+                "filter": tree.filter().text(),
+                "selected": tree.selected_index(),
+                "count": tree.visible().len(),
+            }),
+            Overlay::Rewind(rewind) => json!({
+                "surface_id": surface_id,
+                "modal": "rewind",
+                "filter": rewind.filter().text(),
+                "selected": rewind.selected_index(),
+                "count": rewind.visible().len(),
+            }),
+            Overlay::HistorySearch(history) => json!({
+                "surface_id": surface_id,
+                "modal": "history_search",
+                "filter": history.filter().text(),
+                "selected": history.selected_index(),
+            }),
+            Overlay::TranscriptSearch(search) => json!({
+                "surface_id": surface_id,
+                "modal": "transcript_search",
+                "filter": search.filter().text(),
+                "selected": search.selected_index(),
+            }),
+            Overlay::SecretPaste(prompt) => json!({
+                "surface_id": surface_id,
+                "modal": "secret_paste_prompt",
+                "detected_kinds": prompt.pending().detected_kinds(),
+                "byte_len": prompt.pending().byte_len(),
+                "selected": prompt.selected_index(),
+            }),
         }
     }
 }

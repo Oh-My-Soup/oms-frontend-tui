@@ -14,9 +14,9 @@ use crossterm::{
 
 use super::panic_report;
 
-/// RAII terminal mode guard entering raw mode, alternate screen, bracketed paste, and
-/// best-effort Kitty keyboard enhancement on creation, and unconditionally restoring
-/// everything on `restore()` or `Drop` (including panics). Messages of panics are printed after that.
+/// RAII terminal mode guard entering raw mode, alternate screen, bracketed paste,
+/// and best-effort Kitty keyboard enhancement on creation, and unconditionally restoring
+/// everything on `restore()` or `Drop` (including panics).
 pub struct TerminalGuard {
     active: bool,
     keyboard_enhanced: bool,

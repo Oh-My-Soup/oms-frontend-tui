@@ -60,6 +60,7 @@ impl TuiAppState {
             "/settings" => return self.settings_command(arg),
             // From here on: reached only without a live runtime worker, which executes these
             // commands itself.
+            "/effort" if arg.is_empty() => self.open_thinking_selector(),
             "/model" => {
                 if arg.is_empty() {
                     self.chrome.thinking_effort = self.chrome.thinking_effort.cycle_next();

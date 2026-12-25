@@ -1,12 +1,22 @@
 //! The built-in `/` slash commands and the entries of their completion popup.
 
 mod catalog;
+mod fuzzy;
 mod help;
 mod subcommands;
 
-pub use self::catalog::BUILTIN_SLASH_COMMANDS;
 pub(crate) use self::help::{HOTKEYS_TEXT, help_text};
-use crate::settings::{SettingChoice, SettingKey};
+pub use self::{
+    catalog::BUILTIN_SLASH_COMMANDS,
+    fuzzy::{
+        FrecencyTracker, MAX_FRECENCY_COMMANDS, SlashBadgeContext, description_match_score,
+        subsequence_score,
+    },
+};
+use crate::{
+    settings::{SettingChoice, SettingKey},
+    tsp::sanitize_single_line,
+};
 
 /// Built-in slash command metadata displayed in the `/` completion popup.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -109,30 +119,192 @@ pub struct PopupEntry {
     pub unicode_glyph: &'static str,
     pub ascii_glyph: &'static str,
     pub description: String,
+    /// Optional dynamic right-aligned state badge (e.g. `Context: 42%`).
+    pub badge: Option<String>,
     /// Whether `Enter` only completes the entry, because something has to follow.
     pub opens_sub_options: bool,
 }
 
 /// Popup entries for the draft `text`, which starts with `/` and has one line.
 pub(crate) fn slash_popup_entries(text: &str) -> Vec<PopupEntry> {
+    slash_popup_entries_with_context(
+        text,
+        &SlashBadgeContext::default(),
+        &FrecencyTracker::default(),
+    )
+}
+
+/// Popup entries for the draft `text` with dynamic state badges, frecency ranking,
+/// fuzzy subsequence + description matching, and dynamic `/model` / path completions.
+pub fn slash_popup_entries_with_context(
+    text: &str,
+    badge_ctx: &SlashBadgeContext,
+    frecency: &FrecencyTracker,
+) -> Vec<PopupEntry> {
     let lower = text.to_ascii_lowercase();
     if let Some((name, argument)) = lower.split_once(' ') {
         return find_slash_command(name).map_or_default(|spec| {
             let command = spec.shown_name(name).unwrap_or(spec.command);
-            argument_entries(spec, command, argument.trim_start())
+            let trimmed_arg = argument.trim_start();
+            if spec.command == "/model" && !badge_ctx.available_models.is_empty() {
+                let mut dynamic = dynamic_model_entries(spec, command, trimmed_arg, badge_ctx);
+                if !dynamic.is_empty() {
+                    return dynamic;
+                }
+                dynamic.extend(argument_entries(spec, command, trimmed_arg));
+                return dynamic;
+            }
+            if matches!(spec.command, "/export") && !badge_ctx.workspace_paths.is_empty() {
+                let paths = dynamic_path_entries(spec, command, trimmed_arg, badge_ctx);
+                if !paths.is_empty() {
+                    return paths;
+                }
+            }
+            argument_entries(spec, command, trimmed_arg)
         });
     }
 
-    let mut found: Vec<(&SlashCommandSpec, &str)> = BUILTIN_SLASH_COMMANDS
-        .iter()
-        .filter_map(|spec| Some((spec, spec.shown_name(&lower)?)))
-        .collect();
-    // A whole name comes before the longer names that begin with it.
-    found.sort_by_key(|(spec, _)| !spec.names().any(|name| name == lower));
-    found
+    let query = lower.strip_prefix('/').unwrap_or(&lower);
+    let mut ranked: Vec<(u8, i64, usize, &SlashCommandSpec, &'static str)> = Vec::new();
+
+    // Tier 0: exact match on command name or alias, Tier 1: prefix match on command name or alias.
+    for (catalog_idx, spec) in BUILTIN_SLASH_COMMANDS.iter().enumerate() {
+        let freq_bonus = frecency.score(spec.command);
+        if let Some(shown) = spec.shown_name(&lower) {
+            let is_exact = spec.names().any(|name| name == lower);
+            let tier = u8::from(!is_exact);
+            let score = if query.is_empty() {
+                freq_bonus
+            } else {
+                freq_bonus.saturating_add(1_000)
+            };
+            ranked.push((tier, score, catalog_idx, spec, shown));
+        }
+    }
+
+    // Tier 2: subsequence/fuzzy match on command name/alias, Tier 3: description matching
+    // (activated whenever the query has no direct prefix match so fuzzy queries like `/mdl`,
+    // `/ctx`, `/color`, or `/sandbox` resolve cleanly without polluting exact/prefix matches).
+    if ranked.is_empty() && !query.is_empty() {
+        for (catalog_idx, spec) in BUILTIN_SLASH_COMMANDS.iter().enumerate() {
+            let freq_bonus = frecency.score(spec.command);
+            let best_subseq = spec
+                .names()
+                .filter_map(|name| {
+                    let bare = name.strip_prefix('/').unwrap_or(name);
+                    subsequence_score(query, bare).map(|score| (score, name))
+                })
+                .max_by_key(|(score, _)| *score);
+            if let Some((score, matched_name)) = best_subseq {
+                let shown = if spec.keeps_aliases {
+                    matched_name
+                } else {
+                    spec.command
+                };
+                ranked.push((
+                    2,
+                    score.saturating_add(freq_bonus),
+                    catalog_idx,
+                    spec,
+                    shown,
+                ));
+                continue;
+            }
+            if let Some(desc_score) = description_match_score(query, spec.description) {
+                ranked.push((
+                    3,
+                    desc_score.saturating_add(freq_bonus),
+                    catalog_idx,
+                    spec,
+                    spec.command,
+                ));
+            }
+        }
+    }
+
+    ranked.sort_by(|left, right| {
+        left.0
+            .cmp(&right.0)
+            .then_with(|| right.1.cmp(&left.1))
+            .then_with(|| left.2.cmp(&right.2))
+    });
+
+    ranked
         .into_iter()
-        .map(|(spec, command)| {
-            word_entry(spec, command.to_owned(), spec.argument, spec.description)
+        .map(|(_, _, _, spec, command)| {
+            let mut entry = word_entry(spec, command.to_owned(), spec.argument, spec.description);
+            entry.badge = badge_ctx.badge_for_command(spec.command);
+            entry
+        })
+        .collect()
+}
+
+/// Whether the popup and the draft can show `name` unchanged. File names can have control
+/// characters, and without them the completion would mean another file.
+fn is_shown_as_it_is(name: &str) -> bool {
+    sanitize_single_line(name) == name
+}
+
+fn dynamic_model_entries(
+    spec: &SlashCommandSpec,
+    command: &str,
+    argument: &str,
+    badge_ctx: &SlashBadgeContext,
+) -> Vec<PopupEntry> {
+    let typed = argument.trim_end();
+    let mut scored: Vec<(i64, usize, &String)> = Vec::new();
+    for (idx, model_id) in badge_ctx.available_models.iter().enumerate() {
+        let score = if typed.is_empty() {
+            Some(0)
+        } else {
+            subsequence_score(typed, model_id)
+        };
+        if let Some(val) = score {
+            scored.push((val, idx, model_id));
+        }
+    }
+    scored.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| left.1.cmp(&right.1)));
+    scored
+        .into_iter()
+        .filter(|(_, _, model_id)| is_shown_as_it_is(model_id))
+        .take(16)
+        .map(|(_, _, model_id)| {
+            let label = format!("{command} {model_id}");
+            let mut entry = word_entry(spec, label, SlashArgument::None, "Switch active model");
+            if model_id.eq_ignore_ascii_case(&badge_ctx.model_label) {
+                entry.badge = Some("active".to_owned());
+            }
+            entry
+        })
+        .collect()
+}
+
+fn dynamic_path_entries(
+    spec: &SlashCommandSpec,
+    command: &str,
+    argument: &str,
+    badge_ctx: &SlashBadgeContext,
+) -> Vec<PopupEntry> {
+    let typed = argument.trim_end();
+    let mut scored: Vec<(i64, usize, &String)> = Vec::new();
+    for (idx, path) in badge_ctx.workspace_paths.iter().enumerate() {
+        let score = if typed.is_empty() {
+            Some(0)
+        } else {
+            subsequence_score(typed, path)
+        };
+        if let Some(val) = score {
+            scored.push((val, idx, path));
+        }
+    }
+    scored.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| left.1.cmp(&right.1)));
+    scored
+        .into_iter()
+        .filter(|(_, _, path)| is_shown_as_it_is(path))
+        .take(16)
+        .map(|(_, _, path)| {
+            let label = format!("{command} {path}");
+            word_entry(spec, label, SlashArgument::None, "Workspace path")
         })
         .collect()
 }
@@ -190,6 +362,7 @@ fn word_entry(
         unicode_glyph: spec.unicode_glyph,
         ascii_glyph: spec.ascii_glyph,
         description: description.to_owned(),
+        badge: None,
         opens_sub_options: argument == SlashArgument::Required,
     }
 }
@@ -296,6 +469,31 @@ mod tests {
             .flat_map(SlashCommandSpec::names)
         {
             assert!(names.insert(name), "{name}");
+        }
+    }
+
+    /// A completion with other characters than the name would mean another file or model.
+    #[test]
+    fn names_that_cannot_be_shown_as_they_are_get_no_completion() {
+        let names = [
+            "notes\x1b]52;c;cHduZWQ=\x07.md",
+            "a\u{202E}b.md",
+            "notes.md",
+        ];
+        let names = names.map(str::to_owned).to_vec();
+        let badge_ctx = SlashBadgeContext {
+            available_models: names.clone(),
+            workspace_paths: names,
+            ..SlashBadgeContext::default()
+        };
+        for command in ["/export", "/model"] {
+            let entries = slash_popup_entries_with_context(
+                &format!("{command} "),
+                &badge_ctx,
+                &FrecencyTracker::default(),
+            );
+            let labels: Vec<_> = entries.into_iter().map(|entry| entry.label).collect();
+            assert_eq!(labels, [format!("{command} notes.md")]);
         }
     }
 

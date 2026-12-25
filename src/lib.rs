@@ -19,8 +19,10 @@
 //! - [`approval`]: Physically separated [`TrustedTuiApprovalChannel`] implementing
 //!   [`oms_sdk::TrustedApprovalChannel`] so unprivileged UI views/extensions cannot forge approvals (`R16`).
 
+pub mod actions;
 pub mod app;
 pub mod approval;
+pub mod autocomplete;
 pub mod composer;
 pub mod overlay;
 pub mod render;
@@ -33,6 +35,10 @@ pub mod theme;
 pub mod tsp;
 pub mod welcome;
 
+pub use actions::{
+    ComposerSubmission, ToolOutputVisibility, TuiAction, parse_composer_submission,
+    resolve_external_editor,
+};
 pub use app::{
     ApprovalModalSelection, ApprovalModalState, DockStatus, NoticeLevel, SlashCommandEffect,
     ThinkingTrace, ToolExecutionView, TranscriptEntry, TuiAppState, TuiLayoutMode, UiChromeConfig,
@@ -43,22 +49,44 @@ pub use approval::{
     TrustedApprovalDriver, TrustedKeyDecision, TrustedTuiApprovalChannel,
     UntrustedFrontendUiHandle, UntrustedUiEvent,
 };
+pub use autocomplete::{
+    ActiveCompletionPopup, ActiveEmojiQuery, ActiveHashQuery, AutocompleteCatalog,
+    AutocompleteSuggestion, CompletionPopupKind, EMOJI_SHORTCODES, EmojiSuggestion, HashSuggestion,
+    PromptActionKind, RefCandidate, SuggestionKind, emoji_suggestions, hash_suggestions,
+    lookup_emoji_shortcode, parse_emoji_at_cursor, parse_hash_at_cursor, resolve_completion_popup,
+    try_inline_emoji_replace,
+};
 pub use composer::{
-    ComposerEditor, ComposerInputMode, ComposerShapeId, RenderedComposer, composer_border_color,
-    render_composer, render_composer_in_height, render_slash_popup,
+    AtomDocument, AtomKind, AttachmentKind, CharJumpDirection, ComposerAttachment, ComposerEditor,
+    ComposerInputMode, ComposerShapeId, KillDirection, KillRing, LARGE_PASTE_MAX_CHARS,
+    LARGE_PASTE_MAX_LINES, MAX_ATOMS_PER_DOCUMENT, MAX_COMPOSER_ATTACHMENTS, MAX_KILL_RING_ENTRIES,
+    MAX_KILL_RING_TOTAL_BYTES, MAX_UNDO_DEPTH, MAX_UNDO_TOTAL_BYTES, PastedSecretMatch,
+    PendingSecretPaste, PositionedAtom, RenderedComposer, composer_border_color, format_byte_size,
+    redact_detected_secrets, render_completion_popup, render_composer, render_composer_in_height,
+    render_slash_popup, scan_pasted_secrets,
 };
 pub use overlay::{
-    FilterInput, Overlay, SelectionStep, SessionEntry, SessionPicker, SettingChange, SettingsPanel,
+    FilterInput, HistorySearchOverlay, HostUiDialogState, MAX_MODEL_PICKER_ENTRIES,
+    MAX_REWIND_ENTRIES, MAX_TREE_OVERLAY_NODES, ModelPicker, ModelPickerEntry, Overlay,
+    RewindEntry, RewindOverlay, SecretPasteChoice, SecretPasteOverlay, SelectionStep, SessionEntry,
+    SessionPicker, SessionScope, SettingChange, SettingsPanel, THINKING_EFFORT_OPTIONS,
+    ThinkingSelector, TranscriptSearchHit, TranscriptSearchOverlay, TreeFilter, TreeNodeEntry,
+    TreeNodeRole, TreeOverlay, request_id_of,
 };
 pub use render::{
-    COLLAPSED_TOOL_BODY_LIMIT, buffer_to_string, format_age, render_frame, render_oh_my_soup_frame,
-    render_oh_my_soup_to_test_buffer, render_to_test_buffer,
+    COLLAPSED_TOOL_BODY_LIMIT, CodeLanguage, FrameLayoutMetrics, LexerState, MAX_LATEX_MATH_DEPTH,
+    RenderedHyperlink, SyntaxTokenKind, buffer_to_string, encode_osc8_hyperlink, format_age,
+    format_latex_math, render_frame, render_oh_my_soup_frame, render_oh_my_soup_frame_with_metrics,
+    render_oh_my_soup_to_test_buffer, render_to_test_buffer, strip_osc8_hyperlinks,
+    tokenize_code_line, write_osc8_hyperlinks,
 };
 pub use settings::{
     ApprovalIndicator, SettingChoice, SettingGroup, SettingKey, SettingRow, SettingsSnapshot,
 };
 pub use slash::{
-    BUILTIN_SLASH_COMMANDS, PopupEntry, SlashArgument, SlashCategory, SlashCommandSpec,
+    BUILTIN_SLASH_COMMANDS, FrecencyTracker, MAX_FRECENCY_COMMANDS, PopupEntry, SlashArgument,
+    SlashBadgeContext, SlashCategory, SlashCommandSpec, description_match_score,
+    slash_popup_entries_with_context, subsequence_score,
 };
 pub use status_bar::{
     RenderedStatus, StatusAttachment, StatusBarInput, format_context_window, format_workspace_cwd,

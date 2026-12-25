@@ -9,8 +9,9 @@ use std::{
 use oms_contracts::TurnId;
 use ratatui::text::Line;
 
+use super::markdown_inline::EntryHyperlink;
 use crate::{
-    app::{NoticeLevel, ToolExecutionView, TranscriptRenderCacheInner},
+    app::{CachedTranscriptEntry, NoticeLevel, ToolExecutionView, TranscriptRenderCacheInner},
     theme::OmsTheme,
 };
 
@@ -19,16 +20,24 @@ pub(super) fn ensure_cached(
     cache: &mut TranscriptRenderCacheInner,
     entry_index: usize,
     fp: u64,
-    render: impl FnOnce() -> Vec<Line<'static>>,
+    render: impl FnOnce() -> (Vec<Line<'static>>, Vec<EntryHyperlink>),
 ) {
-    if let Some((stored_fp, _)) = cache.entries.get(&entry_index) {
-        if *stored_fp == fp {
+    if let Some(stored) = cache.entries.get(&entry_index) {
+        if stored.fingerprint == fp {
             cache.hits = cache.hits.saturating_add(1);
             return;
         }
     }
     cache.misses = cache.misses.saturating_add(1);
-    cache.entries.insert(entry_index, (fp, render()));
+    let (lines, hyperlinks) = render();
+    cache.entries.insert(
+        entry_index,
+        CachedTranscriptEntry {
+            fingerprint: fp,
+            lines,
+            hyperlinks,
+        },
+    );
 }
 
 pub(super) fn fingerprint_theme(theme: &OmsTheme) -> u64 {
@@ -56,6 +65,8 @@ pub(super) fn fingerprint_theme(theme: &OmsTheme) -> u64 {
     theme.tool_diff_added.hash(&mut hasher);
     theme.tool_diff_removed.hash(&mut hasher);
     theme.md_heading.hash(&mut hasher);
+    theme.md_link.hash(&mut hasher);
+    theme.md_link_url.hash(&mut hasher);
     theme.md_code.hash(&mut hasher);
     theme.md_code_block.hash(&mut hasher);
     theme.md_code_block_border.hash(&mut hasher);
@@ -65,7 +76,11 @@ pub(super) fn fingerprint_theme(theme: &OmsTheme) -> u64 {
     theme.md_list_bullet.hash(&mut hasher);
     theme.syntax_comment.hash(&mut hasher);
     theme.syntax_keyword.hash(&mut hasher);
+    theme.syntax_function.hash(&mut hasher);
+    theme.syntax_variable.hash(&mut hasher);
     theme.syntax_string.hash(&mut hasher);
+    theme.syntax_number.hash(&mut hasher);
+    theme.syntax_type.hash(&mut hasher);
     hasher.finish()
 }
 
@@ -76,12 +91,18 @@ pub(super) fn fingerprint_user(text: &str) -> u64 {
     hasher.finish()
 }
 
-pub(super) fn fingerprint_assistant(turn_id: TurnId, text: &str, thinking: Option<&str>) -> u64 {
+pub(super) fn fingerprint_assistant(
+    turn_id: TurnId,
+    text: &str,
+    thinking: Option<&str>,
+    completed: bool,
+) -> u64 {
     let mut hasher = DefaultHasher::new();
     1u8.hash(&mut hasher);
     turn_id.as_u64().hash(&mut hasher);
     text.hash(&mut hasher);
     thinking.hash(&mut hasher);
+    completed.hash(&mut hasher);
     hasher.finish()
 }
 

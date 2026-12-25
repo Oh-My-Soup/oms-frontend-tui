@@ -4,14 +4,21 @@
 
 mod answer_guard;
 mod clipboard;
+mod external_editor;
 mod guard;
+mod host_ui_keys;
 mod input_pump;
 mod keys;
 mod messages;
 mod overlay_keys;
 mod panic_report;
 mod paste_detection;
+mod popup_keys;
 mod session;
+mod session_guard;
+#[cfg(test)]
+mod session_tests;
+mod updates;
 
 pub use self::{
     guard::TerminalGuard,

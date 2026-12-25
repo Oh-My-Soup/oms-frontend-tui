@@ -10,7 +10,7 @@ pub(crate) fn reduce_to_256_colors(buffer: &mut Buffer) {
     }
 }
 
-fn closest_256_color(color: Color) -> Color {
+pub(super) fn closest_256_color(color: Color) -> Color {
     let Color::Rgb(red, green, blue) = color else {
         return color;
     };

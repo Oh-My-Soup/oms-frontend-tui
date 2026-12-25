@@ -1,18 +1,34 @@
-//! The panels that a key opens above the composer: the session picker and the settings.
+//! Interactive panels and overlays displayed above the composer.
 //!
 //! **Security Note (`R16`)**: only the keyboard and the host at startup open a panel. Updates of the
-//! runtime can fill one that is open, but no update opens one. An approval prompt always comes
-//! first: while it is shown, the panel is hidden and gets no keys.
+//! runtime can fill one that is open, but no update opens one. An approval prompt ALWAYS comes
+//! first: while it is shown, every overlay and `HostUiRequest` dialog is hidden and gets no keys.
 
 mod filter;
+mod history_search;
+mod host_ui;
+mod model_picker;
+mod rewind_overlay;
+mod secret_prompt;
 mod session_picker;
 mod settings_panel;
+mod thinking_selector;
+mod transcript_search;
+mod tree_overlay;
 
 pub(crate) use self::settings_panel::{PendingChanges, ValueStep};
 pub use self::{
     filter::FilterInput,
-    session_picker::{SessionEntry, SessionPicker},
+    history_search::HistorySearchOverlay,
+    host_ui::{HostUiDialogState, request_id_of},
+    model_picker::{MAX_MODEL_PICKER_ENTRIES, ModelPicker, ModelPickerEntry},
+    rewind_overlay::{MAX_REWIND_ENTRIES, RewindEntry, RewindOverlay},
+    secret_prompt::{SecretPasteChoice, SecretPasteOverlay},
+    session_picker::{SessionEntry, SessionPicker, SessionScope},
     settings_panel::{SettingChange, SettingsPanel},
+    thinking_selector::{THINKING_EFFORT_OPTIONS, ThinkingSelector},
+    transcript_search::{TranscriptSearchHit, TranscriptSearchOverlay},
+    tree_overlay::{MAX_TREE_OVERLAY_NODES, TreeFilter, TreeNodeEntry, TreeNodeRole, TreeOverlay},
 };
 
 /// The panel that is open.
@@ -20,6 +36,13 @@ pub use self::{
 pub enum Overlay {
     Sessions(SessionPicker),
     Settings(SettingsPanel),
+    ModelPicker(ModelPicker),
+    Thinking(ThinkingSelector),
+    Tree(TreeOverlay),
+    Rewind(RewindOverlay),
+    HistorySearch(HistorySearchOverlay),
+    TranscriptSearch(TranscriptSearchOverlay),
+    SecretPaste(SecretPasteOverlay),
 }
 
 /// A step of the selection in a list.

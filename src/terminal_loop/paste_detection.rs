@@ -33,10 +33,10 @@ pub(super) trait InputDetector {
     fn finish(&mut self, out: &mut Vec<TerminalInputEvent>);
 }
 
-/// Marks the keys for an approval prompt that arrive together with other keys.
+/// Marks the keys that can answer a prompt or a dialog and arrive together with other keys.
 #[derive(Debug, Default)]
 pub(super) struct BurstDetector {
-    /// A key for an approval prompt, until it is known whether another one follows at once.
+    /// A key that can answer something, until it is known whether another one follows at once.
     waiting: Option<KeyEvent>,
     /// Whether something was typed or pasted since the last pause.
     in_burst: bool,
@@ -54,7 +54,7 @@ impl InputDetector for BurstDetector {
             Event::Key(key) => {
                 out.extend(self.waiting.take().map(TerminalInputEvent::BurstKey));
                 let has_company = std::mem::replace(&mut self.in_burst, true);
-                if is_navigation(key.code) || prompt_key(key, false).is_none() {
+                if is_navigation(key.code) || !is_answer_key(key) {
                     out.push(TerminalInputEvent::Key(key));
                 } else if has_company {
                     out.push(TerminalInputEvent::BurstKey(key));
@@ -68,7 +68,7 @@ impl InputDetector for BurstDetector {
                 out.push(TerminalInputEvent::Paste(text));
             }
             Event::Resize(width, height) => out.push(TerminalInputEvent::Resize(width, height)),
-            Event::FocusGained | Event::FocusLost | Event::Mouse(_) => {}
+            Event::Mouse(_) | Event::FocusGained | Event::FocusLost => {}
         }
     }
 
@@ -226,6 +226,12 @@ impl PasteDetector {
 
 fn is_same_letter(one: char, other: char) -> bool {
     one.to_lowercase().eq(other.to_lowercase())
+}
+
+/// Whether `key` means something in an approval prompt, or acknowledges a notification.
+fn is_answer_key(key: KeyEvent) -> bool {
+    let is_space = key.code == KeyCode::Char(' ') && key.modifiers.is_empty();
+    is_space || prompt_key(key, false).is_some()
 }
 
 /// Whether pasted text can hold what a console reports as this key, which is not text. Keys that end

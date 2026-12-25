@@ -125,6 +125,12 @@ pub const BUILTIN_SLASH_COMMANDS: &[SlashCommandSpec] = &[
         "Show the forks and branches of this session",
     ),
     SlashCommandSpec::runtime(
+        "/rewind",
+        Session,
+        ["⏪", "[<]"],
+        "Rewind conversation to an earlier prompt and restore attachments",
+    ),
+    SlashCommandSpec::runtime(
         "/effort",
         Agent,
         ["💭", "[~]"],

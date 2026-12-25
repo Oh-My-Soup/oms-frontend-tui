@@ -1,11 +1,15 @@
 //! The panels in the state: opening, filling and closing them, and changing a setting.
 
-use super::TuiAppState;
+use oms_contracts::TurnId;
+
+use super::{TranscriptEntry, TuiAppState};
 use crate::{
-    composer::ComposerShapeId,
+    composer::{ComposerShapeId, PendingSecretPaste},
     overlay::{
-        Overlay, PendingChanges, SelectionStep, SessionEntry, SessionPicker, SettingChange,
-        SettingsPanel, ValueStep,
+        HistorySearchOverlay, ModelPicker, Overlay, PendingChanges, RewindEntry, RewindOverlay,
+        SecretPasteOverlay, SelectionStep, SessionEntry, SessionPicker, SettingChange,
+        SettingsPanel, ThinkingSelector, TranscriptSearchOverlay, TreeFilter, TreeOverlay,
+        ValueStep,
     },
     settings::{SettingKey, SettingRow, SettingsSnapshot},
     slash::listed_setting,
@@ -18,13 +22,39 @@ impl TuiAppState {
         self.overlay.as_ref()
     }
 
+    /// Whether an overlay is currently open and actively capturing keys.
+    pub fn has_active_overlay(&self) -> bool {
+        self.overlay.is_some()
+    }
+
     pub(crate) fn overlay_mut(&mut self) -> Option<&mut Overlay> {
         self.overlay.as_mut()
     }
 
-    /// The number of the panel that is open now.
+    /// The number of the panel that is open now, or of the question that it asks.
     pub(crate) fn open_overlay_number(&self) -> Option<u64> {
-        self.overlay.is_some().then_some(self.overlays_opened)
+        self.has_active_overlay().then_some(self.overlays_opened)
+    }
+
+    /// Whether the open panel asks to confirm something that cannot be taken back: to insert a
+    /// pasted secret, or to delete a session.
+    pub(crate) fn overlay_asks_to_confirm(&self) -> bool {
+        match &self.overlay {
+            Some(Overlay::SecretPaste(_)) => true,
+            Some(Overlay::Sessions(picker)) => picker.pending_delete().is_some(),
+            _ => false,
+        }
+    }
+
+    /// Ask whether to delete the selected session. Each time is a question of its own, because it
+    /// can be about another session than the one before.
+    pub(crate) fn ask_to_delete_session(&mut self) {
+        let Some(Overlay::Sessions(picker)) = &mut self.overlay else {
+            return;
+        };
+        if picker.request_delete_selected().is_some() {
+            self.overlays_opened = self.overlays_opened.saturating_add(1);
+        }
     }
 
     /// Open the settings with what the host has reported last.
@@ -37,6 +67,75 @@ impl TuiAppState {
     /// With `at_start` no session is open yet, so closing the list asks for a new one.
     pub fn open_session_picker(&mut self, at_start: bool) {
         self.show_overlay(Overlay::Sessions(SessionPicker::new(at_start)));
+    }
+
+    /// Open the searchable Model Picker / Hub (`persistent = false` for `Alt+P`, `true` for `Alt+M`).
+    pub fn open_model_picker(&mut self, persistent: bool) {
+        let picker = ModelPicker::new(self.available_models.clone(), persistent);
+        self.show_overlay(Overlay::ModelPicker(picker));
+    }
+
+    /// Open the Thinking Effort Selector overlay.
+    pub fn open_thinking_selector(&mut self) {
+        let selector = ThinkingSelector::new(self.chrome.thinking_effort);
+        self.show_overlay(Overlay::Thinking(selector));
+    }
+
+    /// Open the interactive `/tree` overlay with `mode`.
+    pub fn open_tree_overlay(&mut self, mode: TreeFilter) {
+        let tree = TreeOverlay::new(self.tree_nodes.clone(), mode);
+        self.show_overlay(Overlay::Tree(tree));
+    }
+
+    /// Open the interactive `/rewind` overlay (falling back to transcript user prompts if the host
+    /// has not supplied explicit checkpoints).
+    pub fn open_rewind_overlay(&mut self) {
+        let overlay = if self.rewind_points.is_empty() {
+            RewindOverlay::new_fallback(self.fallback_rewind_points())
+        } else {
+            RewindOverlay::new(self.rewind_points.clone())
+        };
+        self.show_overlay(Overlay::Rewind(overlay));
+    }
+
+    /// Open the `Ctrl+R` fuzzy prompt history search picker.
+    pub fn open_history_search(&mut self) {
+        let mut combined = Vec::new();
+        combined.extend(self.composer.history().iter().rev().cloned());
+        combined.extend(self.host_prompt_history.iter().rev().cloned());
+        let original = self.composer.text().to_owned();
+        self.show_overlay(Overlay::HistorySearch(HistorySearchOverlay::new(
+            combined, original,
+        )));
+    }
+
+    /// Open the `Alt+/` interactive transcript search overlay.
+    pub fn open_transcript_search(&mut self) {
+        let search = TranscriptSearchOverlay::from_transcript(&self.transcript);
+        self.show_overlay(Overlay::TranscriptSearch(search));
+    }
+
+    /// Open the pasted-secret confirmation prompt.
+    pub fn open_secret_paste_prompt(&mut self, pending: PendingSecretPaste) {
+        self.show_overlay(Overlay::SecretPaste(SecretPasteOverlay::new(pending)));
+    }
+
+    fn fallback_rewind_points(&self) -> Vec<RewindEntry> {
+        let mut points = Vec::new();
+        for (idx, entry) in self.transcript.iter().enumerate().rev() {
+            if let TranscriptEntry::User { text } = entry {
+                let id = u64::try_from(idx + 1).unwrap_or(u64::MAX);
+                points.push(RewindEntry {
+                    entry_id: id,
+                    turn_id: TurnId::new(id),
+                    prompt_text: text.clone(),
+                    attachments: Vec::new(),
+                    summary: text.clone(),
+                    timestamp_ms: self.chrome.now_ms,
+                });
+            }
+        }
+        points
     }
 
     fn show_overlay(&mut self, overlay: Overlay) {
@@ -135,13 +234,18 @@ impl TuiAppState {
         self.pending_settings.forget(number);
     }
 
-    /// Move the highlight in the `/` popup. A list of values starts at the one that is set now.
-    pub(crate) fn step_slash_popup(&mut self, step: SelectionStep) {
+    /// Move the highlight in the `/` popup across `entries`. A list of values starts at the one
+    /// that is set now.
+    pub(crate) fn step_slash_popup_entries(
+        &mut self,
+        entries: &[crate::slash::PopupEntry],
+        step: SelectionStep,
+    ) {
         let rows = self.settings_rows();
         let current = listed_setting(self.composer.text())
             .and_then(|key| rows.iter().find(|row| row.key == key))
             .map(|row| self.pending_settings.shown_value(row));
-        self.composer.popup_step(step, current);
+        self.composer.popup_step_items(entries, step, current);
     }
 
     /// Move the selected setting to another value. Returns the change if the host has to know it.

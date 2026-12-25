@@ -99,6 +99,14 @@ pub struct UntrustedFrontendUiHandle {
 }
 
 impl UntrustedFrontendUiHandle {
+    /// Construct a standalone `(UntrustedFrontendUiHandle, mpsc::Receiver<HostUiResponse>)` pair
+    /// for routing non-security `HostUiRequest` replies strictly isolated from
+    /// [`TrustedApprovalDriver`] (`R16`).
+    pub fn new_channel(capacity: usize) -> (Self, mpsc::Receiver<HostUiResponse>) {
+        let (host_ui_tx, host_ui_rx) = mpsc::channel(capacity.max(1));
+        (Self { host_ui_tx }, host_ui_rx)
+    }
+
     /// Submit an ordinary UI event; rejects any approval injection attempt immediately.
     pub async fn submit_ui_event(
         &self,
@@ -113,6 +121,21 @@ impl UntrustedFrontendUiHandle {
             UntrustedUiEvent::AttemptedApprovalInjection { .. } => {
                 Err(ApprovalChannelError::UntrustedChannelRejected)
             }
+        }
+    }
+
+    /// Non-blocking submission of an ordinary non-security [`HostUiResponse`] (`R16`).
+    ///
+    /// Returns `Ok(true)` if enqueued, `Ok(false)` if the bounded host UI buffer is full,
+    /// or `Err(ApprovalChannelError::ChannelClosed)` if closed.
+    pub fn try_submit_host_ui_response(
+        &self,
+        response: HostUiResponse,
+    ) -> Result<bool, ApprovalChannelError> {
+        match self.host_ui_tx.try_send(response) {
+            Ok(()) => Ok(true),
+            Err(mpsc::error::TrySendError::Full(_)) => Ok(false),
+            Err(mpsc::error::TrySendError::Closed(_)) => Err(ApprovalChannelError::ChannelClosed),
         }
     }
 }
@@ -152,6 +175,11 @@ impl TrustedApprovalDriver {
     /// Receive the next ordinary non-security [`HostUiResponse`] from the frontend.
     pub async fn next_host_ui_response(&mut self) -> Option<HostUiResponse> {
         self.host_ui_rx.recv().await
+    }
+
+    /// Poll without blocking for the next ordinary non-security [`HostUiResponse`].
+    pub fn try_next_host_ui_response(&mut self) -> Option<HostUiResponse> {
+        self.host_ui_rx.try_recv().ok()
     }
 
     /// Mint and submit a [`TrustedKeyDecision`] from direct physical/TTY operator input.

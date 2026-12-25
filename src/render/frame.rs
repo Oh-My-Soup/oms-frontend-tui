@@ -5,6 +5,8 @@ use ratatui::{Frame, buffer::Buffer, layout::Rect, style::Style, text::Line};
 use super::{
     approval_dialog::render_dock_approval_dialog,
     contract_view::render_phase2_contract_frame,
+    host_ui_dialog::render_host_ui_dialog,
+    markdown_inline::RenderedHyperlink,
     panel::{PanelRows, render_panel},
     transcript::render_visible_transcript,
     working_row::render_dock_working_row,
@@ -12,12 +14,23 @@ use super::{
 use crate::{
     app::TuiAppState,
     composer::{
-        RenderedComposer, composer_border_color, render_composer_in_height, render_slash_popup,
+        RenderedComposer, composer_border_color, render_completion_popup, render_composer_in_height,
     },
     status_bar::StatusBarInput,
+    text_layout::display_width,
     theme::OmsTheme,
     tsp::sanitize_terminal_text,
 };
+
+/// Layout metrics captured while painting a frame for post-draw terminal OSC 8 hyperlink emission.
+#[derive(Debug, Clone, Default)]
+pub struct FrameLayoutMetrics {
+    pub transcript_rect: Rect,
+    /// Visible Markdown hyperlinks painted in `transcript_rect` with pre-encoded OSC 8 payloads.
+    pub hyperlinks: Vec<RenderedHyperlink>,
+    /// Terminal cursor coordinates set during this frame, if any.
+    pub cursor_pos: Option<(u16, u16)>,
+}
 
 /// Rows the approval dialog may take even when that hides the composer.
 const APPROVAL_MIN_ROWS: usize = 8;
@@ -63,14 +76,23 @@ pub fn render_frame(frame: &mut Frame<'_>, state: &TuiAppState) {
 /// - `Dock` region above composer (rounded `ApprovalDialog`, open panel or `Working…` 3-tier shimmer row)
 /// - `Composer` anchored at bottom (all 8 shapes + powerline top-border status bar & context gauge)
 /// - Optional `/` Slash-Command Completion Popup directly underneath the composer.
+pub fn render_oh_my_soup_frame(frame: &mut Frame<'_>, state: &TuiAppState) {
+    let _ = render_oh_my_soup_frame_with_metrics(frame, state);
+}
+
+/// Render [`TuiAppState`] and return layout metrics (transcript rectangle, visible Markdown
+/// hyperlinks, and cursor coordinates) for post-draw terminal OSC 8 emission.
 #[expect(
     clippy::cast_possible_truncation,
     reason = "every row height and offset is bounded by area.height, which is a u16"
 )]
-pub fn render_oh_my_soup_frame(frame: &mut Frame<'_>, state: &TuiAppState) {
+pub fn render_oh_my_soup_frame_with_metrics(
+    frame: &mut Frame<'_>,
+    state: &TuiAppState,
+) -> FrameLayoutMetrics {
     let area = frame.area();
     if area.width == 0 || area.height == 0 {
-        return;
+        return FrameLayoutMetrics::default();
     }
 
     let theme = state.chrome.resolved_theme();
@@ -121,12 +143,17 @@ pub fn render_oh_my_soup_frame(frame: &mut Frame<'_>, state: &TuiAppState) {
         unused_gauge_color: border_rgb,
     };
 
-    let panel_open = state.overlay().is_some();
+    let panel_open = state.has_active_overlay();
+    let active_host_ui = state
+        .dock
+        .pending_host_ui
+        .as_ref()
+        .filter(|_| !state.host_ui_dialog.is_hidden());
     let bottom = if awaiting_approval {
         // R16 security invariant: when an Approval Dialog is active and capturing
         // physical keyboard shortcuts (`y`/`s`/`n`/`Enter`/`Esc`), it is the only thing in the
         // dock, and its height is reserved BEFORE the composer rows so tiny terminals (e.g. 4x4)
-        // never hide the active approval prompt behind a panel, the composer or slash popup.
+        // never hide the active approval prompt behind a panel, HostUiRequest, composer or popup.
         lay_out_dock_first(
             &theme,
             state,
@@ -148,6 +175,18 @@ pub fn render_oh_my_soup_frame(frame: &mut Frame<'_>, state: &TuiAppState) {
             PANEL_MIN_ROWS,
             |budget| render_panel(&theme, state, width, budget.min(comfortable)),
         )
+    } else if let Some(host_req) = active_host_ui {
+        lay_out_dock_first(
+            &theme,
+            state,
+            &status_input,
+            [width, total_height],
+            APPROVAL_MIN_ROWS,
+            |budget| PanelRows {
+                lines: render_host_ui_dialog(&theme, state, host_req, width, budget),
+                cursor: None,
+            },
+        )
     } else {
         lay_out_composer_first(
             &theme,
@@ -163,11 +202,39 @@ pub fn render_oh_my_soup_frame(frame: &mut Frame<'_>, state: &TuiAppState) {
 
     // 4. Shell transcript takes remaining top rows
     let transcript_h = total_height.saturating_sub(popup_h + composer_h + dock_h);
+    let mut metrics = FrameLayoutMetrics::default();
 
     if transcript_h > 0 {
-        let transcript_lines = render_visible_transcript(&theme, state, width, transcript_h);
+        let (transcript_lines, visible_links) =
+            render_visible_transcript(&theme, state, width, transcript_h);
         let transcript_rect = Rect::new(area.x, area.y, area.width, transcript_h as u16);
+        metrics.transcript_rect = transcript_rect;
         render_raw_lines(frame.buffer_mut(), transcript_rect, &transcript_lines);
+        let usable_right = area.x.saturating_add(area.width);
+        for link in visible_links {
+            let link_width = display_width(&link.label);
+            if link_width == 0 || link.line_idx >= transcript_h {
+                continue;
+            }
+            let Ok(rel_col) = u16::try_from(link.col) else {
+                continue;
+            };
+            let Ok(label_cols) = u16::try_from(link_width) else {
+                continue;
+            };
+            let abs_col = transcript_rect.x.saturating_add(rel_col);
+            let abs_row = transcript_rect.y.saturating_add(link.line_idx as u16);
+            if abs_col.saturating_add(label_cols) <= usable_right {
+                metrics.hyperlinks.push(RenderedHyperlink {
+                    col: abs_col,
+                    row: abs_row,
+                    label: link.label,
+                    url: link.url,
+                    id: link.id,
+                    osc8: link.osc8,
+                });
+            }
+        }
     } else {
         state.record_hidden_transcript();
     }
@@ -189,7 +256,9 @@ pub fn render_oh_my_soup_frame(frame: &mut Frame<'_>, state: &TuiAppState) {
         render_raw_lines(frame.buffer_mut(), dock_rect, slice);
         if let Some((col, row)) = bottom.dock_cursor {
             if col < width && row < dock_h {
-                frame.set_cursor_position((dock_rect.x + col as u16, dock_rect.y + row as u16));
+                let pos = (dock_rect.x + col as u16, dock_rect.y + row as u16);
+                frame.set_cursor_position(pos);
+                metrics.cursor_pos = Some(pos);
             }
         }
         cur_y += dock_h as u16;
@@ -203,10 +272,12 @@ pub fn render_oh_my_soup_frame(frame: &mut Frame<'_>, state: &TuiAppState) {
         )]
         let comp_lines = &bottom.composer.lines[..composer_h];
         render_raw_lines(frame.buffer_mut(), comp_rect, comp_lines);
-        if !awaiting_approval && !panel_open {
+        if !awaiting_approval && !panel_open && active_host_ui.is_none() {
             if let Some((cx, cy)) = bottom.composer.cursor_pos {
                 if (cy as usize) < composer_h && cx < comp_rect.width {
-                    frame.set_cursor_position((comp_rect.x + cx, comp_rect.y + cy));
+                    let pos = (comp_rect.x + cx, comp_rect.y + cy);
+                    frame.set_cursor_position(pos);
+                    metrics.cursor_pos = Some(pos);
                 }
             }
         }
@@ -222,6 +293,8 @@ pub fn render_oh_my_soup_frame(frame: &mut Frame<'_>, state: &TuiAppState) {
         let popup_slice = &bottom.popup[..popup_h];
         render_raw_lines(frame.buffer_mut(), popup_rect, popup_slice);
     }
+
+    metrics
 }
 
 /// Give the dock the rows that it needs, and the composer the rest. The draft gets no keys then.
@@ -270,22 +343,26 @@ fn lay_out_composer_first(
     [width, height]: [usize; 2],
     turn_running: bool,
 ) -> BottomRows {
-    // 1. Slash popup (under composer when active)
+    // 1. Unified completion popup (`/`, `#` actions/refs, `:emoji:`)
     let max_popup = height.saturating_sub(4).min(8);
-    let popup = if state.composer.is_slash_popup_open() && max_popup > 0 {
-        render_slash_popup(theme, &state.composer, width, max_popup)
+    let popup = if max_popup > 0 {
+        render_completion_popup(theme, state, width, max_popup)
     } else {
         Vec::new()
     };
     let popup_h = popup.len().min(height);
 
-    // 2. Dock (Working shimmer row) — reserve its height when room allows so long drafts
-    //    scroll cleanly inside the composer without hiding the active dock indicator.
-    let dock = if turn_running {
+    // 2. Dock (Working shimmer row or hidden HostUi indicator)
+    let mut dock = if turn_running {
         render_dock_working_row(theme, state, width)
     } else {
         Vec::new()
     };
+    if let Some(host_req) = state.dock.pending_host_ui.as_ref() {
+        if state.host_ui_dialog.is_hidden() {
+            dock.extend(render_host_ui_dialog(theme, state, host_req, width, 1));
+        }
+    }
     let dock_reserve = if height >= popup_h + dock.len() + 3 {
         dock.len()
     } else {

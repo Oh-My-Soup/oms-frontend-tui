@@ -486,7 +486,10 @@ async fn nonblocking_full_queue_retains_draft_and_unified_worker_fifo_ordering()
         }) if code == "QUEUE_FULL"
     ));
 
-    // Ctrl+C still quits immediately even while worker queue is completely full!
+    // First Ctrl+C clears the retained draft, second Ctrl+C quits immediately even while
+    // the worker queue is completely full!
+    assert!(!session.handle_key_event(ctrl('c')).await.unwrap());
+    assert!(session.state.composer.is_empty());
     assert!(session.handle_key_event(ctrl('c')).await.unwrap());
     assert_eq!(
         worker_rx.try_recv().ok(),

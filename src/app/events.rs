@@ -8,7 +8,7 @@ use super::{
         MAX_TOOL_NAME_BYTES, OutcomeLimits, apply_tool_outcome, push_tool_progress, shown_text,
     },
 };
-use crate::tsp::sanitize_terminal_text;
+use crate::{overlay::request_id_of, tsp::sanitize_terminal_text};
 
 /// Code of the `TurnFailed` event for a turn that the user cancelled.
 const CANCELLED_TURN_CODE: &str = "CANCELLED";
@@ -58,6 +58,7 @@ impl TuiAppState {
                 self.dock.session_id = Some(*session_id);
                 self.dock.active_run_id = Some(*run_id);
                 self.dock.active_turn_id = Some(*turn_id);
+                self.ctrl_c_cancel_sent = false;
                 self.dock.status_label = format!("Streaming ({turn_id})");
                 if self.is_oh_my_soup_mode() && self.chrome.turn_started_at_ms.is_none() {
                     self.chrome.turn_started_at_ms = Some(self.chrome.now_ms);
@@ -223,6 +224,7 @@ impl TuiAppState {
                 self.dock.session_id = Some(*session_id);
                 self.dock.active_run_id = Some(*run_id);
                 self.dock.active_turn_id = None;
+                self.ctrl_c_cancel_sent = false;
                 self.chrome.turn_started_at_ms = None;
                 self.dock.status_label = format!("Completed ({finish_reason:?})");
                 self.finish_assistant_entries(*turn_id, Some(*finish_reason));
@@ -237,6 +239,7 @@ impl TuiAppState {
                 self.dock.session_id = Some(*session_id);
                 self.dock.active_run_id = None;
                 self.dock.active_turn_id = None;
+                self.ctrl_c_cancel_sent = false;
                 self.chrome.turn_started_at_ms = None;
                 let clean_code = sanitize_terminal_text(code);
                 let clean_msg = sanitize_terminal_text(message);
@@ -255,7 +258,17 @@ impl TuiAppState {
                 });
             }
             EngineEvent::HostUiRequested(req) => {
+                let is_new = self
+                    .dock
+                    .pending_host_ui
+                    .as_ref()
+                    .is_none_or(|prev| request_id_of(prev) != request_id_of(req));
+                self.host_ui_dialog.sync_with_request(req);
                 self.dock.pending_host_ui = Some(req.clone());
+                if is_new {
+                    self.reset_host_ui_viewport();
+                    self.host_ui_dialogs = self.host_ui_dialogs.saturating_add(1);
+                }
                 "Host UI Request".clone_into(&mut self.dock.status_label);
             }
             EngineEvent::Warning { code, message } => {
