@@ -40,8 +40,8 @@ impl Drop for ExternalEditorActiveGuard {
 /// terminate the parent TUI process.
 #[cfg(unix)]
 pub(super) struct EditorSignalShield {
-    sigint: tokio::signal::unix::Signal,
-    sigquit: tokio::signal::unix::Signal,
+    sigint: Option<tokio::signal::unix::Signal>,
+    sigquit: Option<tokio::signal::unix::Signal>,
 }
 
 #[cfg(not(unix))]
@@ -49,17 +49,28 @@ pub(super) struct EditorSignalShield;
 
 impl EditorSignalShield {
     #[cfg(unix)]
-    pub(super) fn arm() -> io::Result<Self> {
+    pub(super) fn arm() -> Self {
         use tokio::signal::unix::{SignalKind, signal};
 
-        let sigint = signal(SignalKind::interrupt())?;
-        let sigquit = signal(SignalKind::quit())?;
-        Ok(Self { sigint, sigquit })
+        Self {
+            sigint: signal(SignalKind::interrupt()).ok(),
+            sigquit: signal(SignalKind::quit()).ok(),
+        }
     }
 
     #[cfg(not(unix))]
-    pub(super) fn arm() -> io::Result<Self> {
-        Ok(Self)
+    pub(super) const fn arm() -> Self {
+        Self
+    }
+}
+
+#[cfg(unix)]
+async fn recv_optional_signal(listener: &mut Option<tokio::signal::unix::Signal>) {
+    match listener {
+        Some(sig) => {
+            let _ = sig.recv().await;
+        }
+        None => std::future::pending().await,
     }
 }
 
@@ -76,8 +87,8 @@ pub(super) async fn run_external_editor_with_shield(
     let joined = loop {
         tokio::select! {
             res = &mut task => break res,
-            _ = shield.sigint.recv() => {}
-            _ = shield.sigquit.recv() => {}
+            () = recv_optional_signal(&mut shield.sigint) => {}
+            () = recv_optional_signal(&mut shield.sigquit) => {}
         }
     };
     joined.map_err(|err| io::Error::other(format!("external editor task failed: {err}")))?
@@ -513,7 +524,9 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn external_editor_signal_shield_survives_sigint_and_sigquit_from_editor() {
-        let mut shield = EditorSignalShield::arm().expect("arm Unix signal shield");
+        let mut shield = EditorSignalShield::arm();
+        assert!(shield.sigint.is_some());
+        assert!(shield.sigquit.is_some());
         let edited = run_external_editor_with_shield(
             "/bin/sh -c 'kill -INT $PPID; kill -QUIT $PPID; printf \"survived\\n\" > \"$1\"' _"
                 .to_owned(),

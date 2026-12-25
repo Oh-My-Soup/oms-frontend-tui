@@ -704,7 +704,7 @@ impl InteractiveTuiSession {
             let mut guard = TerminalGuard::enter_with_mouse(self.state.chrome.mouse_capture)?;
             // Terminal raw mode has been restored; clear the external-editor flag & signal shield.
             drop(editor_guard.take());
-            drop(signal_shield.take());
+            let _ = signal_shield.take();
             let backend = CrosstermBackend::new(io::stdout());
             let mut terminal: Terminal<CrosstermBackend<Stdout>> = Terminal::new(backend)?;
             terminal.clear()?;
@@ -721,7 +721,7 @@ impl InteractiveTuiSession {
                 editor_guard = Some(ExternalEditorActiveGuard::enter(
                     &self.external_editor_active,
                 ));
-                signal_shield = EditorSignalShield::arm().ok();
+                signal_shield = Some(EditorSignalShield::arm());
             }
             let restore_res = guard.restore();
 
@@ -732,10 +732,7 @@ impl InteractiveTuiSession {
                 }
                 Ok(FrameLoopExit::OpenExternalEditor(draft)) => {
                     restore_res?;
-                    let mut shield = match signal_shield.take() {
-                        Some(armed) => armed,
-                        None => EditorSignalShield::arm()?,
-                    };
+                    let mut shield = signal_shield.take().unwrap_or_else(EditorSignalShield::arm);
                     let editor_cmd = resolve_external_editor();
                     let edit_res =
                         run_external_editor_with_shield(editor_cmd, draft, &mut shield).await;
@@ -765,7 +762,7 @@ impl InteractiveTuiSession {
         };
 
         drop(editor_guard);
-        drop(signal_shield);
+        let _ = signal_shield.take();
         self.owns_terminal_lifecycle = prev_lifecycle;
         result
     }
