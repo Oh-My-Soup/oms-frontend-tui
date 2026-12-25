@@ -1,5 +1,5 @@
-//! Wave 1A (`P0-21..P0-26`) parity, rendering, autocomplete, mouse, Markdown, syntax
-//! highlighting, and `R16` security isolation tests.
+//! Interactive parity, rendering, autocomplete, mouse, Markdown, syntax highlighting,
+//! and `R16` security isolation tests.
 
 #![forbid(unsafe_code)]
 
@@ -88,7 +88,7 @@ fn collect_fg_colors(buf: &Buffer) -> BTreeSet<(u8, u8, u8)> {
 }
 
 // ============================================================================
-// [P0-21] Multi-line composer, readline, undo, kill ring, $EDITOR, Ctrl+R, shortcuts
+// Multi-line composer, readline, undo, kill ring, $EDITOR, Ctrl+R, shortcuts
 // ============================================================================
 
 #[test]
@@ -336,7 +336,7 @@ fn ctrl_r_fuzzy_history_search_picker_filters_and_inserts_into_composer() {
 }
 
 // ============================================================================
-// [P0-22] Fuzzy slash, frecency, dynamic badges, /skill:, @ mentions, #, :emoji:
+// Fuzzy slash, frecency, dynamic badges, /skill:, @ mentions, #, :emoji:
 // ============================================================================
 
 #[test]
@@ -448,10 +448,11 @@ fn mid_prompt_skill_and_unified_at_mentions_complete_all_scopes_atomically() {
 #[test]
 fn hash_prompt_actions_numeric_refs_and_emoji_shortcodes_work_end_to_end() {
     let mut state = TuiAppState::oh_my_soup();
-    state
-        .autocomplete
-        .refs
-        .push(RefCandidate::new("pr", 77, "Implement Wave 1A TUI parity"));
+    state.autocomplete.refs.push(RefCandidate::new(
+        "pr",
+        77,
+        "Implement interactive TUI parity",
+    ));
 
     // `#copy` strips `#copy` and emits Copy outcome with remaining draft
     state.composer.set_text("copy this text ");
@@ -477,7 +478,7 @@ fn hash_prompt_actions_numeric_refs_and_emoji_shortcodes_work_end_to_end() {
 }
 
 // ============================================================================
-// [P0-23] Inline Shell (`!`/`!!`), Python (`$`/`$$`) & Shorthand (`.`, `->`)
+// Inline Shell (`!`/`!!`), Python (`$`/`$$`) & Shorthand (`.`, `->`)
 // ============================================================================
 
 #[tokio::test]
@@ -534,7 +535,7 @@ async fn inline_shell_eval_yield_queue_and_continue_emit_typed_worker_actions() 
 }
 
 // ============================================================================
-// [P0-24] Attachment Chips, AtomDocument, Large Paste Collapse & Secret Prompt
+// Attachment Chips, AtomDocument, Large Paste Collapse & Secret Prompt
 // ============================================================================
 
 #[tokio::test]
@@ -653,19 +654,23 @@ async fn pasted_secret_detection_prompts_redacts_and_never_leaks_secret_in_ui_or
 }
 
 // ============================================================================
-// [P0-25] R16-Safe HostUiRequest, Model Hub, Thinking, /tree, /rewind, /resume, PTY
+// R16-Safe HostUiRequest, Model Hub, Thinking, /tree, /rewind, /resume, PTY
 // ============================================================================
 
 #[test]
-fn host_ui_dialog_handles_select_multi_notes_input_notify_and_alt_h_hide() {
+fn host_ui_dialog_handles_select_input_notify_and_alt_h_hide() {
     let mut state = TuiAppState::oh_my_soup();
     state.apply_event(&EngineEvent::HostUiRequested(HostUiRequest::SelectOption {
         request_id: "ask-1".to_owned(),
-        prompt: "Select release gates".to_owned(),
-        options: vec!["fmt".to_owned(), "clippy".to_owned(), "doc".to_owned()],
+        prompt: "Select release gate".to_owned(),
+        options: vec![
+            "fmt, lint".to_owned(),
+            "clippy".to_owned(),
+            "doc".to_owned(),
+        ],
     }));
     let snap = screen(&state, 90, 24);
-    assert!(snap.contains("Select release gates"), "{snap}");
+    assert!(snap.contains("Select release gate"), "{snap}");
     assert!(snap.contains("clippy"), "{snap}");
 
     // Alt+H hides dialog without discarding request, letting user inspect transcript/composer
@@ -674,7 +679,7 @@ fn host_ui_dialog_handles_select_multi_notes_input_notify_and_alt_h_hide() {
     let hidden_snap = screen(&state, 90, 24);
     assert!(hidden_snap.contains("Alt+H to show"), "{hidden_snap}");
     assert!(
-        !hidden_snap.contains("Select release gates"),
+        !hidden_snap.contains("Select release gate"),
         "{hidden_snap}"
     );
 
@@ -682,18 +687,16 @@ fn host_ui_dialog_handles_select_multi_notes_input_notify_and_alt_h_hide() {
     dispatch_terminal_key(&mut state, alt('h'));
     assert!(!state.host_ui_dialog.is_hidden());
 
-    // Multi-select + custom note + Enter emits HostUiResponded
-    dispatch_terminal_key(&mut state, press(KeyCode::Down)); // clippy
-    dispatch_terminal_key(&mut state, press(KeyCode::Char(' '))); // check clippy
-    dispatch_terminal_key(&mut state, press(KeyCode::Char('n'))); // begin note
-    type_str(&mut state, "deny warnings");
-    dispatch_terminal_key(&mut state, press(KeyCode::Enter)); // commit note
+    // SelectOption ignores unsupported Space/n keys and strictly emits OptionSelected
+    dispatch_terminal_key(&mut state, press(KeyCode::Down)); // clippy (index 1)
+    dispatch_terminal_key(&mut state, press(KeyCode::Char(' ')));
+    dispatch_terminal_key(&mut state, press(KeyCode::Char('n')));
     let outcome = dispatch_terminal_key(&mut state, press(KeyCode::Enter));
     assert_eq!(
         outcome,
-        KeyDispatchOutcome::Action(TuiAction::HostUiResponded(HostUiResponse::InputProvided {
+        KeyDispatchOutcome::Action(TuiAction::HostUiResponded(HostUiResponse::OptionSelected {
             request_id: "ask-1".to_owned(),
-            value: "clippy (note: deny warnings)".to_owned(),
+            index: 1,
         }))
     );
     assert!(state.dock.pending_host_ui.is_none());
@@ -993,12 +996,28 @@ fn enhanced_resume_picker_supports_tab_scope_fuzzy_pin_and_delete() {
     let snap = screen(&state, 96, 24);
     assert!(snap.contains("★ Other Workspace"), "{snap}");
 
+    // First Delete arms confirmation without removing the row or emitting DeleteSession.
     assert_eq!(
         dispatch_terminal_key(&mut state, press(KeyCode::Delete)),
+        KeyDispatchOutcome::None
+    );
+    let confirm_snap = screen(&state, 96, 24);
+    assert!(
+        confirm_snap.contains("Delete session #1?"),
+        "{confirm_snap}"
+    );
+    // Explicit confirmation emits DeleteSession while keeping the row until host refresh.
+    assert_eq!(
+        dispatch_terminal_key(&mut state, press(KeyCode::Char('y'))),
         KeyDispatchOutcome::Action(TuiAction::DeleteSession {
             session_id: SessionId::new(1),
         })
     );
+    if let Some(Overlay::Sessions(picker)) = state.overlay() {
+        assert_eq!(picker.visible().len(), 2);
+    } else {
+        panic!("expected SessionPicker");
+    }
 }
 
 #[tokio::test]
@@ -1116,7 +1135,7 @@ async fn pty_console_overlay_passes_keys_resizes_and_minimizes_cleanly() {
 }
 
 // ============================================================================
-// [P0-26] Terminal Mouse Support & Rich Markdown / Grammar Syntax Highlighting
+// Terminal Mouse Support & Rich Markdown / Grammar Syntax Highlighting
 // ============================================================================
 
 #[tokio::test]

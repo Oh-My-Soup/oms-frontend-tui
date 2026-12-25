@@ -1,5 +1,5 @@
 //! `PanelContent` renderers for Model Picker/Hub, Thinking Selector, `/tree`, `/rewind`,
-//! `Ctrl+R` History Search, and `Alt+/` Transcript Search (`P0-21`, `P0-25`).
+//! `Ctrl+R` History Search, and `Alt+/` Transcript Search.
 
 use oms_contracts::ModelRole;
 use ratatui::{

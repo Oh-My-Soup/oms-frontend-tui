@@ -1,5 +1,5 @@
 //! Fuzzy subsequence + description scoring, frecency ranking, and dynamic state badges
-//! for the `/` slash-command completion popup (`P0-22`).
+//! for the `/` slash-command completion popup.
 
 use std::collections::HashMap;
 

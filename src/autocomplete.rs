@@ -1,6 +1,6 @@
 //! Unified autocomplete coordinator combining `/` fuzzy slash commands, mid-prompt `/skill:`,
 //! `@` mentions (`@files`, `@m:`, `@chat:`, `@git:`, `@int:`, `@ssh:`, `@s:`),
-//! `#` prompt actions / `#<num>` refs, and `:emoji:` shortcodes (`P0-22`).
+//! `#` prompt actions / `#<num>` refs, and `:emoji:` shortcodes.
 
 mod emoji;
 mod mentions;

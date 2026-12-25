@@ -27,14 +27,27 @@ use crate::{
 
 /// Rows of the transcript, from top to bottom.
 enum Section {
-    /// Rows that change with the time.
-    Fresh(Vec<Line<'static>>),
+    /// Rows that change with the time, optionally belonging to a transcript entry.
+    Fresh {
+        entry_index: Option<usize>,
+        lines: Vec<Line<'static>>,
+    },
     /// The cached rows of the entry with this index.
     Cached(usize),
 }
 
+impl Section {
+    const fn entry_index(&self) -> Option<usize> {
+        match self {
+            Self::Fresh { entry_index, .. } => *entry_index,
+            Self::Cached(index) => Some(*index),
+        }
+    }
+}
+
 /// Lay out the transcript and take the `height` rows that are visible alongside their visible
-/// viewport-relative OSC 8 hyperlinks. `state` learns how far it can scroll.
+/// viewport-relative OSC 8 hyperlinks. `state` learns how far it can scroll and where each
+/// transcript entry begins.
 ///
 /// Only visible rows are copied, because the transcript of a long session has many thousand rows
 /// and this runs for every frame.
@@ -55,7 +68,7 @@ pub(super) fn render_visible_transcript(
     let sections = lay_out_sections(theme, state, width, cache);
     let rows_of = |section: &Section| -> usize {
         match section {
-            Section::Fresh(lines) => lines.len(),
+            Section::Fresh { lines, .. } => lines.len(),
             Section::Cached(index) => cache
                 .entries
                 .get(index)
@@ -63,15 +76,34 @@ pub(super) fn render_visible_transcript(
         }
     };
 
-    let total: usize = sections.iter().map(rows_of).sum();
+    let mut entry_starts: Vec<Option<usize>> = vec![None; state.transcript.len()];
+    let mut total = 0usize;
+    for section in &sections {
+        let count = rows_of(section);
+        if let Some(entry_idx) = section.entry_index() {
+            if let Some(slot) = entry_starts.get_mut(entry_idx) {
+                if slot.is_none() {
+                    *slot = Some(total);
+                }
+            }
+        }
+        total = total.saturating_add(count);
+    }
+    cache.entry_start_rows = entry_starts
+        .into_iter()
+        .map(|opt| opt.unwrap_or(total))
+        .collect();
+    cache.total_rows = total;
+    cache.last_viewport_height = height;
+
     let max_scroll = total.saturating_sub(height);
-    let offset = state.record_transcript_layout(max_scroll, has_same_rows);
+    let offset = state.record_transcript_layout(max_scroll, has_same_rows, &cache.entry_start_rows);
     let mut skip = max_scroll.saturating_sub(offset);
     let mut lines = Vec::with_capacity(height.min(total));
     let mut visible_links = Vec::new();
     for section in &sections {
         let (rows, section_links): (&[Line<'static>], &[EntryHyperlink]) = match section {
-            Section::Fresh(rows) => (rows.as_slice(), &[]),
+            Section::Fresh { lines: rows, .. } => (rows.as_slice(), &[]),
             Section::Cached(index) => cache
                 .entries
                 .get(index)
@@ -166,7 +198,10 @@ fn lay_out_sections(
         if !state.transcript.is_empty() {
             welcome.push(Line::from(""));
         }
-        sections.push(Section::Fresh(welcome));
+        sections.push(Section::Fresh {
+            entry_index: None,
+            lines: welcome,
+        });
     }
 
     let expanded = state.chrome.expanded;
@@ -203,7 +238,10 @@ fn lay_out_sections(
                     if !text.is_empty() {
                         pulse.push(Line::from(""));
                     }
-                    sections.push(Section::Fresh(pulse));
+                    sections.push(Section::Fresh {
+                        entry_index: Some(entry_index),
+                        lines: pulse,
+                    });
                 }
                 let show_hints = state.chrome.show_link_hints;
                 let fp = fingerprint_assistant(*turn_id, text, visible_thought, *completed);
@@ -247,7 +285,10 @@ fn lay_out_sections(
                     width,
                 );
                 card.push(Line::from(""));
-                sections.push(Section::Fresh(card));
+                sections.push(Section::Fresh {
+                    entry_index: Some(entry_index),
+                    lines: card,
+                });
                 continue;
             }
             TranscriptEntry::Tool(tool) => {

@@ -1,4 +1,4 @@
-//! Unified `@` mentions (`@files`, `@m:`, `@chat:`, `@git:`, `@int:`, `@ssh:`, `@s:`) (`P0-22`).
+//! Unified `@` mentions (`@files`, `@m:`, `@chat:`, `@git:`, `@int:`, `@ssh:`, `@s:`).
 //!
 //! **Security Note (`CS-54`)**: The `@s:` secrets scope holds ONLY opaque secret handle names
 //! and metadata descriptions — NEVER secret values!

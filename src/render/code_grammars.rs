@@ -1,6 +1,6 @@
 //! Grammar-based syntax tokenizers covering all 11 wave-1 languages (`Rust`, `TypeScript`,
 //! `JavaScript`, `Python`, `Go`, `Shell`, `JSON`, `TOML`, `YAML`, `SQL`, `Diff`) and mapping
-//! tokens onto all 7 `OmsTheme` syntax colors (`P0-26`).
+//! tokens onto all 7 `OmsTheme` syntax colors.
 
 use ratatui::style::Style;
 

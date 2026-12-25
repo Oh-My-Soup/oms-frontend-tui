@@ -20,6 +20,8 @@ pub(super) enum Question {
     /// The session picker or the settings. The `Enter` that opened the panel, or that answered the
     /// approval prompt in front of it, may still be held down.
     Panel(u64),
+    /// A non-security `HostUiRequest` dialog (`SelectOption`, `PromptInput`, `Notify`).
+    HostUiDialog(u64),
 }
 
 /// Knows since when the current question is on the screen.

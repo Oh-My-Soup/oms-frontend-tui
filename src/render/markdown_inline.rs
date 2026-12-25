@@ -1,5 +1,5 @@
 //! Rich inline Markdown parser (`code`, `**bold**`, `*italic*`, `~~strike~~`, `[link](url)`,
-//! inline `$math$`) and safe OSC 8 hyperlink codec (`P0-26`).
+//! inline `$math$`) and safe OSC 8 hyperlink codec.
 
 use std::io::{self, Write};
 
@@ -343,14 +343,22 @@ pub(super) fn parse_inline_markdown_with_links(
             }
         }
 
-        // 6. Inline LaTeX math `$...$` (not `$$`, non-empty, no leading/trailing space, not `$10` currency)
+        // 6. Inline LaTeX math `$...$` (not `$$`, non-empty, no leading/trailing space, not `$10`
+        //    currency, and never closing on a `$` immediately starting a shell variable like `$PATH`).
         if let Some(after) = rest
             .strip_prefix('$')
             .filter(|tail| !tail.starts_with('$') && !tail.starts_with(' '))
         {
             if let Some(end_rel) = after.find('$') {
                 let inner = after.get(..end_rel).unwrap_or("");
-                let looks_like_math = !inner.is_empty()
+                let followed_by_var_or_dollar = after
+                    .get(end_rel + 1..)
+                    .and_then(|tail| tail.chars().next())
+                    .is_some_and(|ch| {
+                        ch.is_ascii_alphanumeric() || ch == '_' || ch == '$' || ch == '{'
+                    });
+                let looks_like_math = !followed_by_var_or_dollar
+                    && !inner.is_empty()
                     && !inner.ends_with(' ')
                     && (inner.contains('\\')
                         || inner.contains('^')
@@ -473,5 +481,35 @@ mod tests {
         assert_eq!(second_links[0].id, "oms-link-e2-1");
         assert_ne!(first_links[0].id, second_links[0].id);
         assert!(second_links[0].osc8.contains("id=oms-link-e2-1;"));
+    }
+
+    #[test]
+    fn shell_variables_and_paths_render_verbatim_without_math_mangling() {
+        let theme = OmsTheme::dark();
+        let mut ctx = InlineLinkContext::new(false, 0);
+        for sample in [
+            "PATH=$HOME/bin:$PATH",
+            "$FOO_BAR/$BAZ",
+            "export PATH=$HOME/.cargo/bin:$HOME/.local/bin:$PATH",
+            "echo $1/$2 and $_A/$_B",
+            "echo ${HOME}/${USER}",
+            "cp $SRC_DIR/file $DST_DIR/file",
+        ] {
+            let spans = parse_inline_markdown_spans(&theme, sample, &mut ctx);
+            let joined: String = spans.iter().map(|span| span.content.as_ref()).collect();
+            assert_eq!(joined, sample, "shell variables must not be mangled");
+            assert!(
+                spans
+                    .iter()
+                    .all(|span| !span.style.add_modifier.contains(Modifier::ITALIC)),
+                "shell variables must not receive math italic style: {sample}"
+            );
+        }
+
+        // Real inline math after shell variables still renders properly.
+        let mixed =
+            parse_inline_markdown_spans(&theme, "PATH=$HOME/bin:$PATH and $\\alpha^2$", &mut ctx);
+        let joined: String = mixed.iter().map(|span| span.content.as_ref()).collect();
+        assert_eq!(joined, "PATH=$HOME/bin:$PATH and α²");
     }
 }

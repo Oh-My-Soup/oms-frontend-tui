@@ -1,4 +1,4 @@
-//! Keyboard dispatch for all interactive overlays (`P0-21`, `P0-24`, `P0-25`).
+//! Keyboard dispatch for all interactive overlays.
 //!
 //! **Security Note (`R16`)**: This module is ONLY invoked after `approval_modal` has been checked
 //! as `None`. An approval prompt always takes strict priority over every overlay.
@@ -112,6 +112,17 @@ pub(super) fn effect_on_overlay(state: &TuiAppState, key: KeyEvent) -> PanelEffe
     if matches!(overlay, Overlay::PtyConsole(_)) {
         return PanelEffect::Harmless;
     }
+    if let Overlay::Sessions(picker) = overlay {
+        if picker.pending_delete().is_some() {
+            let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+            let alt = key.modifiers.contains(KeyModifiers::ALT);
+            return match key.code {
+                KeyCode::Char('y' | 'Y') if !ctrl && !alt => PanelEffect::Act,
+                KeyCode::Enter if key.modifiers.is_empty() => PanelEffect::Act,
+                _ => PanelEffect::Harmless,
+            };
+        }
+    }
     let meaning = panel_key(overlay, key);
     match meaning {
         Some(PanelKey::Accept | PanelKey::ChangeValue(_) | PanelKey::DeleteAction) => {
@@ -151,6 +162,11 @@ pub(super) fn dispatch_overlay_key(
     if let Some(Overlay::Tree(tree)) = state.overlay() {
         if tree.editing_label().is_some() {
             return Some(dispatch_tree_label_key(state, key));
+        }
+    }
+    if let Some(Overlay::Sessions(picker)) = state.overlay() {
+        if picker.pending_delete().is_some() {
+            return Some(dispatch_session_delete_confirm_key(state, key));
         }
     }
 
@@ -381,11 +397,29 @@ fn handle_pin_or_role_action(state: &mut TuiAppState) -> KeyDispatchOutcome {
     KeyDispatchOutcome::None
 }
 
+fn dispatch_session_delete_confirm_key(
+    state: &mut TuiAppState,
+    key: KeyEvent,
+) -> KeyDispatchOutcome {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    let confirmed = (matches!(key.code, KeyCode::Char('y' | 'Y')) && !ctrl && !alt)
+        || (key.code == KeyCode::Enter && key.modifiers.is_empty());
+    if confirmed {
+        if let Some(Overlay::Sessions(picker)) = state.overlay_mut() {
+            if let Some(session_id) = picker.confirm_pending_delete() {
+                return KeyDispatchOutcome::Action(TuiAction::DeleteSession { session_id });
+            }
+        }
+    } else if let Some(Overlay::Sessions(picker)) = state.overlay_mut() {
+        picker.cancel_pending_delete();
+    }
+    KeyDispatchOutcome::None
+}
+
 fn handle_delete_action(state: &mut TuiAppState) -> KeyDispatchOutcome {
     if let Some(Overlay::Sessions(picker)) = state.overlay_mut() {
-        if let Some(session_id) = picker.delete_selected() {
-            return KeyDispatchOutcome::Action(TuiAction::DeleteSession { session_id });
-        }
+        let _ = picker.request_delete_selected();
     }
     KeyDispatchOutcome::None
 }
@@ -498,9 +532,7 @@ fn accept(state: &mut TuiAppState) -> KeyDispatchOutcome {
             let hit_index = search.selected().map(|hit| hit.entry_index);
             state.close_overlay();
             if let Some(idx) = hit_index {
-                let from_end = state.transcript.len().saturating_sub(idx.saturating_add(1));
-                state.scroll_offset = from_end.saturating_mul(3);
-                state.clamp_scroll_to_last_layout();
+                state.scroll_to_transcript_entry(idx);
             }
             KeyDispatchOutcome::None
         }

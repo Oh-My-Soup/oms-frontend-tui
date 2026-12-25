@@ -1,12 +1,99 @@
-//! External `$VISUAL` / `$EDITOR` draft invocation with bounded file reads and RAII cleanup (`P0-21`).
+//! External `$VISUAL` / `$EDITOR` draft invocation with bounded file reads, signal shielding,
+//! and RAII cleanup.
 
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read as _, Write as _},
     path::{Path, PathBuf},
     process::Command,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
 };
+
+/// RAII guard marking an external editor invocation active in a shared [`AtomicBool`].
+///
+/// Sets the flag to `true` before leaving raw mode and unconditionally resets it to `false`
+/// when dropped after raw mode is restored (or on error / unwind).
+pub(super) struct ExternalEditorActiveGuard {
+    flag: Arc<AtomicBool>,
+}
+
+impl ExternalEditorActiveGuard {
+    pub(super) fn enter(flag: &Arc<AtomicBool>) -> Self {
+        flag.store(true, Ordering::SeqCst);
+        Self {
+            flag: Arc::clone(flag),
+        }
+    }
+}
+
+impl Drop for ExternalEditorActiveGuard {
+    fn drop(&mut self) {
+        self.flag.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Signal shield catching `SIGINT` (`Ctrl+C`) and `SIGQUIT` (`Ctrl+\`) on Unix while a foreground
+/// external editor shares the controlling terminal's process group so editor interrupts never
+/// terminate the parent TUI process.
+#[cfg(unix)]
+pub(super) struct EditorSignalShield {
+    sigint: tokio::signal::unix::Signal,
+    sigquit: tokio::signal::unix::Signal,
+}
+
+#[cfg(not(unix))]
+pub(super) struct EditorSignalShield;
+
+impl EditorSignalShield {
+    #[cfg(unix)]
+    pub(super) fn arm() -> io::Result<Self> {
+        use tokio::signal::unix::{SignalKind, signal};
+
+        let sigint = signal(SignalKind::interrupt())?;
+        let sigquit = signal(SignalKind::quit())?;
+        Ok(Self { sigint, sigquit })
+    }
+
+    #[cfg(not(unix))]
+    pub(super) fn arm() -> io::Result<Self> {
+        Ok(Self)
+    }
+}
+
+/// Run the external editor on a blocking thread while draining `SIGINT` / `SIGQUIT` on Unix so
+/// `Ctrl+C` or `Ctrl+\` inside the editor never terminates the parent TUI process.
+#[cfg(unix)]
+pub(super) async fn run_external_editor_with_shield(
+    editor_cmd: String,
+    draft: String,
+    shield: &mut EditorSignalShield,
+) -> io::Result<String> {
+    let mut task =
+        tokio::task::spawn_blocking(move || run_external_editor_blocking(&editor_cmd, &draft));
+    let joined = loop {
+        tokio::select! {
+            res = &mut task => break res,
+            _ = shield.sigint.recv() => {}
+            _ = shield.sigquit.recv() => {}
+        }
+    };
+    joined.map_err(|err| io::Error::other(format!("external editor task failed: {err}")))?
+}
+
+/// Run the external editor on a blocking thread (non-Unix platforms).
+#[cfg(not(unix))]
+pub(super) async fn run_external_editor_with_shield(
+    editor_cmd: String,
+    draft: String,
+    _shield: &mut EditorSignalShield,
+) -> io::Result<String> {
+    tokio::task::spawn_blocking(move || run_external_editor_blocking(&editor_cmd, &draft))
+        .await
+        .map_err(|err| io::Error::other(format!("external editor task failed: {err}")))?
+}
 
 /// Maximum UTF-8 bytes read back from an external editor temp file (`CS-37`).
 pub(super) const MAX_EXTERNAL_EDIT_BYTES: usize = 1024 * 1024;
@@ -421,5 +508,20 @@ mod tests {
         )
         .expect("double-quoted POSIX editor round-trip");
         assert_eq!(double_quoted, "updated\n");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn external_editor_signal_shield_survives_sigint_and_sigquit_from_editor() {
+        let mut shield = EditorSignalShield::arm().expect("arm Unix signal shield");
+        let edited = run_external_editor_with_shield(
+            "/bin/sh -c 'kill -INT $PPID; kill -QUIT $PPID; printf \"survived\\n\" > \"$1\"' _"
+                .to_owned(),
+            "initial draft".to_owned(),
+            &mut shield,
+        )
+        .await
+        .expect("parent process must survive SIGINT and SIGQUIT sent while editor runs");
+        assert_eq!(edited, "survived\n");
     }
 }

@@ -1,4 +1,4 @@
-//! Interactive panels and overlays displayed above the composer (`P0-21`, `P0-24`, `P0-25`).
+//! Interactive panels and overlays displayed above the composer.
 //!
 //! **Security Note (`R16`)**: only the keyboard and the host at startup open a panel. Updates of the
 //! runtime can fill one that is open, but no update opens one. An approval prompt ALWAYS comes

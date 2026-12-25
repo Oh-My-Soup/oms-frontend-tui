@@ -1,4 +1,4 @@
-//! Translation of physical keys into state changes and requests (`P0-21`, `P0-23`).
+//! Translation of physical keys into state changes and requests.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use oms_contracts::{ExecutionContextScope, RunId};
@@ -209,7 +209,7 @@ pub(super) fn dispatch_terminal_key_inner(
         }
     }
 
-    // 5. Global view, effort, hub, redraw, retry & scrolling shortcuts (`P0-21`)
+    // 5. Global view, effort, hub, redraw, retry & scrolling shortcuts
     if let Some(outcome) = dispatch_global_shortcut(state, key, delegate_runtime_slash) {
         return outcome;
     }
@@ -228,11 +228,7 @@ pub(super) fn dispatch_terminal_key_inner(
 }
 
 fn handle_ctrl_c(state: &mut TuiAppState) -> KeyDispatchOutcome {
-    // While an approval modal is open, `Ctrl+C` exits immediately without altering the draft.
-    if state.approval_modal.is_some() {
-        return KeyDispatchOutcome::Quit;
-    }
-    // First `Ctrl+C` with a non-empty draft clears the draft instead of exiting (`P0-21`).
+    // First `Ctrl+C` with a non-empty draft clears the draft instead of exiting.
     if !state.composer.is_empty() {
         state.composer.clear();
         state.mention_scope_lock = None;
@@ -653,6 +649,24 @@ pub(super) fn apply_submitted_text(
     raw: String,
     delegate_runtime_slash: bool,
 ) -> KeyDispatchOutcome {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return KeyDispatchOutcome::None;
+    }
+
+    // Without a connected worker channel (e.g. `oms tui`), inline shell/eval/queue/continue
+    // prefixes (`!`, `$`, `->`, `.`) have no worker handler and must be sent as ordinary prompts
+    // instead of being dropped.
+    if !delegate_runtime_slash {
+        if trimmed.starts_with('/') {
+            state.slash_frecency.record_usage(trimmed);
+            return execute_local_slash_or_prompt(state, raw);
+        }
+        state.push_user_message(&raw);
+        state.scroll_offset = 0;
+        return KeyDispatchOutcome::PromptSubmit(raw);
+    }
+
     match parse_composer_submission(&raw) {
         ComposerSubmission::Empty => KeyDispatchOutcome::None,
         ComposerSubmission::InlineShell {
@@ -685,19 +699,17 @@ pub(super) fn apply_submitted_text(
         }
         ComposerSubmission::SlashCommand(trimmed) => {
             state.slash_frecency.record_usage(&trimmed);
-            if delegate_runtime_slash && TuiAppState::is_runtime_handled_slash_command(&trimmed) {
+            if TuiAppState::is_runtime_handled_slash_command(&trimmed) {
                 return delegate_command(state, &trimmed);
             }
             match state.execute_slash_command(&raw) {
                 SlashCommandEffect::Quit => KeyDispatchOutcome::Quit,
                 SlashCommandEffect::Copy(text) => KeyDispatchOutcome::Copy(text),
-                SlashCommandEffect::SettingChanged { key, value } if delegate_runtime_slash => {
+                SlashCommandEffect::SettingChanged { key, value } => {
                     let change = state.new_setting_change(key, &value);
                     KeyDispatchOutcome::ChangeSetting { key, change }
                 }
-                SlashCommandEffect::Handled | SlashCommandEffect::SettingChanged { .. } => {
-                    KeyDispatchOutcome::None
-                }
+                SlashCommandEffect::Handled => KeyDispatchOutcome::None,
                 SlashCommandEffect::NotASlashCommand => {
                     state.push_user_message(&raw);
                     state.scroll_offset = 0;
@@ -709,6 +721,21 @@ pub(super) fn apply_submitted_text(
             state.push_user_message(&text);
             state.scroll_offset = 0;
             KeyDispatchOutcome::PromptSubmit(text)
+        }
+    }
+}
+
+fn execute_local_slash_or_prompt(state: &mut TuiAppState, raw: String) -> KeyDispatchOutcome {
+    match state.execute_slash_command(&raw) {
+        SlashCommandEffect::Quit => KeyDispatchOutcome::Quit,
+        SlashCommandEffect::Copy(text) => KeyDispatchOutcome::Copy(text),
+        SlashCommandEffect::Handled | SlashCommandEffect::SettingChanged { .. } => {
+            KeyDispatchOutcome::None
+        }
+        SlashCommandEffect::NotASlashCommand => {
+            state.push_user_message(&raw);
+            state.scroll_offset = 0;
+            KeyDispatchOutcome::PromptSubmit(raw)
         }
     }
 }

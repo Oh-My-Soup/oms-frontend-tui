@@ -1,4 +1,4 @@
-//! Pasted-secret detection and redaction (`P0-24`, RFC-0002 `CS-54`, `CS-56`).
+//! Pasted-secret detection and redaction (RFC-0002 `CS-54`, `CS-56`).
 //!
 //! Secret payloads are NEVER exposed in `Debug` or `Display` representations.
 

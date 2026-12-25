@@ -7,6 +7,7 @@ use ratatui::layout::Rect;
 
 use super::{
     answer_guard::Question,
+    host_ui_keys::{HostUiKeyKind, classify_host_ui_key},
     keys::{ends_session, is_navigation, prompt_key},
     messages::TerminalInputEvent,
     overlay_keys::{PanelEffect, effect_on_overlay},
@@ -14,12 +15,14 @@ use super::{
 };
 
 impl InteractiveTuiSession {
-    /// What a key would answer now. An approval prompt comes before a panel.
+    /// What a key would answer now. An approval prompt comes before a panel, which comes before a
+    /// non-security `HostUiRequest` dialog.
     pub(super) fn open_question(&self) -> Option<Question> {
         self.state
             .open_approval_prompt()
             .map(Question::Approval)
             .or_else(|| self.state.open_overlay_number().map(Question::Panel))
+            .or_else(|| self.state.open_host_ui_dialog().map(Question::HostUiDialog))
     }
 
     /// A frame was drawn onto `area` at `now`. Nobody can see a question on an empty one.
@@ -60,6 +63,9 @@ impl InteractiveTuiSession {
         if let Some(prompt @ Question::Approval(_)) = question {
             return self.is_early_for_prompt(prompt, event, now);
         }
+        if let Some(dialog @ Question::HostUiDialog(_)) = question {
+            return self.is_early_for_host_ui(dialog, event, now);
+        }
         let (key, is_typed) = match event {
             TerminalInputEvent::Key(key) | TerminalInputEvent::BurstKey(key) => (*key, true),
             TerminalInputEvent::PastedKey(key) => (*key, false),
@@ -90,6 +96,56 @@ impl InteractiveTuiSession {
                 key.code == KeyCode::Esc
                     && self.state.run_cancelled_by_esc().is_some()
                     && (key.kind == KeyEventKind::Repeat || !self.answer_guard.accepts_esc(now))
+            }
+        }
+    }
+
+    /// Whether `event` must not reach the open `HostUiRequest` dialog. Pasted keys, burst keys,
+    /// and unrelated typing restart the settle window just like an approval prompt so a
+    /// late-arriving dialog never steals the user's `Enter`.
+    fn is_early_for_host_ui(
+        &mut self,
+        dialog: Question,
+        event: &TerminalInputEvent,
+        now: Instant,
+    ) -> bool {
+        let key = match event {
+            TerminalInputEvent::Resize(_, _) | TerminalInputEvent::Mouse(_) => return false,
+            TerminalInputEvent::Key(key)
+                if key.kind == KeyEventKind::Release || ends_session(*key) =>
+            {
+                return false;
+            }
+            TerminalInputEvent::Key(key) => *key,
+            TerminalInputEvent::PastedKey(_) | TerminalInputEvent::BurstKey(_) => {
+                self.answer_guard.restart(dialog, now);
+                return true;
+            }
+            TerminalInputEvent::Paste(_) => {
+                self.answer_guard.restart(dialog, now);
+                return false;
+            }
+        };
+        let Some(request) = self.state.dock.pending_host_ui.as_ref() else {
+            return false;
+        };
+        match classify_host_ui_key(request, key) {
+            HostUiKeyKind::ToggleHide => false,
+            HostUiKeyKind::Navigate => {
+                let _ = self.answer_guard.accepts_key(dialog, now);
+                false
+            }
+            HostUiKeyKind::Input => !self.answer_guard.accepts_key(dialog, now),
+            HostUiKeyKind::Answer => {
+                if key.kind == KeyEventKind::Repeat {
+                    self.answer_guard.restart(dialog, now);
+                    return true;
+                }
+                !self.answer_guard.accepts_key(dialog, now)
+            }
+            HostUiKeyKind::Other => {
+                self.answer_guard.restart(dialog, now);
+                true
             }
         }
     }

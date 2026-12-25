@@ -1,4 +1,4 @@
-//! `AtomDocument`: inline atomic chips for collapsed pastes, mentions, and attachments (`P0-24`).
+//! `AtomDocument`: inline atomic chips for collapsed pastes, mentions, and attachments.
 
 use super::attachments::ComposerAttachment;
 
@@ -53,6 +53,101 @@ impl PositionedAtom {
             .len()
             .saturating_add(self.kind.approx_bytes())
             .saturating_add(32)
+    }
+
+    fn shifted(&self, delta: isize) -> Self {
+        let mut cloned = self.clone();
+        cloned.byte_start = cloned.byte_start.saturating_add_signed(delta);
+        cloned.byte_end = cloned.byte_end.saturating_add_signed(delta);
+        cloned
+    }
+}
+
+/// Extracted or insertable slice of an [`AtomDocument`] carrying both display text and any
+/// atomic chips positioned relative to `0..text.len()`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct AtomFragment {
+    pub(crate) text: String,
+    pub(crate) atoms: Vec<PositionedAtom>,
+}
+
+impl AtomFragment {
+    pub(crate) fn plain(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            atoms: Vec::new(),
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.text.is_empty() && self.atoms.is_empty()
+    }
+
+    pub(crate) fn approx_bytes(&self) -> usize {
+        self.text.len().saturating_add(
+            self.atoms
+                .iter()
+                .map(PositionedAtom::approx_bytes)
+                .fold(0usize, usize::saturating_add),
+        )
+    }
+
+    /// Concatenate `self` followed by `other`, shifting `other`'s atom spans by `self.text.len()`.
+    pub(crate) fn concat(&self, other: &Self) -> Self {
+        let offset = self.text.len();
+        let mut text = String::with_capacity(offset.saturating_add(other.text.len()));
+        text.push_str(&self.text);
+        text.push_str(&other.text);
+        let mut atoms = Vec::with_capacity(self.atoms.len().saturating_add(other.atoms.len()));
+        atoms.extend(self.atoms.iter().cloned());
+        for atom in &other.atoms {
+            let mut shifted = atom.clone();
+            shifted.byte_start = shifted.byte_start.saturating_add(offset);
+            shifted.byte_end = shifted.byte_end.saturating_add(offset);
+            atoms.push(shifted);
+        }
+        Self { text, atoms }
+    }
+
+    /// Clip this fragment so display text fits within `max_text_bytes` and total payload bytes fit
+    /// within `max_total_bytes` without slicing through UTF-8 scalars or atomic chips.
+    pub(crate) fn clipped(&self, max_text_bytes: usize, max_total_bytes: usize) -> Self {
+        let mut end = self.text.len().min(max_text_bytes);
+        while end > 0 && !self.text.is_char_boundary(end) {
+            end -= 1;
+        }
+        // Never slice through the interior of an atomic chip label.
+        for atom in &self.atoms {
+            if atom.byte_start < end && atom.byte_end > end {
+                end = atom.byte_start;
+                break;
+            }
+        }
+        let clipped_text = self.text.get(..end).unwrap_or("").to_owned();
+        let mut kept_atoms = Vec::new();
+        let mut used_bytes = clipped_text.len();
+        for atom in &self.atoms {
+            if atom.byte_end > clipped_text.len() {
+                break;
+            }
+            let atom_bytes = atom.approx_bytes();
+            if used_bytes.saturating_add(atom_bytes) > max_total_bytes {
+                // Stop before a chip that would overflow the byte cap; trim trailing label so we
+                // never turn a paste chip silently into plain label text.
+                let trim_to = atom.byte_start.min(clipped_text.len());
+                let trimmed_text = clipped_text.get(..trim_to).unwrap_or("").to_owned();
+                return Self {
+                    text: trimmed_text,
+                    atoms: kept_atoms,
+                };
+            }
+            used_bytes = used_bytes.saturating_add(atom_bytes);
+            kept_atoms.push(atom.clone());
+        }
+        Self {
+            text: clipped_text,
+            atoms: kept_atoms,
+        }
     }
 }
 
@@ -266,20 +361,38 @@ impl AtomDocument {
         to: usize,
         insert: &str,
     ) -> (usize, usize, String) {
+        let (start, end, removed) = self.replace_range_extract_fragment(from, to, insert);
+        (start, end, removed.text)
+    }
+
+    /// Replace range `[from..to]` (snapping outward over intersected atoms) with plain text `insert`,
+    /// returning `(snapped_start, new_cursor_end, removed_fragment)` with all removed atoms preserved
+    /// relative to `0..removed_fragment.text.len()`.
+    pub(crate) fn replace_range_extract_fragment(
+        &mut self,
+        from: usize,
+        to: usize,
+        insert: &str,
+    ) -> (usize, usize, AtomFragment) {
         let (start, end) = if from == to {
             let safe = self.clamp_cursor(from, from);
             (safe, safe)
         } else {
             self.snap_range(from, to)
         };
-        let removed = self.text.get(start..end).unwrap_or("").to_owned();
-        self.text.replace_range(start..end, insert);
+        let removed_text = self.text.get(start..end).unwrap_or("").to_owned();
+        let neg_start = isize::try_from(start)
+            .ok()
+            .and_then(isize::checked_neg)
+            .unwrap_or(0);
+        let mut removed_atoms = Vec::new();
+        let mut kept_atoms = Vec::with_capacity(self.atoms.len());
         let removed_len = end.saturating_sub(start);
         let inserted_len = insert.len();
-        self.atoms
-            .retain(|atom| atom.byte_end <= start || atom.byte_start >= end);
-        for atom in &mut self.atoms {
-            if atom.byte_start >= end {
+        for mut atom in self.atoms.drain(..) {
+            if atom.byte_end <= start {
+                kept_atoms.push(atom);
+            } else if atom.byte_start >= end {
                 atom.byte_start = atom
                     .byte_start
                     .saturating_sub(removed_len)
@@ -288,9 +401,119 @@ impl AtomDocument {
                     .byte_end
                     .saturating_sub(removed_len)
                     .saturating_add(inserted_len);
+                kept_atoms.push(atom);
+            } else {
+                removed_atoms.push(atom.shifted(neg_start));
             }
         }
-        (start, start.saturating_add(inserted_len), removed)
+        self.text.replace_range(start..end, insert);
+        self.atoms = kept_atoms;
+        (
+            start,
+            start.saturating_add(inserted_len),
+            AtomFragment {
+                text: removed_text,
+                atoms: removed_atoms,
+            },
+        )
+    }
+
+    /// Replace range `[from..to]` (snapping outward over intersected atoms) with `fragment`,
+    /// restoring its inline atomic chips with fresh IDs while enforcing [`MAX_ATOMS_PER_DOCUMENT`].
+    ///
+    /// Returns `(snapped_start, new_cursor_end)`.
+    pub(crate) fn replace_range_with_fragment(
+        &mut self,
+        from: usize,
+        to: usize,
+        fragment: &AtomFragment,
+    ) -> (usize, usize) {
+        let (start, end) = if from == to {
+            let safe = self.clamp_cursor(from, from);
+            (safe, safe)
+        } else {
+            self.snap_range(from, to)
+        };
+        let remaining_existing = self
+            .atoms
+            .iter()
+            .filter(|atom| atom.byte_end <= start || atom.byte_start >= end)
+            .count();
+        let mut atom_budget = MAX_ATOMS_PER_DOCUMENT.saturating_sub(remaining_existing);
+
+        // Build the concrete inserted text & positioned atoms relative to `start`. Any paste atom
+        // that would exceed `MAX_ATOMS_PER_DOCUMENT` expands to its full content so data is never lost.
+        let mut inserted_text = String::with_capacity(fragment.text.len());
+        let mut inserted_atoms = Vec::with_capacity(fragment.atoms.len().min(atom_budget));
+        let mut frag_cursor = 0usize;
+        for atom in &fragment.atoms {
+            if atom.byte_start < frag_cursor || atom.byte_end > fragment.text.len() {
+                continue;
+            }
+            if let Some(before) = fragment.text.get(frag_cursor..atom.byte_start) {
+                inserted_text.push_str(before);
+            }
+            if atom_budget > 0 {
+                atom_budget -= 1;
+                self.next_atom_id = self.next_atom_id.saturating_add(1);
+                let chip_start = start.saturating_add(inserted_text.len());
+                let chip_text = fragment
+                    .text
+                    .get(atom.byte_start..atom.byte_end)
+                    .unwrap_or(atom.label.as_str());
+                inserted_text.push_str(chip_text);
+                let chip_end = start.saturating_add(inserted_text.len());
+                inserted_atoms.push(PositionedAtom {
+                    id: self.next_atom_id,
+                    byte_start: chip_start,
+                    byte_end: chip_end,
+                    label: atom.label.clone(),
+                    kind: atom.kind.clone(),
+                });
+            } else {
+                match &atom.kind {
+                    AtomKind::Paste { content, .. } => inserted_text.push_str(content),
+                    AtomKind::Mention { .. } | AtomKind::Attachment(_) => {
+                        inserted_text.push_str(&atom.label);
+                    }
+                }
+            }
+            frag_cursor = atom.byte_end;
+        }
+        if let Some(tail) = fragment.text.get(frag_cursor..) {
+            inserted_text.push_str(tail);
+        }
+
+        let removed_len = end.saturating_sub(start);
+        let inserted_len = inserted_text.len();
+        self.text.replace_range(start..end, &inserted_text);
+
+        let mut next_atoms =
+            Vec::with_capacity(remaining_existing.saturating_add(inserted_atoms.len()));
+        let mut inserted_slot = Some(inserted_atoms);
+        for mut atom in self.atoms.drain(..) {
+            if atom.byte_end <= start {
+                next_atoms.push(atom);
+            } else if atom.byte_start >= end {
+                if let Some(new_chips) = inserted_slot.take() {
+                    next_atoms.extend(new_chips);
+                }
+                atom.byte_start = atom
+                    .byte_start
+                    .saturating_sub(removed_len)
+                    .saturating_add(inserted_len);
+                atom.byte_end = atom
+                    .byte_end
+                    .saturating_sub(removed_len)
+                    .saturating_add(inserted_len);
+                next_atoms.push(atom);
+            }
+        }
+        if let Some(new_chips) = inserted_slot.take() {
+            next_atoms.extend(new_chips);
+        }
+        self.atoms = next_atoms;
+        (start, start.saturating_add(inserted_len))
     }
 
     /// Replace the entire document with plain text, clearing all atoms.

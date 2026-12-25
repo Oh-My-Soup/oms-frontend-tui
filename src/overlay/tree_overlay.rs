@@ -1,5 +1,5 @@
 //! Interactive `/tree` overlay: conversation branch/entry navigation, 6 filter modes,
-//! entry jump, and inline label action (`P0-25`).
+//! entry jump, and inline label action.
 
 use oms_contracts::BranchId;
 
@@ -138,8 +138,8 @@ pub struct TreeOverlay {
     mode: TreeFilter,
     filter: FilterInput,
     selected: usize,
-    /// Inline label draft when the operator pressed `Ctrl+L` to label the selected node.
-    editing_label: Option<String>,
+    /// `(target_entry_id, draft_label)` when the operator pressed `Ctrl+L` to label a node.
+    editing_label: Option<(u64, String)>,
 }
 
 impl TreeOverlay {
@@ -163,15 +163,23 @@ impl TreeOverlay {
         overlay
     }
 
-    /// Replace tree nodes (e.g. from host update) while preserving current filter mode.
+    /// Replace tree nodes (e.g. from host update) while preserving filter mode and selection by
+    /// `entry_id`.
     pub fn set_nodes(&mut self, nodes: Vec<TreeNodeEntry>) {
+        let prev_id = self.selected().map(|node| node.entry_id);
         self.nodes = nodes
             .into_iter()
             .take(MAX_TREE_OVERLAY_NODES)
             .map(TreeNodeEntry::sanitized)
             .collect();
-        let len = self.visible().len();
-        self.selected = self.selected.min(len.saturating_sub(1));
+        let visible = self.visible();
+        self.selected = match prev_id {
+            Some(id) => visible
+                .iter()
+                .position(|node| node.entry_id == id)
+                .unwrap_or_else(|| self.selected.min(visible.len().saturating_sub(1))),
+            None => visible.iter().position(|node| node.is_current).unwrap_or(0),
+        };
     }
 
     pub const fn mode(&self) -> TreeFilter {
@@ -200,21 +208,27 @@ impl TreeOverlay {
     }
 
     pub fn editing_label(&self) -> Option<&str> {
-        self.editing_label.as_deref()
+        self.editing_label.as_ref().map(|(_, text)| text.as_str())
     }
 
-    /// Begin editing the label on the currently selected node (`Ctrl+L`).
+    /// Entry ID targeted by an active inline label edit, if any.
+    pub fn editing_label_entry_id(&self) -> Option<u64> {
+        self.editing_label.as_ref().map(|(entry_id, _)| *entry_id)
+    }
+
+    /// Begin editing the label on the currently selected node (`Ctrl+L`), binding the edit to its
+    /// `entry_id` so subsequent node refreshes cannot redirect the label to another entry.
     pub fn start_label_edit(&mut self) -> bool {
         let Some(node) = self.selected() else {
             return false;
         };
-        self.editing_label = Some(node.label.clone().unwrap_or_default());
+        self.editing_label = Some((node.entry_id, node.label.clone().unwrap_or_default()));
         true
     }
 
     /// Append a character to the inline label editor.
     pub fn push_label_char(&mut self, ch: char) {
-        if let Some(buf) = &mut self.editing_label {
+        if let Some((_, buf)) = &mut self.editing_label {
             if !ch.is_control() && buf.len() < 80 {
                 buf.push(ch);
             }
@@ -223,7 +237,7 @@ impl TreeOverlay {
 
     /// Remove the last character from the inline label editor.
     pub fn backspace_label(&mut self) {
-        if let Some(buf) = &mut self.editing_label {
+        if let Some((_, buf)) = &mut self.editing_label {
             buf.pop();
         }
     }
@@ -233,14 +247,15 @@ impl TreeOverlay {
         self.editing_label = None;
     }
 
-    /// Commit the edited label to the selected node, returning `(entry_id, clean_label)`.
+    /// Commit the edited label to the captured target entry, returning `(entry_id, clean_label)`.
     pub fn commit_label_edit(&mut self) -> Option<(u64, String)> {
-        let raw = self.editing_label.take()?;
+        let (entry_id, raw) = self.editing_label.take()?;
         let clean = sanitize_single_line(&raw);
-        let entry_id = self.selected()?.entry_id;
-        if let Some(node) = self.nodes.iter_mut().find(|node| node.entry_id == entry_id) {
-            node.label = (!clean.is_empty()).then_some(clean.clone());
-        }
+        let node = self
+            .nodes
+            .iter_mut()
+            .find(|node| node.entry_id == entry_id)?;
+        node.label = (!clean.is_empty()).then_some(clean.clone());
         Some((entry_id, clean))
     }
 

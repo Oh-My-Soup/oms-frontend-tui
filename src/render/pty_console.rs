@@ -1,4 +1,4 @@
-//! Renderers for the interactive PTY console overlay (`P0-25`) and the pasted-secret guard prompt (`P0-24`).
+//! Renderers for the interactive PTY console overlay and the pasted-secret guard prompt.
 
 use ratatui::{
     style::{Modifier, Style},

@@ -1,4 +1,4 @@
-//! ASCII / Unicode box-and-arrow fallback renderer for ` ```mermaid ` diagram fences (`P0-26`).
+//! ASCII / Unicode box-and-arrow fallback renderer for ` ```mermaid ` diagram fences.
 
 use std::collections::BTreeMap;
 

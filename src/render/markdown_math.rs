@@ -1,4 +1,4 @@
-//! LaTeX inline (`$...$`) and block (`$$...$$`) math formatting into clean Unicode typography (`P0-26`).
+//! LaTeX inline (`$...$`) and block (`$$...$$`) math formatting into clean Unicode typography.
 
 use ratatui::{
     style::{Modifier, Style},

@@ -55,8 +55,11 @@ impl TuiAppState {
         self.tool_index.clear();
         self.scroll_offset = 0;
         self.scroll_bounds.record(0);
+        self.scroll_bounds.clear_jump();
         if let Ok(mut cache) = self.render_cache.inner.lock() {
             cache.entries.clear();
+            cache.entry_start_rows.clear();
+            cache.total_rows = 0;
         }
     }
 

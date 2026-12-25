@@ -15,7 +15,7 @@ use crossterm::{
 use super::panic_report;
 
 /// RAII terminal mode guard entering raw mode, alternate screen, bracketed paste, optional
-/// mouse capture (`P0-26`), and best-effort Kitty keyboard enhancement on creation, and
+/// mouse capture, and best-effort Kitty keyboard enhancement on creation, and
 /// unconditionally restoring everything on `restore()` or `Drop` (including panics).
 pub struct TerminalGuard {
     active: bool,

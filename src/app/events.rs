@@ -8,7 +8,7 @@ use super::{
         MAX_TOOL_NAME_BYTES, OutcomeLimits, apply_tool_outcome, push_tool_progress, shown_text,
     },
 };
-use crate::tsp::sanitize_terminal_text;
+use crate::{overlay::request_id_of, tsp::sanitize_terminal_text};
 
 /// Code of the `TurnFailed` event for a turn that the user cancelled.
 const CANCELLED_TURN_CODE: &str = "CANCELLED";
@@ -262,8 +262,16 @@ impl TuiAppState {
                 });
             }
             EngineEvent::HostUiRequested(req) => {
+                let is_new = self
+                    .dock
+                    .pending_host_ui
+                    .as_ref()
+                    .is_none_or(|prev| request_id_of(prev) != request_id_of(req));
                 self.host_ui_dialog.sync_with_request(req);
                 self.dock.pending_host_ui = Some(req.clone());
+                if is_new {
+                    self.host_ui_dialogs = self.host_ui_dialogs.saturating_add(1);
+                }
                 "Host UI Request".clone_into(&mut self.dock.status_label);
             }
             EngineEvent::Warning { code, message } => {

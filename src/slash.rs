@@ -132,7 +132,7 @@ pub(crate) fn slash_popup_entries(text: &str) -> Vec<PopupEntry> {
 }
 
 /// Popup entries for the draft `text` with dynamic state badges, frecency ranking,
-/// fuzzy subsequence + description matching, and dynamic `/model` / path completions (`P0-22`).
+/// fuzzy subsequence + description matching, and dynamic `/model` / path completions.
 pub fn slash_popup_entries_with_context(
     text: &str,
     badge_ctx: &SlashBadgeContext,

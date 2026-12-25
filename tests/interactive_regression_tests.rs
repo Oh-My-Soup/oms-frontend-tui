@@ -1,4 +1,4 @@
-//! Regression tests remediating independent Wave 1A verifier findings across `P0-21..P0-26` & `R16`.
+//! Behavior-named regression tests for interactive TUI state, rendering, overlays, and `R16` isolation.
 
 #![forbid(unsafe_code)]
 
@@ -13,16 +13,18 @@ use std::{
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use oms_contracts::{
-    EngineEvent, HostUiRequest, HostUiResponse, ProviderFinishReason, RunId, SessionId, TurnId,
+    BranchId, EngineEvent, HostUiRequest, HostUiResponse, ProviderFinishReason, RunId, SessionId,
+    TurnId,
 };
 use oms_frontend_tui::{
-    AtomDocument, AtomKind, CompletionPopupKind, ComposerEditor, FrameLayoutMetrics,
-    InteractiveRuntimeUpdate, InteractiveTuiSession, KeyDispatchOutcome, MAX_ATOMS_PER_DOCUMENT,
-    MentionCandidate, MentionScopeId, ModelPickerEntry, MouseDispatchOutcome, NoticeLevel, Overlay,
-    TerminalInputEvent, ThinkingEffort, TranscriptEntry, TrustedTuiApprovalChannel, TuiAction,
-    TuiAppState, UiChromeConfig, UntrustedFrontendUiHandle, WorkerRequest, buffer_to_string,
-    dispatch_terminal_key, format_latex_math, render_oh_my_soup_frame_with_metrics,
-    write_osc8_hyperlinks,
+    AtomDocument, AtomKind, CompletionPopupKind, ComposerAttachment, ComposerEditor,
+    FrameLayoutMetrics, InteractiveRuntimeUpdate, InteractiveTuiSession, KeyDispatchOutcome,
+    MAX_ATOMS_PER_DOCUMENT, MentionCandidate, MentionScopeId, ModelPickerEntry,
+    MouseDispatchOutcome, NoticeLevel, Overlay, RewindEntry, SessionEntry, TerminalInputEvent,
+    ThinkingEffort, TranscriptEntry, TreeFilter, TreeNodeEntry, TreeNodeRole,
+    TrustedTuiApprovalChannel, TuiAction, TuiAppState, UiChromeConfig, UntrustedFrontendUiHandle,
+    WorkerRequest, buffer_to_string, dispatch_terminal_key, format_latex_math,
+    render_oh_my_soup_frame_with_metrics, render_oh_my_soup_to_test_buffer, write_osc8_hyperlinks,
 };
 use ratatui::{
     Terminal,
@@ -1107,4 +1109,825 @@ fn model_picker_entry_eq_is_total_across_nan_infinities_and_signed_zero() {
         make(Some(f64::INFINITY), Some(f64::NEG_INFINITY))
     );
     assert_ne!(with_nan, make(None, None));
+}
+
+// ============================================================================
+// Collapsed paste preservation across history navigation and kill-ring yank/pop
+// ============================================================================
+
+#[tokio::test]
+async fn history_navigation_and_kill_ring_preserve_collapsed_paste_atoms() {
+    let (_ch, driver, _untrusted) =
+        TrustedTuiApprovalChannel::new_isolated(4, Duration::from_secs(10));
+    let (_upd_tx, upd_rx) = mpsc::channel(4);
+    let (prompt_tx, mut prompt_rx) = mpsc::channel(8);
+    let mut session =
+        InteractiveTuiSession::new(UiChromeConfig::default(), driver, upd_rx, prompt_tx);
+
+    // Record one prompt in history so Up/Down navigates history.
+    session.state.composer.set_text("previous prompt");
+    assert_eq!(session.state.composer.take_submission(), "previous prompt");
+
+    let big_paste = (1..=12)
+        .map(|num| format!("pasted-line-{num:02}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    session.handle_paste(&big_paste);
+    assert_eq!(session.state.composer.text(), "[Paste #1 · 12 lines]");
+    assert_eq!(session.state.composer.document().atoms().len(), 1);
+
+    // 1. History Up -> Down must preserve the AtomDocument, NOT flatten into literal label text!
+    session.handle_key_event(press(KeyCode::Up)).await.unwrap();
+    assert_eq!(session.state.composer.text(), "previous prompt");
+    session
+        .handle_key_event(press(KeyCode::Down))
+        .await
+        .unwrap();
+    assert_eq!(session.state.composer.text(), "[Paste #1 · 12 lines]");
+    assert_eq!(session.state.composer.document().atoms().len(), 1);
+    assert_eq!(session.state.composer.expanded_text(), big_paste);
+
+    // 2. Ctrl+U over a paste chip followed by Ctrl+Y must preserve the full paste payload!
+    session.handle_key_event(ctrl('u')).await.unwrap();
+    assert!(session.state.composer.is_empty());
+    session.handle_key_event(ctrl('y')).await.unwrap();
+    assert_eq!(session.state.composer.text(), "[Paste #1 · 12 lines]");
+    assert_eq!(session.state.composer.document().atoms().len(), 1);
+    assert_eq!(session.state.composer.expanded_text(), big_paste);
+
+    // 3. Ctrl+W over a paste chip after plain prefix, plus Alt+Y yank-pop rotation across a second kill!
+    session.state.composer.move_home();
+    session.state.composer.insert_str("review ");
+    session.state.composer.move_end();
+    session.handle_key_event(ctrl('w')).await.unwrap();
+    assert_eq!(session.state.composer.text(), "review ");
+    // Kill a plain word on a separate chain, then yank and rotate back to the paste chip!
+    session.state.composer.insert_str("plain");
+    session.handle_key_event(ctrl('w')).await.unwrap();
+    session.handle_key_event(ctrl('y')).await.unwrap();
+    assert_eq!(session.state.composer.text(), "review plain");
+    session.handle_key_event(alt('y')).await.unwrap();
+    assert_eq!(
+        session.state.composer.text(),
+        "review [Paste #1 · 12 lines]"
+    );
+    assert_eq!(session.state.composer.document().atoms().len(), 1);
+
+    // Submitting expands the yanked chip into the full 12-line payload.
+    session
+        .handle_key_event(press(KeyCode::Enter))
+        .await
+        .unwrap();
+    assert_eq!(
+        prompt_rx.try_recv().ok(),
+        Some(format!("review {big_paste}"))
+    );
+}
+
+// ============================================================================
+// Unconnected worker sends prefix drafts as prompts and warns on worker actions
+// ============================================================================
+
+#[tokio::test]
+async fn unconnected_worker_sends_prefix_drafts_as_prompts_and_warns_on_worker_actions() {
+    let (_ch, driver, _untrusted) =
+        TrustedTuiApprovalChannel::new_isolated(4, Duration::from_secs(10));
+    let (_upd_tx, upd_rx) = mpsc::channel(4);
+    let (prompt_tx, mut prompt_rx) = mpsc::channel(16);
+    // Deliberately omit `.with_worker_request_tx(...)` (matches `oms tui` in `oms-engine`).
+    let mut session =
+        InteractiveTuiSession::new(UiChromeConfig::default(), driver, upd_rx, prompt_tx);
+
+    let drafts = [
+        "$5 per seat is too much, propose tiers",
+        "!important note for the model",
+        "-> continue explaining the architecture",
+        ".",
+        "$$budget summary",
+        "!!urgent question",
+    ];
+    for draft in drafts {
+        session.state.composer.set_text(draft);
+        session
+            .handle_key_event(press(KeyCode::Enter))
+            .await
+            .unwrap();
+        assert_eq!(
+            prompt_rx.try_recv().ok().as_deref(),
+            Some(draft),
+            "prefix draft `{draft}` must be sent as a prompt when no worker is connected"
+        );
+    }
+
+    // Non-text worker actions (RetryLastTurn, OpenModelPicker, Suspend) revert local UI mutations
+    // and emit a clear WORKER_UNCONNECTED warning notice.
+    for key in [press(KeyCode::F(5)), alt('p'), ctrl('z')] {
+        let notices_before = session.state.transcript.len();
+        session.handle_key_event(key).await.unwrap();
+        assert!(
+            session.state.overlay().is_none(),
+            "overlay must not remain open when no worker can handle {key:?}"
+        );
+        assert_eq!(session.state.transcript.len(), notices_before + 1);
+        assert!(matches!(
+            session.state.transcript.last(),
+            Some(TranscriptEntry::Notice {
+                level: NoticeLevel::Warning,
+                code,
+                ..
+            }) if code == "WORKER_UNCONNECTED"
+        ));
+    }
+
+    // Purely local UI toggles (Ctrl+T, Alt+O, Alt+/) continue working without spurious errors.
+    let len_before_local = session.state.transcript.len();
+    session.handle_key_event(ctrl('t')).await.unwrap();
+    assert!(session.state.chrome.show_thinking);
+    session.handle_key_event(alt('o')).await.unwrap();
+    assert!(session.state.chrome.show_link_hints);
+    session.handle_key_event(alt('/')).await.unwrap();
+    assert!(matches!(
+        session.state.overlay(),
+        Some(Overlay::TranscriptSearch(_))
+    ));
+    assert_eq!(session.state.transcript.len(), len_before_local);
+}
+
+// ============================================================================
+// HostUiDialog scrolling, reserved input row, multi-line prompts, strict responses
+// ============================================================================
+
+#[test]
+fn host_ui_dialog_scrolls_selected_option_reserves_input_and_splits_multiline_prompts() {
+    let mut state = TuiAppState::oh_my_soup();
+    state.chrome.show_welcome = false;
+
+    // 1. 30 options on a 24-row terminal: moving to option 25 keeps option 25 visible on screen!
+    let options: Vec<String> = (1..=30).map(|idx| format!("option-{idx:02}")).collect();
+    state.apply_event(&EngineEvent::HostUiRequested(HostUiRequest::SelectOption {
+        request_id: "scroll-opts".to_owned(),
+        prompt: "Line one of prompt\nLine two of prompt\nLine three of prompt".to_owned(),
+        options,
+    }));
+    for _ in 0..24 {
+        dispatch_terminal_key(&mut state, press(KeyCode::Down));
+    }
+    let snap = buffer_to_string(&render_oh_my_soup_to_test_buffer(&state, 80, 24));
+    assert!(
+        snap.contains("option-25"),
+        "option 25 must scroll into view:\n{snap}"
+    );
+    assert!(snap.contains("Line one of prompt"), "{snap}");
+    assert!(snap.contains("Line two of prompt"), "{snap}");
+    assert!(snap.contains("Line three of prompt"), "{snap}");
+    // Every boxed dialog row must keep its right border at column 79 (no border shift from `\n`).
+    for line in snap.lines().filter(|line| line.starts_with('│')) {
+        assert!(
+            line.ends_with('│'),
+            "dialog row broke right border alignment: {line:?}"
+        );
+        assert_eq!(line.chars().count(), 80, "unexpected row width: {line:?}");
+    }
+
+    // 2. PromptInput with a 30-line prompt on a 16-row terminal always keeps the input row visible!
+    let long_prompt = (1..=30)
+        .map(|idx| format!("prompt-paragraph-{idx:02}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    state.apply_event(&EngineEvent::HostUiRequested(HostUiRequest::PromptInput {
+        request_id: "long-input".to_owned(),
+        prompt: long_prompt,
+        placeholder: Some("enter value".to_owned()),
+    }));
+    type_str(&mut state, "typed-value-42");
+    let input_snap = buffer_to_string(&render_oh_my_soup_to_test_buffer(&state, 80, 16));
+    assert!(
+        input_snap.contains("> typed-value-42_"),
+        "PromptInput field must remain visible under a long prompt:\n{input_snap}"
+    );
+
+    // 3. Multi-line Notify body splits at `\n` with aligned right borders.
+    state.apply_event(&EngineEvent::HostUiRequested(HostUiRequest::Notify {
+        request_id: "multi-notify".to_owned(),
+        title: "Build Status".to_owned(),
+        body: "Alpha row\nBeta row\nGamma row".to_owned(),
+    }));
+    let notify_snap = buffer_to_string(&render_oh_my_soup_to_test_buffer(&state, 70, 20));
+    assert!(notify_snap.contains("Alpha row"), "{notify_snap}");
+    assert!(notify_snap.contains("Beta row"), "{notify_snap}");
+    assert!(notify_snap.contains("Gamma row"), "{notify_snap}");
+    for line in notify_snap.lines().filter(|line| line.starts_with('│')) {
+        assert!(line.ends_with('│'), "notify row broke border: {line:?}");
+        assert_eq!(line.chars().count(), 70, "unexpected row width: {line:?}");
+    }
+}
+
+#[test]
+fn select_option_never_emits_input_provided_even_with_commas_or_space_and_n_keys() {
+    let mut state = TuiAppState::oh_my_soup();
+    state.apply_event(&EngineEvent::HostUiRequested(HostUiRequest::SelectOption {
+        request_id: "strict-opt".to_owned(),
+        prompt: "Pick one".to_owned(),
+        options: vec![
+            "alpha, beta".to_owned(),
+            "gamma, delta".to_owned(),
+            "epsilon".to_owned(),
+        ],
+    }));
+    // Pressing Space or 'n' must NEVER toggle multi-select or attach notes.
+    dispatch_terminal_key(&mut state, press(KeyCode::Char(' ')));
+    dispatch_terminal_key(&mut state, press(KeyCode::Char('n')));
+    type_str(&mut state, "ignored note");
+    dispatch_terminal_key(&mut state, press(KeyCode::Down));
+    dispatch_terminal_key(&mut state, press(KeyCode::Char(' ')));
+    let outcome = dispatch_terminal_key(&mut state, press(KeyCode::Enter));
+    assert_eq!(
+        outcome,
+        KeyDispatchOutcome::Action(TuiAction::HostUiResponded(HostUiResponse::OptionSelected {
+            request_id: "strict-opt".to_owned(),
+            index: 1,
+        }))
+    );
+}
+
+// ============================================================================
+// SessionPicker delete confirmation & non-optimistic row retention
+// ============================================================================
+
+#[tokio::test]
+async fn session_picker_delete_requires_confirmation_and_keeps_row_until_host_refresh() {
+    let (_ch, driver, _untrusted) =
+        TrustedTuiApprovalChannel::new_isolated(4, Duration::from_secs(10));
+    let (_upd_tx, upd_rx) = mpsc::channel(4);
+    let (prompt_tx, _prompt_rx) = mpsc::channel(4);
+    let (worker_tx, mut worker_rx) = mpsc::channel(8);
+
+    let mut session =
+        InteractiveTuiSession::new(UiChromeConfig::default(), driver, upd_rx, prompt_tx)
+            .with_worker_request_tx(worker_tx);
+    let make_session = |id: u64, title: &str| SessionEntry {
+        session_id: SessionId::new(id),
+        branch_id: BranchId::initial(),
+        title: Some(title.to_owned()),
+        first_message: None,
+        last_message: None,
+        turn_count: 2,
+        updated_at_ms: 100,
+        is_current: false,
+        is_elsewhere: false,
+    };
+    session.state.open_session_picker(false);
+    session.state.fill_session_picker(
+        vec![make_session(10, "First"), make_session(20, "Second")],
+        false,
+    );
+
+    // 1. Pressing Delete alone arms confirmation and does NOT emit DeleteSession or remove the row.
+    session
+        .handle_key_event(press(KeyCode::Delete))
+        .await
+        .unwrap();
+    assert_eq!(worker_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+    assert!(matches!(
+        session.state.overlay(),
+        Some(Overlay::Sessions(picker))
+            if picker.pending_delete() == Some(SessionId::new(10)) && picker.visible().len() == 2
+    ));
+
+    // PastedKey('y') / PastedKey(Enter) MUST NOT confirm deletion!
+    session
+        .handle_input_event(TerminalInputEvent::PastedKey(press(KeyCode::Char('y'))))
+        .await
+        .unwrap();
+    session
+        .handle_input_event(TerminalInputEvent::PastedKey(press(KeyCode::Enter)))
+        .await
+        .unwrap();
+    assert_eq!(worker_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+
+    // Pressing Esc cancels confirmation without closing the picker or deleting.
+    session.handle_key_event(press(KeyCode::Esc)).await.unwrap();
+    assert!(matches!(
+        session.state.overlay(),
+        Some(Overlay::Sessions(picker))
+            if picker.pending_delete().is_none() && picker.visible().len() == 2
+    ));
+
+    // 2. Ctrl+D -> 'y' emits DeleteSession while keeping the row until the host refreshes the list!
+    session.handle_key_event(ctrl('d')).await.unwrap();
+    session
+        .handle_key_event(press(KeyCode::Char('y')))
+        .await
+        .unwrap();
+    assert_eq!(
+        worker_rx.try_recv().ok(),
+        Some(WorkerRequest::Action(TuiAction::DeleteSession {
+            session_id: SessionId::new(10),
+        }))
+    );
+    assert!(matches!(
+        session.state.overlay(),
+        Some(Overlay::Sessions(picker)) if picker.visible().len() == 2
+    ));
+
+    // 3. Only when the host sends a refreshed session list does the deleted session disappear.
+    session
+        .state
+        .fill_session_picker(vec![make_session(20, "Second")], false);
+    assert!(matches!(
+        session.state.overlay(),
+        Some(Overlay::Sessions(picker)) if picker.visible().len() == 1
+    ));
+}
+
+// ============================================================================
+// Reverting EVERY undelivered action on full or closed worker channel
+// ============================================================================
+
+async fn assert_actions_revert(session: &mut InteractiveTuiSession, expected_code: &str) {
+    // 1. SelectModel reverts model_label and keeps ModelPicker open
+    session.state.open_model_picker(false);
+    session
+        .handle_key_event(press(KeyCode::Down))
+        .await
+        .unwrap();
+    session
+        .handle_key_event(press(KeyCode::Enter))
+        .await
+        .unwrap();
+    assert_eq!(session.state.chrome.model_label, "Original Model");
+    assert!(matches!(
+        session.state.overlay(),
+        Some(Overlay::ModelPicker(_))
+    ));
+    assert!(matches!(
+        session.state.transcript.last(),
+        Some(TranscriptEntry::Notice { code, .. }) if code == expected_code
+    ));
+    session.state.close_overlay();
+
+    // 2. SelectThinkingEffort reverts thinking_effort and keeps ThinkingSelector open
+    session.state.open_thinking_selector();
+    session
+        .handle_key_event(press(KeyCode::Down))
+        .await
+        .unwrap();
+    session
+        .handle_key_event(press(KeyCode::Enter))
+        .await
+        .unwrap();
+    assert_eq!(session.state.chrome.thinking_effort, ThinkingEffort::Medium);
+    assert!(matches!(
+        session.state.overlay(),
+        Some(Overlay::Thinking(_))
+    ));
+    session.state.close_overlay();
+
+    // 3. TogglePinSession reverts pin flag
+    session.state.open_session_picker(false);
+    session.state.fill_session_picker(
+        vec![SessionEntry {
+            session_id: SessionId::new(42),
+            branch_id: BranchId::initial(),
+            title: Some("Saved".to_owned()),
+            first_message: None,
+            last_message: None,
+            turn_count: 1,
+            updated_at_ms: 100,
+            is_current: false,
+            is_elsewhere: false,
+        }],
+        false,
+    );
+    session.handle_key_event(ctrl('s')).await.unwrap();
+    assert!(matches!(
+        session.state.overlay(),
+        Some(Overlay::Sessions(picker)) if !picker.is_pinned(SessionId::new(42))
+    ));
+    session.state.close_overlay();
+
+    // 4. TreeLabel reverts node label and preserves label editing buffer
+    session.state.open_tree_overlay(TreeFilter::All);
+    session.handle_key_event(ctrl('l')).await.unwrap();
+    session
+        .handle_key_event(press(KeyCode::Char('!')))
+        .await
+        .unwrap();
+    session
+        .handle_key_event(press(KeyCode::Enter))
+        .await
+        .unwrap();
+    assert!(matches!(
+        session.state.overlay(),
+        Some(Overlay::Tree(tree))
+            if tree.selected().and_then(|node| node.label.as_deref()) == Some("old-label")
+                && tree.editing_label() == Some("old-label!")
+    ));
+    session.state.close_overlay();
+
+    // 5. RewindTo reverts composer text & attachments and keeps RewindOverlay open
+    session.state.composer.set_text("current unsent draft");
+    session.state.composer.set_attachments(Vec::new());
+    session.state.open_rewind_overlay();
+    session
+        .handle_key_event(press(KeyCode::Enter))
+        .await
+        .unwrap();
+    assert_eq!(session.state.composer.text(), "current unsent draft");
+    assert_eq!(session.state.composer.attachments(), []);
+    assert!(matches!(session.state.overlay(), Some(Overlay::Rewind(_))));
+    session.state.close_overlay();
+
+    // 6. Inline submission (`!ls`) reverts composer draft on BOTH Full and Closed!
+    session.state.composer.set_text("!ls -la");
+    session
+        .handle_key_event(press(KeyCode::Enter))
+        .await
+        .unwrap();
+    assert_eq!(session.state.composer.text(), "!ls -la");
+}
+
+#[tokio::test]
+async fn undelivered_worker_actions_revert_ui_state_when_channel_is_full_or_closed() {
+    let (_ch, driver, _untrusted) =
+        TrustedTuiApprovalChannel::new_isolated(4, Duration::from_secs(10));
+    let (_upd_tx, upd_rx) = mpsc::channel(4);
+    let (prompt_tx, _prompt_rx) = mpsc::channel(4);
+    let (worker_tx, worker_rx) = mpsc::channel(1);
+    // Fill the capacity-1 worker channel so every subsequent try_send returns Full.
+    worker_tx
+        .try_send(WorkerRequest::Prompt("occupy queue".to_owned()))
+        .unwrap();
+
+    let mut session =
+        InteractiveTuiSession::new(UiChromeConfig::default(), driver, upd_rx, prompt_tx)
+            .with_worker_request_tx(worker_tx);
+    session.state.chrome.model_label = "Original Model".to_owned();
+    session.state.chrome.thinking_effort = ThinkingEffort::Medium;
+
+    let models = vec![
+        ModelPickerEntry {
+            model_id: "orig".to_owned(),
+            display_name: "Original Model".to_owned(),
+            provider: "anthropic".to_owned(),
+            context_window: 200_000,
+            input_cost_per_million: None,
+            output_cost_per_million: None,
+            supports_thinking: true,
+            supports_vision: true,
+            assigned_roles: Vec::new(),
+            is_active: true,
+        },
+        ModelPickerEntry {
+            model_id: "next".to_owned(),
+            display_name: "Next Model".to_owned(),
+            provider: "openai".to_owned(),
+            context_window: 200_000,
+            input_cost_per_million: None,
+            output_cost_per_million: None,
+            supports_thinking: true,
+            supports_vision: true,
+            assigned_roles: Vec::new(),
+            is_active: false,
+        },
+    ];
+    session.state.set_available_models(models);
+    session.state.set_tree_nodes(vec![TreeNodeEntry {
+        entry_id: 7,
+        parent_entry_id: None,
+        branch_id: BranchId::initial(),
+        depth: 0,
+        role: TreeNodeRole::User,
+        summary: "initial".to_owned(),
+        label: Some("old-label".to_owned()),
+        is_current: true,
+        timestamp_ms: 100,
+    }]);
+    let att = ComposerAttachment::file(1, "a.rs", "src/a.rs", Some(128), None);
+    session.state.set_rewind_points(vec![RewindEntry {
+        entry_id: 5,
+        turn_id: TurnId::new(5),
+        prompt_text: "rewound prompt".to_owned(),
+        attachments: vec![att],
+        summary: "rewound prompt".to_owned(),
+        timestamp_ms: 100,
+    }]);
+
+    // Part A: Queue FULL
+    assert_actions_revert(&mut session, "QUEUE_FULL").await;
+
+    // Part B: Channel CLOSED
+    drop(worker_rx);
+    assert_actions_revert(&mut session, "WORKER_CLOSED").await;
+}
+
+// ============================================================================
+// External editor active flag RAII lifecycle
+// ============================================================================
+
+#[tokio::test]
+async fn external_editor_active_flag_tracks_lifecycle_across_success_and_error() {
+    let (_ch, driver, _untrusted) =
+        TrustedTuiApprovalChannel::new_isolated(4, Duration::from_secs(10));
+    let (_upd_tx, upd_rx) = mpsc::channel(4);
+    let (prompt_tx, _prompt_rx) = mpsc::channel(4);
+    let (input_tx, mut input_rx) = mpsc::channel(16);
+
+    let mut session =
+        InteractiveTuiSession::new(UiChromeConfig::default(), driver, upd_rx, prompt_tx)
+            .with_frame_interval(Duration::from_millis(10));
+    let active_flag = session.external_editor_active_flag();
+    assert!(!active_flag.load(Ordering::SeqCst));
+
+    let feeder = tokio::spawn(async move {
+        input_tx
+            .send(Ok(TerminalInputEvent::Key(ctrl('g'))))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        input_tx
+            .send(Ok(TerminalInputEvent::Key(ctrl('g'))))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        input_tx
+            .send(Ok(TerminalInputEvent::Key(ctrl('q'))))
+            .await
+            .unwrap();
+    });
+
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    let flag_inside = Arc::clone(&active_flag);
+    let mut call_num = 0usize;
+    let mut observed_inside = Vec::new();
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        session.run_with_external_editor_handler(&mut terminal, &mut input_rx, |_draft| {
+            observed_inside.push(flag_inside.load(Ordering::SeqCst));
+            call_num += 1;
+            if call_num == 1 {
+                Ok("first edit".to_owned())
+            } else {
+                Err(io::Error::other("simulated editor failure"))
+            }
+        }),
+    )
+    .await
+    .expect("session exits promptly")
+    .unwrap();
+    feeder.await.unwrap();
+
+    assert_eq!(observed_inside, vec![true, true]);
+    assert!(!active_flag.load(Ordering::SeqCst));
+    assert_eq!(session.state.composer.text(), "first edit");
+}
+
+// ============================================================================
+// Transcript search jumps to exact rendered row offset across variable-height entries
+// ============================================================================
+
+#[test]
+fn transcript_search_jump_scrolls_to_exact_rendered_row_of_variable_height_entries() {
+    let mut state = TuiAppState::oh_my_soup();
+    state.chrome.show_welcome = false;
+    let sid = SessionId::initial();
+
+    // Entry 0: short message followed by ten 20-line messages (exact reproduction scenario).
+    state.push_user_message("TARGET_SHORT_NEEDLE");
+    for msg_idx in 1..=10u64 {
+        let tag = if msg_idx == 5 {
+            "MIDDLE_UNIQUE_ANCHOR"
+        } else {
+            "filler"
+        };
+        let body = (1..=20)
+            .map(|line| format!("{tag}_msg_{msg_idx:02}_line_{line:02}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        state.apply_event(&EngineEvent::AssistantTextDelta {
+            session_id: sid,
+            turn_id: TurnId::new(msg_idx),
+            delta: body,
+        });
+        state.apply_event(&EngineEvent::TurnCompleted {
+            session_id: sid,
+            run_id: RunId::initial(),
+            turn_id: TurnId::new(msg_idx),
+            finish_reason: ProviderFinishReason::Stop,
+        });
+    }
+
+    // Initial render records exact starting row of every transcript entry.
+    let bottom = buffer_to_string(&render_oh_my_soup_to_test_buffer(&state, 80, 24));
+    assert!(
+        !bottom.contains("TARGET_SHORT_NEEDLE"),
+        "at bottom, entry 0 should be scrolled off screen"
+    );
+
+    // Open Alt+/ transcript search, filter for entry 0, render with overlay open, press Enter.
+    dispatch_terminal_key(&mut state, alt('/'));
+    type_str(&mut state, "TARGET_SHORT_NEEDLE");
+    let _ = render_oh_my_soup_to_test_buffer(&state, 80, 24);
+    dispatch_terminal_key(&mut state, press(KeyCode::Enter));
+    assert!(state.overlay().is_none());
+
+    let jumped = buffer_to_string(&render_oh_my_soup_to_test_buffer(&state, 80, 24));
+    assert!(
+        jumped.contains("TARGET_SHORT_NEEDLE"),
+        "Enter on search hit must scroll to exact entry 0 row:\n{jumped}"
+    );
+
+    // Search for a middle entry (#5) and confirm its first line is visible on screen.
+    dispatch_terminal_key(&mut state, alt('/'));
+    type_str(&mut state, "MIDDLE_UNIQUE_ANCHOR");
+    let _ = render_oh_my_soup_to_test_buffer(&state, 80, 24);
+    dispatch_terminal_key(&mut state, press(KeyCode::Enter));
+    let jumped_mid = buffer_to_string(&render_oh_my_soup_to_test_buffer(&state, 80, 24));
+    assert!(
+        jumped_mid.contains("MIDDLE_UNIQUE_ANCHOR_msg_05_line_01"),
+        "Enter on middle search hit must scroll to exact entry 5 row:\n{jumped_mid}"
+    );
+
+    // Also works on a small terminal where the search panel completely covers the transcript.
+    state.scroll_to_bottom();
+    let _ = render_oh_my_soup_to_test_buffer(&state, 80, 12);
+    dispatch_terminal_key(&mut state, alt('/'));
+    type_str(&mut state, "TARGET_SHORT_NEEDLE");
+    let _ = render_oh_my_soup_to_test_buffer(&state, 80, 12);
+    dispatch_terminal_key(&mut state, press(KeyCode::Enter));
+    let jumped_small = buffer_to_string(&render_oh_my_soup_to_test_buffer(&state, 80, 12));
+    assert!(
+        jumped_small.contains("TARGET_SHORT_NEEDLE"),
+        "search jump must still land on entry 0 after overlay hid transcript:\n{jumped_small}"
+    );
+}
+
+// ============================================================================
+// Tree label target binding and ID-preserving selection across overlay refreshes
+// ============================================================================
+
+#[test]
+fn tree_label_binds_entry_id_and_all_pickers_preserve_selection_by_id_across_refresh() {
+    let mut state = TuiAppState::oh_my_soup();
+
+    // 1. TreeOverlay: start label on entry 10, prepend entry 99 during refresh, commit saves to 10!
+    let make_node = |id: u64, summary: &str, is_current: bool| TreeNodeEntry {
+        entry_id: id,
+        parent_entry_id: None,
+        branch_id: BranchId::initial(),
+        depth: 0,
+        role: TreeNodeRole::User,
+        summary: summary.to_owned(),
+        label: None,
+        is_current,
+        timestamp_ms: 100,
+    };
+    state.set_tree_nodes(vec![
+        make_node(9, "nine", false),
+        make_node(10, "ten", true),
+    ]);
+    state.open_tree_overlay(TreeFilter::All);
+    dispatch_terminal_key(&mut state, ctrl('l'));
+    type_str(&mut state, "checkpoint-ten");
+
+    // Host sends a refreshed node list with a new entry prepended at index 0.
+    state.set_tree_nodes(vec![
+        make_node(99, "prepended", false),
+        make_node(9, "nine", false),
+        make_node(10, "ten", true),
+    ]);
+    if let Some(Overlay::Tree(tree)) = state.overlay() {
+        assert_eq!(tree.selected().map(|node| node.entry_id), Some(10));
+        assert_eq!(tree.editing_label_entry_id(), Some(10));
+    } else {
+        panic!("expected TreeOverlay");
+    }
+    let commit = dispatch_terminal_key(&mut state, press(KeyCode::Enter));
+    assert_eq!(
+        commit,
+        KeyDispatchOutcome::Action(TuiAction::TreeLabel {
+            entry_id: 10,
+            label: "checkpoint-ten".to_owned(),
+        })
+    );
+    state.close_overlay();
+
+    // 2. ModelPicker preserves highlighted model across set_available_models refresh.
+    let make_model = |provider: &str, id: &str, active: bool| ModelPickerEntry {
+        model_id: id.to_owned(),
+        display_name: id.to_owned(),
+        provider: provider.to_owned(),
+        context_window: 128_000,
+        input_cost_per_million: None,
+        output_cost_per_million: None,
+        supports_thinking: true,
+        supports_vision: false,
+        assigned_roles: Vec::new(),
+        is_active: active,
+    };
+    state.set_available_models(vec![
+        make_model("anthropic", "claude-a", true),
+        make_model("openai", "gpt-a", false),
+        make_model("openai", "gpt-target", false),
+    ]);
+    state.open_model_picker(false);
+    dispatch_terminal_key(&mut state, press(KeyCode::Down));
+    dispatch_terminal_key(&mut state, press(KeyCode::Down));
+    state.set_available_models(vec![
+        make_model("anthropic", "claude-0-new", false),
+        make_model("anthropic", "claude-a", true),
+        make_model("openai", "gpt-a", false),
+        make_model("openai", "gpt-target", false),
+    ]);
+    if let Some(Overlay::ModelPicker(picker)) = state.overlay() {
+        assert_eq!(
+            picker.selected().map(|entry| entry.model_id.as_str()),
+            Some("gpt-target")
+        );
+    } else {
+        panic!("expected ModelPicker");
+    }
+    state.close_overlay();
+
+    // 3. RewindOverlay preserves highlighted entry_id across set_rewind_points refresh.
+    let make_rewind = |id: u64, prompt: &str| RewindEntry {
+        entry_id: id,
+        turn_id: TurnId::new(id),
+        prompt_text: prompt.to_owned(),
+        attachments: Vec::new(),
+        summary: prompt.to_owned(),
+        timestamp_ms: 100,
+    };
+    state.set_rewind_points(vec![make_rewind(10, "first"), make_rewind(20, "second")]);
+    state.open_rewind_overlay();
+    dispatch_terminal_key(&mut state, press(KeyCode::Down));
+    state.set_rewind_points(vec![
+        make_rewind(30, "newest"),
+        make_rewind(10, "first"),
+        make_rewind(20, "second"),
+    ]);
+    if let Some(Overlay::Rewind(rewind)) = state.overlay() {
+        assert_eq!(rewind.selected().map(|entry| entry.entry_id), Some(20));
+    } else {
+        panic!("expected RewindOverlay");
+    }
+    state.close_overlay();
+
+    // 4. SessionPicker preserves highlighted session_id across fill_session_picker refresh.
+    let make_sess = |id: u64, title: &str| SessionEntry {
+        session_id: SessionId::new(id),
+        branch_id: BranchId::initial(),
+        title: Some(title.to_owned()),
+        first_message: None,
+        last_message: None,
+        turn_count: 1,
+        updated_at_ms: 100,
+        is_current: false,
+        is_elsewhere: false,
+    };
+    state.open_session_picker(false);
+    state.fill_session_picker(vec![make_sess(10, "s10"), make_sess(20, "s20")], false);
+    dispatch_terminal_key(&mut state, press(KeyCode::Down));
+    state.fill_session_picker(
+        vec![
+            make_sess(30, "s30"),
+            make_sess(10, "s10"),
+            make_sess(20, "s20"),
+        ],
+        false,
+    );
+    if let Some(Overlay::Sessions(picker)) = state.overlay() {
+        assert_eq!(
+            picker.selected().map(|entry| entry.session_id),
+            Some(SessionId::new(20))
+        );
+    } else {
+        panic!("expected SessionPicker");
+    }
+}
+
+// ============================================================================
+// Inline Markdown renders shell variables verbatim without math mangling
+// ============================================================================
+
+#[test]
+fn rendered_assistant_markdown_preserves_shell_paths_and_variables_verbatim() {
+    let mut state = TuiAppState::oh_my_soup();
+    state.chrome.show_welcome = false;
+    state.apply_event(&EngineEvent::AssistantTextDelta {
+        session_id: SessionId::initial(),
+        turn_id: TurnId::initial(),
+        delta: "Run PATH=$HOME/bin:$PATH and check $FOO_BAR/$BAZ before $\\alpha^2$.".to_owned(),
+    });
+    state.apply_event(&EngineEvent::TurnCompleted {
+        session_id: SessionId::initial(),
+        run_id: RunId::initial(),
+        turn_id: TurnId::initial(),
+        finish_reason: ProviderFinishReason::Stop,
+    });
+
+    let snap = buffer_to_string(&render_oh_my_soup_to_test_buffer(&state, 96, 12));
+    assert!(snap.contains("PATH=$HOME/bin:$PATH"), "{snap}");
+    assert!(snap.contains("$FOO_BAR/$BAZ"), "{snap}");
+    assert!(snap.contains("α²"), "{snap}");
 }

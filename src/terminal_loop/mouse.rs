@@ -1,5 +1,5 @@
 //! Terminal mouse support for transcript wheel velocity, drag/double/triple-click selection,
-//! copy-on-select (OSC 52 / clipboard), and clickable scrollbar (`P0-26`).
+//! copy-on-select (OSC 52 / clipboard), and clickable scrollbar.
 //!
 //! **Security Note (`R16`)**: Mouse clicks and drags NEVER resolve or approve an active
 //! `ApprovalModalState`; only wheel scrolling of long approval text is permitted.
@@ -525,7 +525,7 @@ mod tests {
     #[test]
     fn drag_double_click_triple_click_and_scrollbar_work() {
         let mut state = TuiAppState::oh_my_soup();
-        state.record_transcript_layout(20, true);
+        state.record_transcript_layout(20, true, &[]);
         let mut ctrl = TranscriptMouseController::new();
         ctrl.record_viewport(
             Rect::new(0, 0, 40, 4),

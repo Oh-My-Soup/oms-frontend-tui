@@ -193,7 +193,7 @@ impl TuiAppState {
         false
     }
 
-    /// Open the pasted-secret confirmation prompt (`P0-24`).
+    /// Open the pasted-secret confirmation prompt.
     pub fn open_secret_paste_prompt(&mut self, pending: PendingSecretPaste) {
         self.show_overlay(Overlay::SecretPaste(SecretPasteOverlay::new(pending)));
     }

@@ -1,4 +1,4 @@
-//! Typed TUI actions and composer submission parsing (`P0-21`, `P0-23`, `P0-25`).
+//! Typed TUI actions and composer submission parsing.
 //!
 //! **Security Note (`R16`)**: `TuiAction` NEVER carries capability approval decisions;
 //! approvals travel exclusively through [`crate::approval::TrustedTuiApprovalChannel`].
@@ -122,7 +122,7 @@ pub enum TuiAction {
     },
 }
 
-/// Classification of a submitted composer draft (`P0-23`).
+/// Classification of a submitted composer draft.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ComposerSubmission {
     /// Empty or whitespace-only draft.
@@ -147,7 +147,7 @@ pub enum ComposerSubmission {
     Prompt(String),
 }
 
-/// Parse a submitted draft into its semantic [`ComposerSubmission`] variant (`P0-23`).
+/// Parse a submitted draft into its semantic [`ComposerSubmission`] variant.
 ///
 /// Handles:
 /// - `!!<cmd>` -> inline shell excluded from LLM context

@@ -1,5 +1,5 @@
 //! Interactive PTY console overlay for `oms-tool-shell` `pty: true` sessions:
-//! keyboard passthrough, resize notifications, bounded scrollback, and minimize/restore (`P0-25`).
+//! keyboard passthrough, resize notifications, bounded scrollback, and minimize/restore.
 
 use std::collections::VecDeque;
 

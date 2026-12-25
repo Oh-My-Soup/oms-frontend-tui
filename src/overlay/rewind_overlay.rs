@@ -1,4 +1,4 @@
-//! Interactive `/rewind` overlay restoring an earlier prompt + attachments into the composer (`P0-25`).
+//! Interactive `/rewind` overlay restoring an earlier prompt + attachments into the composer.
 
 use oms_contracts::TurnId;
 
@@ -57,13 +57,22 @@ impl RewindOverlay {
         }
     }
 
+    /// Replace rewind points while preserving the highlighted checkpoint by `entry_id`.
     pub fn set_entries(&mut self, entries: Vec<RewindEntry>) {
+        let prev_id = self.selected().map(|entry| entry.entry_id);
         self.entries = entries
             .into_iter()
             .take(MAX_REWIND_ENTRIES)
             .map(RewindEntry::sanitized)
             .collect();
-        self.selected = 0;
+        let visible = self.visible();
+        self.selected = match prev_id {
+            Some(id) => visible
+                .iter()
+                .position(|entry| entry.entry_id == id)
+                .unwrap_or_else(|| self.selected.min(visible.len().saturating_sub(1))),
+            None => 0,
+        };
     }
 
     pub fn filter(&self) -> &FilterInput {

@@ -1,5 +1,5 @@
 //! Searchable Model Picker / Hub (`Alt+P` session-temp vs `Alt+M` persistent, provider grouping,
-//! pricing/context badges, and typed `oms_contracts::ModelRole` assignment) (`P0-25`).
+//! pricing/context badges, and typed `oms_contracts::ModelRole` assignment).
 
 use oms_contracts::ModelRole;
 
@@ -147,15 +147,30 @@ impl ModelPicker {
         }
     }
 
-    /// Replace model list while preserving active filter and clamping selection.
+    /// Replace model list while preserving active filter, target role, and highlighted model by
+    /// `(provider, model_id)`.
     pub fn set_entries(&mut self, entries: Vec<ModelPickerEntry>) {
+        let prev_key = self
+            .selected()
+            .map(|entry| (entry.provider.clone(), entry.model_id.clone()));
+        let prev_idx = self.selected;
         let persistent = self.persistent;
         let filter = self.filter.clone();
         let target_role = self.target_role.clone();
         *self = Self::new(entries, persistent);
         self.filter = filter;
         self.target_role = target_role;
-        self.clamp_selection();
+        let visible = self.visible();
+        self.selected = match prev_key {
+            Some((provider, model_id)) => visible
+                .iter()
+                .position(|entry| entry.provider == provider && entry.model_id == model_id)
+                .unwrap_or_else(|| prev_idx.min(visible.len().saturating_sub(1))),
+            None => visible
+                .iter()
+                .position(|entry| entry.is_active)
+                .unwrap_or(0),
+        };
     }
 
     /// Whether selections persist to config (`Alt+M`) or apply only to this session (`Alt+P`).
@@ -226,11 +241,6 @@ impl ModelPicker {
 
     pub(crate) fn move_selection(&mut self, step: SelectionStep) {
         self.selected = step.apply(self.selected, self.visible().len());
-    }
-
-    fn clamp_selection(&mut self) {
-        let len = self.visible().len();
-        self.selected = self.selected.min(len.saturating_sub(1));
     }
 }
 

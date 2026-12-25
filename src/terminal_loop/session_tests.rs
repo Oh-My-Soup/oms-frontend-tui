@@ -709,3 +709,137 @@ async fn mouse_copy_on_select_writes_osc52_silently_without_adding_transcript_no
     assert_eq!(captured, vec!["select_me_cleanly".to_owned()]);
     assert_eq!(session.state.transcript.len(), before_len);
 }
+
+#[tokio::test]
+async fn host_ui_dialog_answer_guard_blocks_premature_enter_pasted_keys_and_bursts() {
+    use oms_contracts::{HostUiRequest, HostUiResponse};
+
+    use crate::approval::UntrustedFrontendUiHandle;
+
+    let (session, _channel) = new_session(4);
+    let (untrusted_handle, mut host_ui_rx) = UntrustedFrontendUiHandle::new_channel(8);
+    let mut session = session.with_untrusted_ui_handle(untrusted_handle);
+
+    // Scenario 1: User was typing "fix the parser" when SelectOption arrives 80ms before Enter.
+    session.state.composer.set_text("fix the parser");
+    session
+        .state
+        .apply_event(&EngineEvent::HostUiRequested(HostUiRequest::SelectOption {
+            request_id: "ask-guard-1".to_owned(),
+            prompt: "Choose target".to_owned(),
+            options: vec!["first".to_owned(), "second".to_owned()],
+        }));
+
+    let start = Instant::now();
+    let at = |millis| start + Duration::from_millis(millis);
+    session.frame_drawn(SCREEN, at(0));
+
+    // Enter 80ms after frame draw MUST NOT answer the dialog!
+    session
+        .receive(press(KeyCode::Enter), at(80))
+        .await
+        .unwrap();
+    assert!(session.state.dock.pending_host_ui.is_some());
+    assert_eq!(host_ui_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+    assert_eq!(session.state.composer.text(), "fix the parser");
+
+    // Unrelated typing restarts settle timer so Enter 100ms later is also ignored.
+    session
+        .receive(press(KeyCode::Char('x')), at(2_000))
+        .await
+        .unwrap();
+    session
+        .receive(press(KeyCode::Enter), at(2_100))
+        .await
+        .unwrap();
+    assert!(session.state.dock.pending_host_ui.is_some());
+    assert_eq!(host_ui_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+
+    // PastedKey and BurstKey NEVER answer a visible HostUiRequest dialog even after settle time!
+    let raw_enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    session
+        .receive(TerminalInputEvent::PastedKey(raw_enter), at(5_000))
+        .await
+        .unwrap();
+    session
+        .receive(TerminalInputEvent::BurstKey(raw_enter), at(6_000))
+        .await
+        .unwrap();
+    session
+        .receive(repeat(KeyCode::Enter), at(7_000))
+        .await
+        .unwrap();
+    assert!(session.state.dock.pending_host_ui.is_some());
+    assert_eq!(host_ui_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+
+    // Also verified via direct handle_input_event for PastedKey / BurstKey.
+    session
+        .handle_input_event(TerminalInputEvent::PastedKey(raw_enter))
+        .await
+        .unwrap();
+    session
+        .handle_input_event(TerminalInputEvent::BurstKey(raw_enter))
+        .await
+        .unwrap();
+    assert!(session.state.dock.pending_host_ui.is_some());
+
+    // After a deliberate pause, Down + Enter answers cleanly with OptionSelected(1).
+    session
+        .receive(press(KeyCode::Down), at(8_000))
+        .await
+        .unwrap();
+    session
+        .receive(press(KeyCode::Enter), at(8_050))
+        .await
+        .unwrap();
+    assert!(session.state.dock.pending_host_ui.is_none());
+    assert_eq!(
+        host_ui_rx.try_recv().ok(),
+        Some(HostUiResponse::OptionSelected {
+            request_id: "ask-guard-1".to_owned(),
+            index: 1,
+        })
+    );
+
+    // Scenario 2: PromptInput ignores premature Enter and PastedKey(Enter), then allows normal
+    // typing + Enter once settled.
+    session
+        .state
+        .apply_event(&EngineEvent::HostUiRequested(HostUiRequest::PromptInput {
+            request_id: "ask-guard-2".to_owned(),
+            prompt: "Enter version".to_owned(),
+            placeholder: None,
+        }));
+    session.frame_drawn(SCREEN, at(9_000));
+    session
+        .receive(press(KeyCode::Enter), at(9_080))
+        .await
+        .unwrap();
+    session
+        .receive(TerminalInputEvent::PastedKey(raw_enter), at(10_500))
+        .await
+        .unwrap();
+    assert!(session.state.dock.pending_host_ui.is_some());
+
+    // After pause (11_300 >= 10_500 + 700), typing "v2" and hitting Enter submits immediately.
+    session
+        .receive(press(KeyCode::Char('v')), at(11_300))
+        .await
+        .unwrap();
+    session
+        .receive(press(KeyCode::Char('2')), at(11_330))
+        .await
+        .unwrap();
+    session
+        .receive(press(KeyCode::Enter), at(11_360))
+        .await
+        .unwrap();
+    assert!(session.state.dock.pending_host_ui.is_none());
+    assert_eq!(
+        host_ui_rx.try_recv().ok(),
+        Some(HostUiResponse::InputProvided {
+            request_id: "ask-guard-2".to_owned(),
+            value: "v2".to_owned(),
+        })
+    );
+}

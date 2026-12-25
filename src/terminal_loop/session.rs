@@ -21,7 +21,9 @@ use tokio::{
 use super::{
     answer_guard::{AnswerGuard, SETTLE_TIME},
     clipboard,
-    external_editor::run_external_editor_blocking,
+    external_editor::{
+        EditorSignalShield, ExternalEditorActiveGuard, run_external_editor_with_shield,
+    },
     guard::{TerminalGuard, env_lacks_true_color},
     input_pump::pump_terminal_input,
     keys::{KeyDispatchOutcome, dispatch_terminal_key_inner},
@@ -30,7 +32,7 @@ use super::{
     overlay_keys::{PanelEffect, effect_on_overlay, type_into_filter},
 };
 use crate::{
-    actions::{TuiAction, resolve_external_editor},
+    actions::{ToolOutputVisibility, TuiAction, resolve_external_editor},
     app::{NoticeLevel, TuiAppState, UiChromeConfig},
     approval::{ApprovalChannelError, TrustedApprovalDriver, UntrustedFrontendUiHandle},
     composer::{ComposerEditor, PendingSecretPaste, scan_pasted_secrets},
@@ -40,7 +42,7 @@ use crate::{
         write_osc8_hyperlinks,
     },
     settings::SettingKey,
-    theme::OmsTheme,
+    theme::{OmsTheme, ThinkingEffort},
     tsp::sanitize_terminal_text,
 };
 
@@ -95,6 +97,8 @@ pub struct InteractiveTuiSession {
     owns_terminal_lifecycle: bool,
     /// Draft captured when `Ctrl+G` requests suspending the terminal to invoke `$EDITOR`.
     pending_external_editor: Option<String>,
+    /// Shared flag set to `true` while the terminal is suspended for an external `$EDITOR`.
+    external_editor_active: Arc<AtomicBool>,
     pub(super) answer_guard: AnswerGuard,
     /// Mouse controller for wheel velocity, drag/click selection, copy-on-select, and scrollbar.
     pub mouse: TranscriptMouseController,
@@ -106,6 +110,12 @@ struct BeforeKey {
     transcript_len: usize,
     scroll_offset: usize,
     overlay: Option<Overlay>,
+    model_label: String,
+    thinking_effort: ThinkingEffort,
+    expanded: bool,
+    show_thinking: bool,
+    tool_visibility: ToolOutputVisibility,
+    show_link_hints: bool,
 }
 
 /// Pending non-security `HostUiRequest` state captured before key dispatch so a full
@@ -155,9 +165,19 @@ impl InteractiveTuiSession {
             needs_full_redraw: false,
             owns_terminal_lifecycle: false,
             pending_external_editor: None,
+            external_editor_active: Arc::new(AtomicBool::new(false)),
             answer_guard: AnswerGuard::new(SETTLE_TIME),
             mouse: TranscriptMouseController::new(),
         }
+    }
+
+    /// Shared flag set to `true` while the terminal is suspended for an external `$EDITOR`
+    /// invocation (`Ctrl+G`).
+    ///
+    /// Hosts listening for `SIGINT` / `SIGQUIT` can check this flag so signals sent to the
+    /// foreground editor do not terminate the parent TUI session.
+    pub fn external_editor_active_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.external_editor_active)
     }
 
     /// Enable or disable optional terminal mouse capture (wheel scroll, selection, scrollbar).
@@ -218,9 +238,9 @@ impl InteractiveTuiSession {
     ///
     /// - Pastes while an approval modal is active are dropped (`R16`).
     /// - Pastes while a filterable panel is open go into its filter.
-    /// - Pastes containing detected secrets open the redacted confirmation prompt (`P0-24`).
+    /// - Pastes containing detected secrets open the redacted confirmation prompt.
     /// - Large pastes (`> 10` lines or `> 1,000` chars) auto-collapse into editable `[Paste #N]`
-    ///   chips unless `Ctrl+Shift+V` armed raw paste (`P0-24`).
+    ///   chips unless `Ctrl+Shift+V` armed raw paste.
     pub fn handle_paste(&mut self, text: &str) {
         if self.state.approval_modal.is_some() {
             return;
@@ -243,8 +263,13 @@ impl InteractiveTuiSession {
             }
             return;
         }
-        if self.state.dock.pending_host_ui.is_some() && !self.state.host_ui_dialog.is_hidden() {
-            self.state.host_ui_dialog.push_str(&clean);
+        if self.state.open_host_ui_dialog().is_some() {
+            if matches!(
+                self.state.dock.pending_host_ui,
+                Some(HostUiRequest::PromptInput { .. })
+            ) {
+                self.state.host_ui_dialog.push_str(&clean);
+            }
             return;
         }
         if clean.is_empty() {
@@ -273,13 +298,17 @@ impl InteractiveTuiSession {
             TerminalInputEvent::Key(key) => self.handle_key_event(key).await,
             TerminalInputEvent::PastedKey(key) => {
                 let acts = effect_on_overlay(&self.state, key) == PanelEffect::Act;
-                if self.state.approval_modal.is_some() || acts {
+                if self.state.approval_modal.is_some()
+                    || acts
+                    || self.state.open_host_ui_dialog().is_some()
+                {
                     return Ok(false);
                 }
                 self.handle_key_event(key).await
             }
             TerminalInputEvent::BurstKey(key) => {
-                if self.state.approval_modal.is_some() {
+                if self.state.approval_modal.is_some() || self.state.open_host_ui_dialog().is_some()
+                {
                     return Ok(false);
                 }
                 self.handle_key_event(key).await
@@ -343,13 +372,32 @@ impl InteractiveTuiSession {
 
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
-        let may_submit = matches!(key.code, KeyCode::Enter | KeyCode::BackTab | KeyCode::Esc)
-            || (ctrl && !alt && matches!(key.code, KeyCode::Char('m' | 'M')));
+        let awaiting_session_delete = matches!(
+            self.state.overlay(),
+            Some(Overlay::Sessions(picker)) if picker.pending_delete().is_some()
+        );
+        let may_submit = ctrl
+            || alt
+            || awaiting_session_delete
+            || matches!(
+                key.code,
+                KeyCode::Enter
+                    | KeyCode::BackTab
+                    | KeyCode::Esc
+                    | KeyCode::Delete
+                    | KeyCode::F(2 | 5)
+            );
         let before = may_submit.then(|| BeforeKey {
             composer: self.state.composer.clone(),
             transcript_len: self.state.transcript.len(),
             scroll_offset: self.state.scroll_offset,
             overlay: self.state.overlay().cloned(),
+            model_label: self.state.chrome.model_label.clone(),
+            thinking_effort: self.state.chrome.thinking_effort,
+            expanded: self.state.chrome.expanded,
+            show_thinking: self.state.chrome.show_thinking,
+            tool_visibility: self.state.chrome.tool_visibility,
+            show_link_hints: self.state.chrome.show_link_hints,
         });
 
         let open_prompt = self.state.approval_modal.clone();
@@ -558,29 +606,35 @@ impl InteractiveTuiSession {
                 return;
             }
         }
+        // Purely local UI toggles/search and pasted-secret choices already took effect locally;
+        // forward them to a connected worker as best-effort notifications without reverting them.
+        if is_local_only_action(&action) {
+            if let Some(tx) = &self.worker_request_tx {
+                drop(tx.try_send(WorkerRequest::Action(action)));
+            }
+            return;
+        }
         let Some(tx) = &self.worker_request_tx else {
+            self.undo_key(before);
+            self.state.push_notice(
+                NoticeLevel::Warning,
+                "WORKER_UNCONNECTED",
+                "No runtime worker is connected; action could not be handled.",
+            );
             return;
         };
-        let is_submission = matches!(
-            action,
-            TuiAction::SubmitInlineShell { .. }
-                | TuiAction::SubmitInlineEval { .. }
-                | TuiAction::SubmitYieldQueue { .. }
-                | TuiAction::SubmitContinue
-        );
         match tx.try_send(WorkerRequest::Action(action)) {
             Ok(()) => {}
             Err(TrySendError::Full(_)) => {
-                if is_submission {
-                    self.undo_key(before);
-                }
+                self.undo_key(before);
                 self.state.push_notice(
                     NoticeLevel::Warning,
                     "QUEUE_FULL",
-                    "Worker request queue is full; action retained. Wait for the active turn to finish and retry.",
+                    "Worker request queue is full; action was not applied. Wait for the active turn to finish and retry.",
                 );
             }
             Err(TrySendError::Closed(_)) => {
+                self.undo_key(before);
                 self.state.push_notice(
                     NoticeLevel::Warning,
                     "WORKER_CLOSED",
@@ -597,6 +651,12 @@ impl InteractiveTuiSession {
             self.state.truncate_transcript(before.transcript_len);
             self.state.scroll_offset = before.scroll_offset;
             self.state.restore_overlay(before.overlay);
+            self.state.chrome.model_label = before.model_label;
+            self.state.chrome.thinking_effort = before.thinking_effort;
+            self.state.chrome.expanded = before.expanded;
+            self.state.chrome.show_thinking = before.show_thinking;
+            self.state.chrome.tool_visibility = before.tool_visibility;
+            self.state.chrome.show_link_hints = before.show_link_hints;
         }
     }
 
@@ -637,8 +697,14 @@ impl InteractiveTuiSession {
         self.terminal_hyperlinks = Some(write_osc8_hyperlinks_to_stdout);
         let prev_lifecycle = std::mem::replace(&mut self.owns_terminal_lifecycle, true);
 
+        let mut editor_guard: Option<ExternalEditorActiveGuard> = None;
+        let mut signal_shield: Option<EditorSignalShield> = None;
+
         let result = loop {
             let mut guard = TerminalGuard::enter_with_mouse(self.state.chrome.mouse_capture)?;
+            // Terminal raw mode has been restored; clear the external-editor flag & signal shield.
+            drop(editor_guard.take());
+            drop(signal_shield.take());
             let backend = CrosstermBackend::new(io::stdout());
             let mut terminal: Terminal<CrosstermBackend<Stdout>> = Terminal::new(backend)?;
             terminal.clear()?;
@@ -649,6 +715,14 @@ impl InteractiveTuiSession {
                 reason = "best-effort; guard.restore() shows the cursor again and reports its result"
             )]
             let _ = terminal.show_cursor();
+
+            // Arm the shared flag and Unix SIGINT/SIGQUIT shield BEFORE leaving raw mode.
+            if matches!(loop_res, Ok(FrameLoopExit::OpenExternalEditor(_))) {
+                editor_guard = Some(ExternalEditorActiveGuard::enter(
+                    &self.external_editor_active,
+                ));
+                signal_shield = EditorSignalShield::arm().ok();
+            }
             let restore_res = guard.restore();
 
             match loop_res {
@@ -658,14 +732,14 @@ impl InteractiveTuiSession {
                 }
                 Ok(FrameLoopExit::OpenExternalEditor(draft)) => {
                     restore_res?;
+                    let mut shield = match signal_shield.take() {
+                        Some(armed) => armed,
+                        None => EditorSignalShield::arm()?,
+                    };
                     let editor_cmd = resolve_external_editor();
-                    let edit_res = tokio::task::spawn_blocking(move || {
-                        run_external_editor_blocking(&editor_cmd, &draft)
-                    })
-                    .await
-                    .map_err(|err| {
-                        io::Error::other(format!("external editor task failed: {err}"))
-                    })?;
+                    let edit_res =
+                        run_external_editor_with_shield(editor_cmd, draft, &mut shield).await;
+                    signal_shield = Some(shield);
                     match edit_res {
                         Ok(edited) => self.state.composer.apply_external_edit(edited),
                         Err(err) => {
@@ -690,6 +764,8 @@ impl InteractiveTuiSession {
             }
         };
 
+        drop(editor_guard);
+        drop(signal_shield);
         self.owns_terminal_lifecycle = prev_lifecycle;
         result
     }
@@ -742,21 +818,25 @@ impl InteractiveTuiSession {
                 .await
             {
                 Ok(FrameLoopExit::Quit) => break Ok(()),
-                Ok(FrameLoopExit::OpenExternalEditor(draft)) => match suspend_and_edit(draft) {
-                    Ok(edited) => {
-                        self.state.composer.apply_external_edit(edited);
-                        self.state.invalidate_render_cache();
-                        self.needs_full_redraw = true;
+                Ok(FrameLoopExit::OpenExternalEditor(draft)) => {
+                    let _editor_guard =
+                        ExternalEditorActiveGuard::enter(&self.external_editor_active);
+                    match suspend_and_edit(draft) {
+                        Ok(edited) => {
+                            self.state.composer.apply_external_edit(edited);
+                            self.state.invalidate_render_cache();
+                            self.needs_full_redraw = true;
+                        }
+                        Err(err) => {
+                            self.state.push_notice(
+                                NoticeLevel::Warning,
+                                "EDITOR",
+                                format!("External editor failed: {err}"),
+                            );
+                            self.needs_full_redraw = true;
+                        }
                     }
-                    Err(err) => {
-                        self.state.push_notice(
-                            NoticeLevel::Warning,
-                            "EDITOR",
-                            format!("External editor failed: {err}"),
-                        );
-                        self.needs_full_redraw = true;
-                    }
-                },
+                }
                 Err(err) => break Err(err),
             }
         };
@@ -866,6 +946,17 @@ impl InteractiveTuiSession {
         pumped?;
         Ok(exit)
     }
+}
+
+fn is_local_only_action(action: &TuiAction) -> bool {
+    matches!(
+        action,
+        TuiAction::ToggleThinking { .. }
+            | TuiAction::CycleToolVisibility { .. }
+            | TuiAction::ToggleLinkHints { .. }
+            | TuiAction::OpenTranscriptSearch
+            | TuiAction::PastedSecretDecision { .. }
+    )
 }
 
 fn write_osc8_hyperlinks_to_stdout(

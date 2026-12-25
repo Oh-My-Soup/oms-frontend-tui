@@ -1,4 +1,4 @@
-//! Grammar-based coloring and soft-wrapping of fenced code blocks using all 7 theme syntax colors (`P0-26`).
+//! Grammar-based coloring and soft-wrapping of fenced code blocks using all 7 theme syntax colors.
 
 use ratatui::{
     style::Style,

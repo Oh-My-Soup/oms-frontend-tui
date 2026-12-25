@@ -1,4 +1,4 @@
-//! Interactive `Alt+/` transcript search overlay (`P0-21`).
+//! Interactive `Alt+/` transcript search overlay.
 
 use super::{SelectionStep, filter::FilterInput};
 use crate::{app::TranscriptEntry, slash::subsequence_score, tsp::sanitize_single_line};

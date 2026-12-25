@@ -294,13 +294,29 @@ impl UiChromeConfig {
 }
 
 /// Interior-mutable record of the most recent transcript layout computed by the renderer.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct ScrollBounds {
     known: AtomicBool,
     max_scroll: AtomicUsize,
     /// How much `max_scroll` has changed since `scroll_offset` was set. The offset counts from the
     /// end, so without this new text would move away what somebody is reading.
     growth: AtomicIsize,
+    /// Pending transcript entry index requested by search jump (`usize::MAX` = none).
+    pending_entry_jump: AtomicUsize,
+    /// Exact scroll offset computed on layout for a pending entry jump (`usize::MAX` = none).
+    override_offset: AtomicUsize,
+}
+
+impl Default for ScrollBounds {
+    fn default() -> Self {
+        Self {
+            known: AtomicBool::new(false),
+            max_scroll: AtomicUsize::new(0),
+            growth: AtomicIsize::new(0),
+            pending_entry_jump: AtomicUsize::new(usize::MAX),
+            override_offset: AtomicUsize::new(usize::MAX),
+        }
+    }
 }
 
 impl Clone for ScrollBounds {
@@ -309,6 +325,8 @@ impl Clone for ScrollBounds {
             known: AtomicBool::new(self.known.load(Ordering::Relaxed)),
             max_scroll: AtomicUsize::new(self.max_scroll.load(Ordering::Relaxed)),
             growth: AtomicIsize::new(self.growth.load(Ordering::Relaxed)),
+            pending_entry_jump: AtomicUsize::new(self.pending_entry_jump.load(Ordering::Relaxed)),
+            override_offset: AtomicUsize::new(self.override_offset.load(Ordering::Relaxed)),
         }
     }
 }
@@ -325,6 +343,11 @@ impl ScrollBounds {
         } else {
             None
         }
+    }
+
+    fn clear_jump(&self) {
+        self.pending_entry_jump.store(usize::MAX, Ordering::Relaxed);
+        self.override_offset.store(usize::MAX, Ordering::Relaxed);
     }
 }
 
@@ -364,6 +387,12 @@ pub(crate) struct TranscriptRenderCacheInner {
     pub tool_visibility: ToolOutputVisibility,
     pub show_link_hints: bool,
     pub entries: HashMap<usize, CachedTranscriptEntry>,
+    /// First top-down row index of each transcript entry in the most recent layout pass.
+    pub entry_start_rows: Vec<usize>,
+    /// Total rendered transcript rows in the most recent layout pass.
+    pub total_rows: usize,
+    /// Viewport height (rows) used in the most recent layout pass.
+    pub last_viewport_height: usize,
     pub hits: u64,
     pub misses: u64,
 }
@@ -417,6 +446,8 @@ pub struct TuiAppState {
     approval_viewport: ApprovalViewport,
     /// How many approval prompts were shown. Tells apart prompts with the same ID.
     approval_prompts: u64,
+    /// How many `HostUiRequest` dialogs were shown. Tells apart consecutive dialogs.
+    host_ui_dialogs: u64,
     /// The panel that a key has opened. While an approval prompt is open, it is hidden and gets no
     /// keys.
     overlay: Option<Overlay>,
@@ -496,6 +527,7 @@ impl TuiAppState {
     pub(crate) fn truncate_transcript(&mut self, len: usize) {
         self.transcript.truncate(len);
         self.tool_index.retain(|_, index| *index < len);
+        self.scroll_bounds.clear_jump();
     }
 
     /// Record a user message in the transcript (sanitized of raw control escapes).
@@ -693,6 +725,7 @@ impl TuiAppState {
 
     /// Jump transcript scroll to the top-most row (`Ctrl+Home` when composer is empty).
     pub fn scroll_to_top(&mut self) {
+        self.scroll_bounds.clear_jump();
         if let Some(max_scroll) = self.scroll_bounds.get() {
             self.scroll_offset = max_scroll;
         }
@@ -700,7 +733,40 @@ impl TuiAppState {
 
     /// Jump transcript scroll to the latest bottom row (`Ctrl+End` when composer is empty).
     pub fn scroll_to_bottom(&mut self) {
+        self.scroll_bounds.clear_jump();
         self.scroll_offset = 0;
+    }
+
+    /// Scroll the transcript so the entry at `entry_index` starts at the top of the viewport,
+    /// using the exact starting row recorded by the most recent layout pass.
+    pub fn scroll_to_transcript_entry(&mut self, entry_index: usize) {
+        self.clamp_scroll_to_last_layout();
+        if entry_index >= self.transcript.len() {
+            return;
+        }
+        let recorded = self.render_cache.inner.lock().ok().and_then(|guard| {
+            let start_row = *guard.entry_start_rows.get(entry_index)?;
+            Some((start_row, guard.total_rows, guard.last_viewport_height))
+        });
+        if let Some((start_row, total_rows, last_h)) = recorded {
+            let max_scroll = match self.scroll_bounds.get() {
+                Some(ms) if ms > 0 || total_rows <= last_h => ms,
+                _ => total_rows.saturating_sub(last_h),
+            };
+            self.scroll_offset = max_scroll.saturating_sub(start_row);
+        } else {
+            let from_end = self
+                .transcript
+                .len()
+                .saturating_sub(entry_index.saturating_add(1));
+            self.scroll_offset = from_end.saturating_mul(3);
+        }
+        self.scroll_bounds
+            .override_offset
+            .store(usize::MAX, Ordering::Relaxed);
+        self.scroll_bounds
+            .pending_entry_jump
+            .store(entry_index, Ordering::Relaxed);
     }
 
     /// Record that no part of the transcript is visible.
@@ -708,12 +774,40 @@ impl TuiAppState {
         self.scroll_bounds.record(0);
     }
 
-    /// Record a layout that can scroll by `max_scroll` rows. Returns the scroll offset for it. If only
-    /// rows were added or the height has changed, the first visible row stays the same.
-    pub(crate) fn record_transcript_layout(&self, max_scroll: usize, has_same_rows: bool) -> usize {
+    /// Record a layout that can scroll by `max_scroll` rows alongside each entry's starting row.
+    /// Returns the scroll offset for it. If a search jump is pending, positions that entry at the
+    /// top of the viewport; otherwise, if only rows were added or the height changed, keeps the
+    /// first visible row steady.
+    pub(crate) fn record_transcript_layout(
+        &self,
+        max_scroll: usize,
+        has_same_rows: bool,
+        entry_start_rows: &[usize],
+    ) -> usize {
+        let pending_jump = self
+            .scroll_bounds
+            .pending_entry_jump
+            .swap(usize::MAX, Ordering::Relaxed);
+        if pending_jump != usize::MAX {
+            if let Some(&start_row) = entry_start_rows.get(pending_jump) {
+                let target_offset = max_scroll.saturating_sub(start_row);
+                self.scroll_bounds.record(max_scroll);
+                self.scroll_bounds.growth.store(0, Ordering::Relaxed);
+                self.scroll_bounds
+                    .override_offset
+                    .store(target_offset, Ordering::Relaxed);
+                return target_offset;
+            }
+        }
+        let override_off = self.scroll_bounds.override_offset.load(Ordering::Relaxed);
+        let base_offset = if override_off == usize::MAX {
+            self.scroll_offset
+        } else {
+            override_off
+        };
         let growth = match self.scroll_bounds.get() {
             // With 0 the end was visible, and it stays visible.
-            Some(previous @ 1..) if has_same_rows && self.scroll_offset > 0 => {
+            Some(previous @ 1..) if has_same_rows && base_offset > 0 => {
                 let earlier = self.scroll_bounds.growth.load(Ordering::Relaxed);
                 let added = max_scroll.checked_signed_diff(previous).unwrap_or(0);
                 earlier.saturating_add(added)
@@ -722,9 +816,7 @@ impl TuiAppState {
         };
         self.scroll_bounds.record(max_scroll);
         self.scroll_bounds.growth.store(growth, Ordering::Relaxed);
-        self.scroll_offset
-            .saturating_add_signed(growth)
-            .min(max_scroll)
+        base_offset.saturating_add_signed(growth).min(max_scroll)
     }
 
     /// Return the most recent layout `max_scroll`, if at least one frame has been rendered.
@@ -734,8 +826,14 @@ impl TuiAppState {
 
     /// Move `scroll_offset` to what the last layout has shown, if known.
     pub fn clamp_scroll_to_last_layout(&mut self) {
+        let override_off = self
+            .scroll_bounds
+            .override_offset
+            .swap(usize::MAX, Ordering::Relaxed);
         let growth = std::mem::take(self.scroll_bounds.growth.get_mut());
-        if self.scroll_offset > 0 {
+        if override_off != usize::MAX {
+            self.scroll_offset = override_off;
+        } else if self.scroll_offset > 0 {
             self.scroll_offset = self.scroll_offset.saturating_add_signed(growth);
         }
         if let Some(max_scroll) = self.scroll_bounds.get() {
@@ -760,6 +858,7 @@ impl TuiAppState {
 
     /// Scroll backward (upward) in the transcript by `rows`, clamped to the last known `max_scroll`.
     pub fn scroll_up(&mut self, rows: usize) {
+        self.scroll_bounds.clear_jump();
         self.clamp_scroll_to_last_layout();
         self.scroll_offset = self.scroll_offset.saturating_add(rows);
         self.clamp_scroll_to_last_layout();
@@ -767,6 +866,7 @@ impl TuiAppState {
 
     /// Scroll forward (downward toward latest bottom rows) in the transcript by `rows`.
     pub fn scroll_down(&mut self, rows: usize) {
+        self.scroll_bounds.clear_jump();
         self.clamp_scroll_to_last_layout();
         self.scroll_offset = self.scroll_offset.saturating_sub(rows);
     }
@@ -793,6 +893,12 @@ impl TuiAppState {
         self.approval_modal
             .is_some()
             .then_some(self.approval_prompts)
+    }
+
+    /// The number of the visible `HostUiRequest` dialog that is open now.
+    pub(crate) fn open_host_ui_dialog(&self) -> Option<u64> {
+        (self.dock.pending_host_ui.is_some() && !self.host_ui_dialog.is_hidden())
+            .then_some(self.host_ui_dialogs)
     }
 
     /// Move the cursor up in the displayed approval dialog (display-only; `R16`).

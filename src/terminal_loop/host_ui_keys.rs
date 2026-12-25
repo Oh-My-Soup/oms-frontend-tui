@@ -15,6 +15,60 @@ use crate::{
     overlay::{HostUiDialogState, SelectionStep},
 };
 
+/// Semantic role of a physical key while a visible [`HostUiRequest`] dialog is active.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum HostUiKeyKind {
+    /// Temporarily hides/shows the dialog (`Alt+H`).
+    ToggleHide,
+    /// Moves the selection highlight without submitting (`Up`/`Down`/`PageUp`/`PageDown`/`Home`/`End`).
+    Navigate,
+    /// Edits the text field of a `PromptInput` dialog.
+    Input,
+    /// Submits, acknowledges, or dismisses the dialog (`Enter`, `Esc`, or `Space` on `Notify`).
+    Answer,
+    /// Unrelated key (e.g. typing prose while `SelectOption` or `Notify` is open).
+    Other,
+}
+
+/// Classify `key` against an open [`HostUiRequest`] for the answer guard.
+pub(super) fn classify_host_ui_key(request: &HostUiRequest, key: KeyEvent) -> HostUiKeyKind {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    if alt && !ctrl && matches!(key.code, KeyCode::Char('h' | 'H')) {
+        return HostUiKeyKind::ToggleHide;
+    }
+    match request {
+        HostUiRequest::SelectOption { .. } => match key.code {
+            KeyCode::Up
+            | KeyCode::Down
+            | KeyCode::PageUp
+            | KeyCode::PageDown
+            | KeyCode::Home
+            | KeyCode::End => HostUiKeyKind::Navigate,
+            KeyCode::Enter if key.modifiers.is_empty() => HostUiKeyKind::Answer,
+            KeyCode::Esc => HostUiKeyKind::Answer,
+            _ => HostUiKeyKind::Other,
+        },
+        HostUiRequest::PromptInput { .. } => match key.code {
+            KeyCode::Enter if key.modifiers.is_empty() => HostUiKeyKind::Answer,
+            KeyCode::Esc => HostUiKeyKind::Answer,
+            KeyCode::Backspace | KeyCode::Char('\u{8}' | '\u{7f}') => HostUiKeyKind::Input,
+            KeyCode::Char('u' | 'U') if ctrl && !alt => HostUiKeyKind::Input,
+            KeyCode::Char(ch) if (!ctrl && !alt) || is_altgr_text(ch, key.modifiers) => {
+                HostUiKeyKind::Input
+            }
+            _ => HostUiKeyKind::Other,
+        },
+        HostUiRequest::Notify { .. } => match key.code {
+            KeyCode::Enter | KeyCode::Char(' ') if key.modifiers.is_empty() => {
+                HostUiKeyKind::Answer
+            }
+            KeyCode::Esc => HostUiKeyKind::Answer,
+            _ => HostUiKeyKind::Other,
+        },
+    }
+}
+
 /// Handle a key event for an active `dock.pending_host_ui` dialog.
 ///
 /// Returns `Some(outcome)` when the dialog consumed the key, or `None` when no `HostUiRequest`
@@ -41,52 +95,59 @@ pub(super) fn dispatch_host_ui_key(
     }
 
     match &request {
-        HostUiRequest::SelectOption { options, .. } => {
-            if state.host_ui_dialog.is_editing_note() {
-                return Some(dispatch_text_edit_key(
-                    &mut state.host_ui_dialog,
-                    key,
-                    options.len(),
-                ));
+        HostUiRequest::SelectOption { options, .. } => match key.code {
+            KeyCode::Up => {
+                state
+                    .host_ui_dialog
+                    .step_option(SelectionStep::Previous, options.len());
+                Some(KeyDispatchOutcome::None)
             }
-            match key.code {
-                KeyCode::Up => {
-                    state
-                        .host_ui_dialog
-                        .step_option(SelectionStep::Previous, options.len());
-                    Some(KeyDispatchOutcome::None)
-                }
-                KeyCode::Down => {
-                    state
-                        .host_ui_dialog
-                        .step_option(SelectionStep::Next, options.len());
-                    Some(KeyDispatchOutcome::None)
-                }
-                KeyCode::Char(' ') if !ctrl && !alt => {
-                    state.host_ui_dialog.toggle_current_option(options.len());
-                    Some(KeyDispatchOutcome::None)
-                }
-                KeyCode::Char('n' | 'N') if !ctrl && !alt => {
-                    state.host_ui_dialog.begin_option_note(options.len());
-                    Some(KeyDispatchOutcome::None)
-                }
-                KeyCode::Enter if key.modifiers.is_empty() => {
-                    let response = state.host_ui_dialog.build_accept_response(&request);
-                    state.resolve_pending_host_ui();
-                    Some(KeyDispatchOutcome::Action(TuiAction::HostUiResponded(
-                        response,
-                    )))
-                }
-                KeyCode::Esc => {
-                    let response = HostUiDialogState::build_dismiss_response(&request);
-                    state.resolve_pending_host_ui();
-                    Some(KeyDispatchOutcome::Action(TuiAction::HostUiResponded(
-                        response,
-                    )))
-                }
-                _ => Some(KeyDispatchOutcome::None),
+            KeyCode::Down => {
+                state
+                    .host_ui_dialog
+                    .step_option(SelectionStep::Next, options.len());
+                Some(KeyDispatchOutcome::None)
             }
-        }
+            KeyCode::PageUp => {
+                state
+                    .host_ui_dialog
+                    .step_option(SelectionStep::PreviousPage, options.len());
+                Some(KeyDispatchOutcome::None)
+            }
+            KeyCode::PageDown => {
+                state
+                    .host_ui_dialog
+                    .step_option(SelectionStep::NextPage, options.len());
+                Some(KeyDispatchOutcome::None)
+            }
+            KeyCode::Home => {
+                state
+                    .host_ui_dialog
+                    .step_option(SelectionStep::First, options.len());
+                Some(KeyDispatchOutcome::None)
+            }
+            KeyCode::End => {
+                state
+                    .host_ui_dialog
+                    .step_option(SelectionStep::Last, options.len());
+                Some(KeyDispatchOutcome::None)
+            }
+            KeyCode::Enter if key.modifiers.is_empty() => {
+                let response = state.host_ui_dialog.build_accept_response(&request);
+                state.resolve_pending_host_ui();
+                Some(KeyDispatchOutcome::Action(TuiAction::HostUiResponded(
+                    response,
+                )))
+            }
+            KeyCode::Esc => {
+                let response = HostUiDialogState::build_dismiss_response(&request);
+                state.resolve_pending_host_ui();
+                Some(KeyDispatchOutcome::Action(TuiAction::HostUiResponded(
+                    response,
+                )))
+            }
+            _ => Some(KeyDispatchOutcome::None),
+        },
         HostUiRequest::PromptInput { .. } => match key.code {
             KeyCode::Enter if key.modifiers.is_empty() => {
                 let response = state.host_ui_dialog.build_accept_response(&request);
@@ -134,32 +195,4 @@ pub(super) fn dispatch_host_ui_key(
             _ => Some(KeyDispatchOutcome::None),
         },
     }
-}
-
-fn dispatch_text_edit_key(
-    dialog: &mut HostUiDialogState,
-    key: KeyEvent,
-    option_count: usize,
-) -> KeyDispatchOutcome {
-    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-    let alt = key.modifiers.contains(KeyModifiers::ALT);
-    match key.code {
-        KeyCode::Enter if key.modifiers.is_empty() => {
-            dialog.commit_option_note(option_count);
-        }
-        KeyCode::Esc => {
-            dialog.cancel_option_note();
-        }
-        KeyCode::Backspace | KeyCode::Char('\u{8}' | '\u{7f}') => {
-            dialog.backspace();
-        }
-        KeyCode::Char('u' | 'U') if ctrl && !alt => {
-            dialog.clear_input();
-        }
-        KeyCode::Char(ch) if (!ctrl && !alt) || is_altgr_text(ch, key.modifiers) => {
-            dialog.push_char(ch);
-        }
-        _ => {}
-    }
-    KeyDispatchOutcome::None
 }

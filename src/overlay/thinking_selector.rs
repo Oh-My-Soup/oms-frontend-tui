@@ -1,4 +1,4 @@
-//! Interactive Thinking Effort Selector overlay (`P0-25`).
+//! Interactive Thinking Effort Selector overlay.
 
 use super::{SelectionStep, filter::FilterInput};
 use crate::theme::ThinkingEffort;
