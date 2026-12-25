@@ -7,5 +7,5 @@ indent_string = "    "
 reorder_arrays = true
 
 [[rule]]
-include = ["**/oms-module.toml"]
+include = ["oms-module.toml"]
 formatting = { reorder_arrays = false }

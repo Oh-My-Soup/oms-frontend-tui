@@ -10,6 +10,7 @@ use serde_json::Value;
 use thiserror::Error;
 
 use super::chord::{KeyChord, KeyChordParseError};
+use crate::tsp::sanitize_single_line;
 
 /// Maximum `keybindings.yml` file size accepted before failing closed (`CS-37`).
 pub const MAX_KEYBINDINGS_FILE_BYTES: usize = 128 * 1024;
@@ -60,7 +61,7 @@ fn parse_json_keybindings(
 ) -> Result<BTreeMap<String, Vec<KeyChord>>, KeybindingLoadError> {
     let parsed: Value = serde_json::from_str(raw).map_err(|err| KeybindingLoadError::Syntax {
         line: 1,
-        detail: err.to_string(),
+        detail: sanitize_single_line(&err.to_string()),
     })?;
     let Some(obj) = parsed.as_object() else {
         return Err(KeybindingLoadError::Syntax {
@@ -82,9 +83,12 @@ fn parse_json_keybindings(
                 let mut list = Vec::with_capacity(items.len().min(MAX_CHORDS_PER_ACTION));
                 for item in items.iter().take(MAX_CHORDS_PER_ACTION) {
                     let Some(chord_str) = item.as_str() else {
+                        let safe_action = sanitize_single_line(&action);
                         return Err(KeybindingLoadError::Syntax {
                             line: 1,
-                            detail: format!("action `{action}` array elements must be strings"),
+                            detail: format!(
+                                "action `{safe_action}` array elements must be strings"
+                            ),
                         });
                     };
                     list.push(parse_chord_for(&action, chord_str)?);
@@ -92,9 +96,12 @@ fn parse_json_keybindings(
                 list
             }
             _ => {
+                let safe_action = sanitize_single_line(&action);
                 return Err(KeybindingLoadError::Syntax {
                     line: 1,
-                    detail: format!("action `{action}` must be a chord string or array of strings"),
+                    detail: format!(
+                        "action `{safe_action}` must be a chord string or array of strings"
+                    ),
                 });
             }
         };
@@ -185,7 +192,7 @@ fn parse_yaml_keybindings(
 
 fn parse_chord_for(action: &str, raw: &str) -> Result<KeyChord, KeybindingLoadError> {
     KeyChord::parse(raw).map_err(|source| KeybindingLoadError::InvalidChord {
-        action: action.to_owned(),
+        action: sanitize_single_line(action),
         source,
     })
 }

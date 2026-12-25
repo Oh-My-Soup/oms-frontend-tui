@@ -488,7 +488,7 @@ fn status_bar_presets_and_segment_registry_render_telemetry_and_preserve_approva
         thinking_effort: ThinkingEffort::High,
         cwd_display: "/home/ada/oms",
         home_dir: Some("/home/ada"),
-        git_branch: Some("feat/parity-wave-2"),
+        git_branch: Some("feat/status-presets"),
         git_dirty: true,
         context_used_tokens: 64_000,
         context_window_tokens: 128_000,
@@ -530,7 +530,7 @@ fn status_bar_presets_and_segment_registry_render_telemetry_and_preserve_approva
     assert!(detailed_text.contains("YOLO"), "{detailed_text}");
     assert!(detailed_text.contains("[NORMAL]"), "{detailed_text}");
     assert!(
-        detailed_text.contains("feat/parity-wave-2*"),
+        detailed_text.contains("feat/status-presets*"),
         "{detailed_text}"
     );
     assert!(detailed_text.contains("$0.0825"), "{detailed_text}");

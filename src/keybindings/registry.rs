@@ -8,6 +8,7 @@ use super::{
     chord::KeyChord,
     parser::{KeybindingLoadError, parse_keybindings_yaml_or_json},
 };
+use crate::tsp::sanitize_single_line;
 
 /// Scope in which a keybinding is evaluated for conflict detection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -222,7 +223,7 @@ impl KeyActionId {
         }
     }
 
-    /// Default chords matching Wave 1 + Wave 2A bindings.
+    /// Default chords for this action.
     pub fn default_chords(self) -> Vec<KeyChord> {
         match self {
             Self::AppInterrupt => vec![KeyChord::plain(KeyCode::Esc)],
@@ -316,7 +317,7 @@ impl Default for KeybindingMap {
 }
 
 impl KeybindingMap {
-    /// Construct the default keybinding map matching Wave 1 + Wave 2A shortcuts.
+    /// Construct the default keybinding map with all built-in shortcuts.
     pub fn defaults() -> Self {
         let mut bindings = BTreeMap::new();
         for action in KeyActionId::ALL {
@@ -338,7 +339,7 @@ impl KeybindingMap {
                 map.bindings.insert(action, chords);
                 map.overridden.insert(action, true);
             } else {
-                map.unknown_actions.push(raw_name);
+                map.unknown_actions.push(sanitize_single_line(&raw_name));
             }
         }
         Ok(map)

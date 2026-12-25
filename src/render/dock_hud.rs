@@ -249,7 +249,10 @@ pub(super) fn render_steering_queue_widget(
         .keybindings
         .bindings_for(crate::keybindings::KeyActionId::AppMessageDequeue)
         .first()
-        .map_or_else(|| "Alt+Up".to_owned(), |chord| chord.display_label());
+        .map_or_else(
+            || "Alt+Up".to_owned(),
+            |chord| sanitize_single_line(&chord.display_label()),
+        );
     lines.push(Line::from(Span::styled(
         clip_to_cols(
             &format!("  {elbow} {dequeue_label} to dequeue & edit"),

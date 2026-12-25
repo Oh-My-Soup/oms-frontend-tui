@@ -15,7 +15,7 @@ pub const BUILTIN_THEME_COUNT: usize = 103;
 const DEFAULTS_THEMES_JSON: &str = include_str!("defaults_data.json");
 
 /// All 103 canonical built-in theme names (`dark`, `light`, `alabaster`, `amethyst` lead for
-/// Wave 1 cycling backwards-compatibility, followed alphabetically by the remaining 99 palettes).
+/// cycling backwards-compatibility, followed alphabetically by the remaining 99 palettes).
 pub const BUILTIN_THEME_NAMES: [&str; BUILTIN_THEME_COUNT] = [
     "dark",
     "light",

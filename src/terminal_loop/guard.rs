@@ -16,7 +16,7 @@ use super::panic_report;
 use crate::terminal_caps::ViewportMode;
 
 /// RAII terminal mode guard entering raw mode, optional alternate screen (`Fullscreen` vs `Inline`),
-/// bracketed paste, optional mouse capture (`P0-26`), and best-effort Kitty keyboard enhancement on
+/// bracketed paste, optional mouse capture, and best-effort Kitty keyboard enhancement on
 /// creation, and unconditionally restoring everything on `restore()` or `Drop` (including panics).
 pub struct TerminalGuard {
     active: bool,

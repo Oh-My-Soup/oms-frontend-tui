@@ -5,6 +5,8 @@ use std::fmt;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use thiserror::Error;
 
+use crate::tsp::{is_unicode_bidi_control, sanitize_single_line};
+
 /// Error returned when parsing a key chord string such as `"ctrl+q"` or `"alt+/"`.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum KeyChordParseError {
@@ -83,14 +85,24 @@ impl KeyChord {
                 "alt" | "opt" | "option" | "meta" => modifiers |= KeyModifiers::ALT,
                 "shift" => modifiers |= KeyModifiers::SHIFT,
                 "super" | "cmd" | "command" | "win" => modifiers |= KeyModifiers::SUPER,
-                "" => return Err(KeyChordParseError::MissingKey(trimmed.to_owned())),
-                other => return Err(KeyChordParseError::UnknownModifier(other.to_owned())),
+                "" => {
+                    return Err(KeyChordParseError::MissingKey(sanitize_single_line(
+                        trimmed,
+                    )));
+                }
+                other => {
+                    return Err(KeyChordParseError::UnknownModifier(sanitize_single_line(
+                        other,
+                    )));
+                }
             }
         }
 
         let key_token = last_token.trim();
         if key_token.is_empty() {
-            return Err(KeyChordParseError::MissingKey(trimmed.to_owned()));
+            return Err(KeyChordParseError::MissingKey(sanitize_single_line(
+                trimmed,
+            )));
         }
 
         // Normalize `shift+tab` to crossterm's `BackTab` representation for uniform matching.
@@ -250,11 +262,11 @@ fn parse_key_code(token: &str) -> Result<KeyCode, KeyChordParseError> {
             }
             let mut chars = token.chars();
             if let (Some(ch), None) = (chars.next(), chars.next()) {
-                if !ch.is_control() {
+                if !ch.is_control() && !is_unicode_bidi_control(ch) {
                     return Ok(KeyCode::Char(ch.to_ascii_lowercase()));
                 }
             }
-            Err(KeyChordParseError::UnknownKey(token.to_owned()))
+            Err(KeyChordParseError::UnknownKey(sanitize_single_line(token)))
         }
     }
 }
@@ -278,6 +290,7 @@ fn format_key_code(code: KeyCode) -> String {
         KeyCode::PageDown => "PageDown".to_owned(),
         KeyCode::F(num) => format!("F{num}"),
         KeyCode::Char(' ') => "Space".to_owned(),
+        KeyCode::Char(ch) if ch.is_control() || is_unicode_bidi_control(ch) => "?".to_owned(),
         KeyCode::Char(ch) if ch.is_ascii_alphabetic() => ch.to_ascii_uppercase().to_string(),
         KeyCode::Char(ch) => ch.to_string(),
         _ => "?".to_owned(),
@@ -303,6 +316,7 @@ fn canonical_key_code(code: KeyCode) -> String {
         KeyCode::PageDown => "pageDown".to_owned(),
         KeyCode::F(num) => format!("f{num}"),
         KeyCode::Char(' ') => "space".to_owned(),
+        KeyCode::Char(ch) if ch.is_control() || is_unicode_bidi_control(ch) => "unknown".to_owned(),
         KeyCode::Char(ch) => ch.to_ascii_lowercase().to_string(),
         _ => "unknown".to_owned(),
     }

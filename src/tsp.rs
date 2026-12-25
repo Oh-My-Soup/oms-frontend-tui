@@ -175,6 +175,15 @@ pub(crate) fn sanitize_approval_text(input: &str) -> String {
     sanitize_terminal_text(&printable)
 }
 
+/// Sanitize a single-line approval identifier (such as `tool_id` or `approval_id`) without
+/// allowing an unterminated escape sequence to swallow its trailing text (`R16`).
+pub(crate) fn sanitize_approval_single_line(input: &str) -> String {
+    sanitize_approval_text(input)
+        .replace(['\n', '\t'], " ")
+        .trim()
+        .to_owned()
+}
+
 /// Whether `ch` is a Unicode bidirectional override, embedding, isolate, or directional mark
 /// that can visually spoof URLs, filenames, or terminal output (`R16`).
 pub(crate) const fn is_unicode_bidi_control(ch: char) -> bool {

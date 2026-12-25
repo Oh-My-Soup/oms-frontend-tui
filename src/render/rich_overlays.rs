@@ -1,4 +1,4 @@
-//! Renderers for Wave 2A rich overlays: binding-aware `/hotkeys`, `/context` token breakdown +
+//! Renderers for rich overlays: binding-aware `/hotkeys`, `/context` token breakdown +
 //! subagent tree, visual branch graph (`Alt+B`), `/btw` side-panel, `/copy [code|cmd|link]`,
 //! `/open` link browser, and the 6-scene interactive setup wizard.
 
@@ -48,7 +48,7 @@ pub(super) fn render_hotkeys_overlay<'state>(
                     .add_modifier(Modifier::BOLD),
             ),
             Span::styled(
-                format!("{:<18} ", row.keys_label),
+                format!("{:<18} ", sanitize_single_line(&row.keys_label)),
                 style(
                     theme,
                     if row.has_conflict {
@@ -94,7 +94,7 @@ pub(super) fn render_hotkeys_overlay<'state>(
             format!(
                 "Conflict ({} total): {} bound to {names}",
                 conflicts.len(),
-                first.chord.display_label()
+                sanitize_single_line(&first.chord.display_label())
             ),
             style(theme, theme.error).add_modifier(Modifier::BOLD),
         ));

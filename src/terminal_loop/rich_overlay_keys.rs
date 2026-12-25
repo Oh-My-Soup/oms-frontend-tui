@@ -1,4 +1,4 @@
-//! Specialized keyboard dispatch for Wave 2A overlays: `/btw` side-panel, 6-scene setup wizard,
+//! Specialized keyboard dispatch for rich overlays: `/btw` side-panel, 6-scene setup wizard,
 //! and enhanced `Alt+/` incremental transcript search navigation.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};

@@ -526,7 +526,7 @@ fn ten_tab_settings_and_reload_modes_operate_accurately() {
     }
     assert_eq!(visited, SettingsTab::ALL);
 
-    // BackTab steps back to Tasks, Appearance tab shows Wave 2A settings
+    // BackTab steps back to Tasks, Appearance tab shows extended settings
     dispatch_terminal_key(&mut state, press(KeyCode::BackTab));
     assert!(matches!(
         state.overlay(),

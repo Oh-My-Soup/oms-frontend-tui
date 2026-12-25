@@ -1,4 +1,4 @@
-//! Interactive panels and overlays displayed above the composer (`P0-21`, `P0-24`, `P0-25`).
+//! Interactive panels and overlays displayed above the composer.
 //!
 //! **Security Note (`R16`)**: only the keyboard and the host at startup open a panel. Updates of the
 //! runtime can fill one that is open, but no update opens one. An approval prompt ALWAYS comes
@@ -24,7 +24,6 @@ mod thinking_selector;
 mod transcript_search;
 mod tree_overlay;
 
-pub(crate) use self::settings_panel::{PendingChanges, ValueStep};
 pub use self::{
     branch_graph::{BranchGraphNode, BranchGraphOverlay, BranchGraphRow, MAX_BRANCH_GRAPH_NODES},
     btw_panel::{BtwPanelOverlay, BtwStatus, MAX_BTW_ANSWER_BYTES},
@@ -53,6 +52,10 @@ pub use self::{
         TranscriptSearchOverlay,
     },
     tree_overlay::{MAX_TREE_OVERLAY_NODES, TreeFilter, TreeNodeEntry, TreeNodeRole, TreeOverlay},
+};
+pub(crate) use self::{
+    link_browser::is_safe_link_url,
+    settings_panel::{PendingChanges, ValueStep},
 };
 
 /// The panel that is open.

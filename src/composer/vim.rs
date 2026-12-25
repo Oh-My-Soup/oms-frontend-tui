@@ -1,5 +1,5 @@
 //! Full Vim modal composer state machine (`Normal`, `Insert`, `Visual`, `VisualLine`,
-//! `CommandLine`), numeric counts, operator-pending state, and yank/paste register (`P1-18`).
+//! `CommandLine`), numeric counts, operator-pending state, and yank/paste register.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
@@ -11,6 +11,7 @@ use super::{
         motion_w, next_grapheme_in_line, prev_grapheme_in_line,
     },
 };
+use crate::tsp::is_unicode_bidi_control;
 
 /// Upper bound on numeric Vim counts (`CS-37`).
 pub const MAX_VIM_COUNT: usize = 10_000;
@@ -100,7 +101,7 @@ impl Default for VimComposerState {
 }
 
 impl VimComposerState {
-    /// Construct a Vim composer state (`enabled = false` by default for Wave 1 compatibility).
+    /// Construct a Vim composer state (`enabled = false` by default).
     pub const fn new(enabled: bool) -> Self {
         Self {
             enabled,
@@ -301,7 +302,9 @@ impl VimComposerState {
                 };
                 VimDispatchResult::Consumed(action)
             }
-            KeyCode::Char(ch) if !ctrl && !alt && !ch.is_control() => {
+            KeyCode::Char(ch)
+                if !ctrl && !alt && !ch.is_control() && !is_unicode_bidi_control(ch) =>
+            {
                 if self.command_buffer.len().saturating_add(ch.len_utf8()) <= MAX_VIM_COMMAND_BYTES
                 {
                     self.command_buffer.push(ch);

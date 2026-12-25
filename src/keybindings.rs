@@ -1,5 +1,5 @@
 //! User-editable keybinding configuration (`keybindings.yml`), chord parsing, conflict
-//! detection, and binding-aware `/hotkeys` rendering (`P1-18`).
+//! detection, and binding-aware `/hotkeys` rendering.
 
 mod chord;
 mod parser;

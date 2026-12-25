@@ -67,7 +67,7 @@ pub enum TranscriptGroupItem {
 /// Collapse runs of 2 or more consecutive completed `read_file` entries when `enabled` is `true`.
 ///
 /// Single `read_file` calls and pending/in-flight calls always remain `TranscriptGroupItem::Single`
-/// so live spinners and Wave 1 single-tool snapshots render untouched.
+/// so live spinners and single-tool snapshots render untouched.
 pub fn collapse_consecutive_reads(
     entries: &[TranscriptEntry],
     enabled: bool,

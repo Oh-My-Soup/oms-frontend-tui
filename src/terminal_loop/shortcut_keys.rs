@@ -1,5 +1,5 @@
 //! Unified `KeybindingMap`-driven shortcut dispatch, mid-turn steering / follow-up queue
-//! dispatch (`Ctrl+Enter`, `Ctrl+Q`, `Alt+Up`), and Vim modal composer dispatch (`P1-18`).
+//! dispatch (`Ctrl+Enter`, `Ctrl+Q`, `Alt+Up`), and Vim modal composer dispatch.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
@@ -89,7 +89,7 @@ pub(super) fn dispatch_steering_key(
         let turn_active =
             state.dock.active_turn_id.is_some() || state.chrome.turn_started_at_ms.is_some();
         // When a turn is active (or follow-up was rebound away from `Ctrl+Q`), a non-empty draft
-        // queues a follow-up message. When idle on default `Ctrl+Q`, preserve Wave 1 quit behavior.
+        // queues a follow-up message. When idle on default `Ctrl+Q`, preserve standard quit behavior.
         if !state.composer.is_empty() && (turn_active || !is_ctrl_q) {
             let candidate = state.composer.expanded_text();
             if state
@@ -137,7 +137,7 @@ pub(super) fn dispatch_steering_key(
 
 /// Evaluate all Step 5 shortcuts strictly through `state.keybindings` (`keybindings.yml`),
 /// honoring user overrides, explicit unbinding (`[]`), Vim Normal-mode `Ctrl+R` redo, and
-/// Wave 1 composer ergonomics (`Alt+B` word-left, `Ctrl+D` delete-char, `Ctrl+Home`/`End`).
+/// standard composer ergonomics (`Alt+B` word-left, `Ctrl+D` delete-char, `Ctrl+Home`/`End`).
 pub(super) fn dispatch_keybound_shortcuts(
     state: &mut TuiAppState,
     key: KeyEvent,
@@ -219,7 +219,7 @@ fn matches_step5_action(state: &TuiAppState, action: KeyActionId, key: KeyEvent)
         }
         KeyActionId::AppTreeGraph => {
             // Default `Alt+B` opens the Visual Branch Graph only when composer is empty; on a
-            // non-empty draft it falls through to Wave 1 `move_word_left()`. Explicit overrides
+            // non-empty draft it falls through to `move_word_left()`. Explicit overrides
             // to other chords work regardless of draft content.
             let is_default_alt_b =
                 alt && !ctrl && !shift && matches!(key.code, KeyCode::Char('b' | 'B'));

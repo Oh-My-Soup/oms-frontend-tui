@@ -175,7 +175,7 @@ pub(crate) fn extract_safe_links(text: &str) -> Vec<(String, String)> {
     results
 }
 
-fn is_safe_link_url(url: &str) -> bool {
+pub(crate) fn is_safe_link_url(url: &str) -> bool {
     if url.is_empty() || url.len() > 2_048 {
         return false;
     }

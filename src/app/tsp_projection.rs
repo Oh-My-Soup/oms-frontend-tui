@@ -6,7 +6,9 @@ use serde_json::{Value, json};
 use super::{TranscriptEntry, TuiAppState};
 use crate::{
     overlay::Overlay,
-    tsp::{SurfaceRegion, TspFrame, TspVerb, sanitize_approval_text},
+    tsp::{
+        SurfaceRegion, TspFrame, TspVerb, sanitize_approval_single_line, sanitize_approval_text,
+    },
 };
 
 impl TuiAppState {
@@ -86,10 +88,10 @@ impl TuiAppState {
                 json!({
                     "surface_id": surface_id,
                     "modal": "trusted_approval",
-                    "approval_id": modal.request.approval_id,
+                    "approval_id": sanitize_approval_single_line(&modal.request.approval_id),
                     "severity": modal.request.severity,
                     "summary": sanitize_approval_text(&modal.request.summary),
-                    "tool_id": modal.request.binding.tool_id,
+                    "tool_id": sanitize_approval_single_line(&modal.request.binding.tool_id),
                     "lease_epoch": modal.request.binding.lease_epoch.as_u64(),
                 }),
             ));

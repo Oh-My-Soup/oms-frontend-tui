@@ -5,25 +5,34 @@
 #![forbid(unsafe_code)]
 
 use std::{
+    collections::BTreeMap,
     fmt::Write as _,
     fs,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use oms_contracts::{EngineEvent, RunId, SessionId, TurnId};
+use oms_contracts::{
+    ApprovalRequest, ApprovalSeverity, ArtifactDigest, AuthorizationBinding, BranchId,
+    CapabilityEpoch, ContentDigest, EngineEvent, LeaseEpoch, LogicalCallId, PolicyEpoch,
+    ResourceHandleId, RunId, SessionId, SpeculationClass, TurnId,
+};
 use oms_frontend_tui::{
-    AutoThemeSelector, ComposerEditor, CopyExtractKind, CopyExtractorOverlay,
-    InteractiveRuntimeUpdate, InteractiveTuiSession, KeyDispatchOutcome, KeybindingProfile,
-    KeybindingScope, LinkBrowserOverlay, MAX_TRANSCRIPT_SEARCH_MATCHES, NoticeLevel, OmsTheme,
-    Overlay, RgbColor, SetupAuthMethod, SetupWizardResult, SteeringKind, SymbolPreset,
-    ThemeAppearance, ThemeError, ThinkingEffort, TranscriptEntry, TranscriptSearchOverlay,
+    AutoThemeSelector, ComposerEditor, CopyExtractKind, CopyExtractorOverlay, HostUiDialogState,
+    InteractiveRuntimeUpdate, InteractiveTuiSession, KeyChord, KeyChordParseError,
+    KeyDispatchOutcome, KeybindingLoadError, KeybindingMap, KeybindingProfile, KeybindingScope,
+    LinkBrowserOverlay, MAX_TRANSCRIPT_SEARCH_MATCHES, NoticeLevel, OmsTheme, Overlay,
+    RenderedHyperlink, RgbColor, SettingKey, SetupAuthMethod, SetupWizardResult,
+    SkillCompletionEntry, SlashCommandEffect, SteeringKind, SurfaceRegion, SymbolPreset,
+    TerminalCapabilities, ThemeAppearance, ThemeError, ThinkingEffort, TranscriptEntry,
+    TranscriptSearchOverlay, TreeFilter, TreeNodeEntry, TreeNodeRole, TreeOverlay,
     TrustedTuiApprovalChannel, TuiAction, TuiAppState, UiChromeConfig, VimCommandAction,
     VimComposerState, VimDispatchResult, VimMode, WorkerRequest, buffer_to_string,
-    dispatch_terminal_key, encode_osc8_hyperlink, load_custom_theme_from_dir,
-    render_oh_my_soup_to_test_buffer,
+    decode_tsp_frame, dispatch_terminal_key, encode_osc8_hyperlink, encode_tsp_frame,
+    load_custom_theme_from_dir, render_oh_my_soup_frame_with_metrics,
+    render_oh_my_soup_to_test_buffer, write_osc8_hyperlinks,
 };
-use ratatui::style::Modifier;
+use ratatui::{Terminal, backend::TestBackend, style::Modifier};
 use tokio::sync::{mpsc, watch};
 
 fn press(code: KeyCode) -> KeyEvent {
@@ -826,4 +835,410 @@ fn transcript_search_highlights_trimmed_queries_and_focuses_newest_match_at_cap(
         selected_hit.entry_index, active_span.entry_index,
         "selection must sync to the newest indexed match when match cap is hit"
     );
+}
+
+#[test]
+fn approval_dialog_and_tsp_layer_preserve_printable_suffix_after_unterminated_escape_in_ids() {
+    let mut state = TuiAppState::oh_my_soup();
+    state.chrome.show_welcome = false;
+    state.show_approval_modal(ApprovalRequest {
+        approval_id: "appr-1\u{009D}__hidden_id".to_owned(),
+        severity: ApprovalSeverity::High,
+        summary: "Run command\x1b]__hidden_summary".to_owned(),
+        requested_capabilities: Vec::new(),
+        binding: AuthorizationBinding {
+            module_digest: ArtifactDigest::sha256_of(b"mod"),
+            tool_id: "read_file\x1b]__exec_shell".to_owned(),
+            finalized_op_digest: ContentDigest::sha256_of(b"op"),
+            resolved_resource_ids: vec![ResourceHandleId::new("workspace").unwrap()],
+            logical_call_id: LogicalCallId::new(1),
+            session_id: SessionId::initial(),
+            branch_id: BranchId::initial(),
+            lease_epoch: LeaseEpoch::initial(),
+            policy_epoch: PolicyEpoch::initial(),
+            capability_epoch: CapabilityEpoch::initial(),
+        },
+        speculation_class: SpeculationClass::None,
+    });
+
+    let snap = screen(&state, 120, 24);
+    assert!(
+        snap.contains("__exec_shell"),
+        "approval dialog hid tool_id suffix after unterminated escape:\n{snap}"
+    );
+    assert!(
+        snap.contains("__hidden_id"),
+        "approval dialog hid approval_id suffix after unterminated C1 OSC:\n{snap}"
+    );
+    assert!(
+        snap.contains("__hidden_summary"),
+        "approval dialog hid summary suffix after unterminated escape:\n{snap}"
+    );
+    assert!(!snap.contains(['\x1b', '\u{009D}']));
+
+    let frames = state.project_tsp_frames("surf-1");
+    let layer = frames
+        .iter()
+        .find(|frame| frame.region == Some(SurfaceRegion::Layer))
+        .expect("approval modal must project a TSP Layer frame");
+    let wire = encode_tsp_frame(layer).expect("encode TSP layer frame");
+    let decoded = decode_tsp_frame(&wire).expect("decode TSP layer frame");
+    let tool_id = decoded.body["tool_id"].as_str().expect("tool_id string");
+    let approval_id = decoded.body["approval_id"]
+        .as_str()
+        .expect("approval_id string");
+    assert!(
+        tool_id.contains("__exec_shell"),
+        "TSP Layer hid tool_id suffix: {tool_id:?}"
+    );
+    assert!(
+        approval_id.contains("__hidden_id"),
+        "TSP Layer hid approval_id suffix: {approval_id:?}"
+    );
+    assert!(!tool_id.contains('\x1b'));
+    assert!(!approval_id.contains('\u{009D}'));
+}
+
+#[test]
+fn osc8_hyperlink_encoder_and_markdown_links_reject_escape_injection_and_unsafe_uri_schemes() {
+    // Control/CSI/Bidi bytes in visible `text` must never pass through `encode_osc8_hyperlink`.
+    let csi_label = encode_osc8_hyperlink("x\x1b[2J", "https://example.com", None);
+    assert!(
+        !csi_label.contains('\x1b'),
+        "raw CSI leaked through encode_osc8_hyperlink: {csi_label:?}"
+    );
+    assert_eq!(csi_label, "x");
+
+    let bidi_label = encode_osc8_hyperlink("x\u{202E}y", "https://example.com", Some("id1"));
+    assert!(
+        !bidi_label.contains('\x1b') && !bidi_label.contains('\u{202E}'),
+        "bidi or OSC8 leaked through encode_osc8_hyperlink: {bidi_label:?}"
+    );
+    assert_eq!(bidi_label, "xy");
+
+    // Markdown parser must only emit OSC 8 links for allowlisted safe URI schemes.
+    let mut state = TuiAppState::oh_my_soup();
+    state.chrome.show_welcome = false;
+    state.transcript.push(TranscriptEntry::Assistant {
+        turn_id: TurnId::new(1),
+        text: concat!(
+            "Unsafe [open](javascript:alert(1)) ",
+            "[share](smb://host/share) ",
+            "[inline](data:text/html,hi) ",
+            "[ws](https://example.com/a b) ",
+            "Safe [docs](https://example.com/docs)"
+        )
+        .to_owned(),
+        completed: true,
+        finish_reason: None,
+    });
+
+    let backend = TestBackend::new(120, 18);
+    let mut terminal = Terminal::new(backend).expect("test terminal");
+    let mut metrics = oms_frontend_tui::FrameLayoutMetrics::default();
+    terminal
+        .draw(|frame| {
+            metrics = render_oh_my_soup_frame_with_metrics(frame, &state, None);
+        })
+        .expect("draw markdown");
+
+    assert_eq!(
+        metrics.hyperlinks.len(),
+        1,
+        "only safe https link should emit OSC 8 metadata: {:?}",
+        metrics.hyperlinks
+    );
+    assert_eq!(metrics.hyperlinks[0].url, "https://example.com/docs");
+
+    // Defense-in-depth: `write_osc8_hyperlinks` refuses crafted unsafe label or scheme entries.
+    let mut sink = Vec::new();
+    let crafted = vec![
+        RenderedHyperlink {
+            col: 0,
+            row: 0,
+            label: "x\x1b[2J".to_owned(),
+            url: "https://example.com".to_owned(),
+            id: "k1".to_owned(),
+            osc8: "\x1b]8;id=k1;https://example.com\x1b\\x\x1b[2J\x1b]8;;\x1b\\".to_owned(),
+        },
+        RenderedHyperlink {
+            col: 0,
+            row: 1,
+            label: "bad".to_owned(),
+            url: "javascript:alert(1)".to_owned(),
+            id: "k2".to_owned(),
+            osc8: "\x1b]8;id=k2;javascript:alert(1)\x1b\\bad\x1b]8;;\x1b\\".to_owned(),
+        },
+    ];
+    write_osc8_hyperlinks(&mut sink, &crafted, &OmsTheme::dark(), false, None)
+        .expect("write_osc8_hyperlinks");
+    assert!(
+        sink.is_empty(),
+        "crafted unsafe hyperlinks must not emit bytes to stdout: {:?}",
+        String::from_utf8_lossy(&sink)
+    );
+}
+
+#[test]
+fn keybindings_theme_errors_and_input_buffers_reject_and_sanitize_bidi_and_ansi_controls() {
+    // KeyChord::parse rejects Unicode Bidi format controls and sanitizes error text.
+    let bidi_chord_err =
+        KeyChord::parse("ctrl+\u{202E}").expect_err("bidi override must be rejected in KeyChord");
+    assert!(matches!(bidi_chord_err, KeyChordParseError::UnknownKey(_)));
+    assert!(!bidi_chord_err.to_string().contains('\u{202E}'));
+
+    let yaml_err = KeybindingMap::from_yaml_str("app.message.dequeue: \"ctrl+\u{202E}\"\n")
+        .expect_err("keybindings.yml with bidi chord must fail closed");
+    assert!(matches!(yaml_err, KeybindingLoadError::InvalidChord { .. }));
+    assert!(!yaml_err.to_string().contains('\u{202E}'));
+
+    // Unknown action names are sanitized before retention.
+    let map = KeybindingMap::from_yaml_str("unknown.\x1b[31m\u{202E}act: \"alt+x\"\n")
+        .expect("unknown action parses with sanitized diagnostic");
+    assert_eq!(map.unknown_actions(), &["unknown.act".to_owned()]);
+
+    // Defense-in-depth: directly constructed Bidi KeyChord never emits raw Bidi in display_label.
+    let direct_bidi = KeyChord::new(KeyCode::Char('\u{202E}'), KeyModifiers::CONTROL);
+    assert!(!direct_bidi.display_label().contains('\u{202E}'));
+
+    // ThemeError::InvalidColor strips ANSI and Bidi controls from invalid color tokens.
+    let bad_theme = custom_theme_json("bad-colors", r"#oops\u001b[31m\u202E", "#101218");
+    let theme_err = OmsTheme::from_json_str(&bad_theme).expect_err("invalid color must error");
+    assert!(matches!(theme_err, ThemeError::InvalidColor { .. }));
+    let theme_err_msg = theme_err.to_string();
+    assert!(
+        !theme_err_msg.contains(['\x1b', '\u{202E}']),
+        "ThemeError leaked escapes/bidi: {theme_err_msg:?}"
+    );
+
+    // Interactive input buffers drop Unicode Bidi controls.
+    let mut vim = VimComposerState::new(true);
+    let mut editor = ComposerEditor::new();
+    vim.set_mode(VimMode::CommandLine);
+    vim.handle_key(&mut editor, press(KeyCode::Char('q')));
+    vim.handle_key(&mut editor, press(KeyCode::Char('\u{202E}')));
+    vim.handle_key(&mut editor, press(KeyCode::Char('\u{2066}')));
+    assert_eq!(vim.command_line(), Some("q"));
+
+    let mut host_ui = HostUiDialogState::default();
+    host_ui.push_char('o');
+    host_ui.push_char('\u{202E}');
+    host_ui.push_char('k');
+    assert_eq!(host_ui.input_text(), "ok");
+
+    let mut tree = TreeOverlay::new(
+        vec![TreeNodeEntry {
+            entry_id: 1,
+            parent_entry_id: None,
+            branch_id: BranchId::initial(),
+            depth: 0,
+            role: TreeNodeRole::User,
+            summary: "root".to_owned(),
+            label: None,
+            is_current: true,
+            timestamp_ms: 1,
+        }],
+        TreeFilter::All,
+    );
+    assert!(tree.start_label_edit());
+    tree.push_label_char('a');
+    tree.push_label_char('\u{202E}');
+    tree.push_label_char('b');
+    assert_eq!(tree.editing_label(), Some("ab"));
+
+    let mut state = TuiAppState::oh_my_soup();
+    dispatch_terminal_key(&mut state, press(KeyCode::Char('h')));
+    dispatch_terminal_key(&mut state, press(KeyCode::Char('\u{202E}')));
+    dispatch_terminal_key(&mut state, press(KeyCode::Char('i')));
+    assert_eq!(state.composer.text(), "hi");
+}
+
+#[test]
+fn vim_modal_editing_suppresses_completion_popup_outside_insert_mode() {
+    let mut state = TuiAppState::oh_my_soup();
+    state.set_vim_mode(true);
+    assert_eq!(state.vim.mode(), VimMode::Normal);
+
+    // Enter Insert mode and type `/he` -> slash completion popup opens in Insert mode.
+    dispatch_terminal_key(&mut state, press(KeyCode::Char('i')));
+    assert_eq!(state.vim.mode(), VimMode::Insert);
+    type_keys(&mut state, "/he");
+    assert!(
+        state.active_completion_popup().is_some(),
+        "completion popup should open while typing slash command in Insert mode"
+    );
+
+    // First Esc dismisses the popup; second Esc leaves Insert -> Normal.
+    dispatch_terminal_key(&mut state, press(KeyCode::Esc));
+    assert!(state.active_completion_popup().is_none());
+    assert_eq!(state.vim.mode(), VimMode::Insert);
+    dispatch_terminal_key(&mut state, press(KeyCode::Esc));
+    assert_eq!(state.vim.mode(), VimMode::Normal);
+
+    // Normal-mode mutation (`x`) edits the draft (`"/h"`) without reopening the completion popup.
+    dispatch_terminal_key(&mut state, press(KeyCode::Char('x')));
+    assert_eq!(state.composer.text(), "/h");
+    assert!(
+        state.active_completion_popup().is_none(),
+        "Normal-mode edits must not reopen completion popup"
+    );
+
+    // Entering CommandLine (`:q<Enter>`) must execute Vim `:q` rather than Step 6 `/help`.
+    dispatch_terminal_key(&mut state, press(KeyCode::Char(':')));
+    assert_eq!(state.vim.mode(), VimMode::CommandLine);
+    assert!(state.active_completion_popup().is_none());
+    dispatch_terminal_key(&mut state, press(KeyCode::Char('q')));
+    assert_eq!(state.vim.command_line(), Some("q"));
+    let outcome = dispatch_terminal_key(&mut state, press(KeyCode::Enter));
+    assert_eq!(outcome, KeyDispatchOutcome::Quit);
+    assert_eq!(state.vim.mode(), VimMode::Normal);
+}
+
+#[test]
+fn with_chrome_and_interactive_session_initialize_vim_mode_from_chrome_config() {
+    let chrome = UiChromeConfig {
+        vim_mode: true,
+        show_welcome: false,
+        ..UiChromeConfig::default()
+    };
+    let mut state = TuiAppState::with_chrome(chrome.clone());
+    assert!(state.chrome.vim_mode);
+    assert!(state.vim.is_enabled());
+    assert_eq!(state.vim.mode(), VimMode::Normal);
+    assert_eq!(state.vim.status_badge().as_deref(), Some("NORMAL"));
+
+    // Alt+V toggles Vim off cleanly on the first press.
+    dispatch_terminal_key(&mut state, alt(KeyCode::Char('v')));
+    assert!(!state.vim.is_enabled());
+    assert!(!state.chrome.vim_mode);
+
+    let (session, _update_tx, _worker_tx, _worker_rx) = new_session_with_worker(chrome, 4);
+    assert!(session.state.vim.is_enabled());
+    assert_eq!(session.state.vim.mode(), VimMode::Normal);
+}
+
+#[test]
+fn completion_popup_sanitizes_workspace_paths_skills_and_model_ids() {
+    let mut state = TuiAppState::oh_my_soup();
+    state.chrome.show_welcome = false;
+    state.chrome.model_label = "gpt-\u{202E}5\x1b[31m".to_owned();
+    state.set_workspace_paths(vec![
+        "src/\u{202E}gpj.rs".to_owned(),
+        "src/\x1b[31mmain.rs".to_owned(),
+    ]);
+    state.set_available_skills(vec![SkillCompletionEntry {
+        name: "audit\u{202E}".to_owned(),
+        description: "Run \x1b[31msecurity\u{2066} check".to_owned(),
+    }]);
+    state.set_available_model_names(vec!["claude-\u{202E}sonnet\x1b[0m".to_owned()]);
+
+    let badge_ctx = state.slash_badge_context();
+    assert_eq!(badge_ctx.model_label, "gpt-5");
+
+    for trigger in ["@", "/skill:", "/model "] {
+        state.composer.set_text(trigger.to_owned());
+        let snap = screen(&state, 100, 24);
+        assert!(
+            !snap.contains(['\x1b', '\x07', '\u{202E}', '\u{2066}']),
+            "completion popup for `{trigger}` leaked escapes or bidi:\n{snap}"
+        );
+    }
+}
+
+#[test]
+fn custom_theme_selection_persists_file_stem_instead_of_display_name() {
+    let dir = unique_temp_dir("custom-theme-stem-persist");
+    let ocean_accent = RgbColor::new(0x11, 0x99, 0xee);
+    let ocean_bg = RgbColor::new(0x04, 0x08, 0x10);
+    fs::write(
+        dir.join("my-ocean.json"),
+        custom_theme_json("My Ocean Glow", "#1199ee", "#040810"),
+    )
+    .expect("write my-ocean theme");
+
+    let dark_override_accent = RgbColor::new(0xaa, 0x22, 0x33);
+    let dark_override_bg = RgbColor::new(0x09, 0x05, 0x05);
+    fs::write(
+        dir.join("my-dark.json"),
+        custom_theme_json("dark", "#aa2233", "#090505"),
+    )
+    .expect("write my-dark theme");
+
+    let mut state = TuiAppState::oh_my_soup();
+    state.chrome.custom_themes_dir = Some(dir.clone());
+
+    let ocean_effect = state.execute_slash_command("/theme my-ocean");
+    assert_eq!(
+        ocean_effect,
+        SlashCommandEffect::SettingChanged {
+            key: SettingKey::Theme,
+            value: "my-ocean".to_owned(),
+        }
+    );
+    assert_eq!(state.chrome.theme_name, "my-ocean");
+    assert_eq!(state.chrome.resolved_theme().accent, ocean_accent);
+    assert_eq!(state.chrome.resolved_theme().terminal_bg, ocean_bg);
+
+    // Persisted stem reloads cleanly on a fresh session.
+    let mut reloaded_ocean = TuiAppState::oh_my_soup();
+    reloaded_ocean
+        .apply_theme_by_name("my-ocean", Some(&dir))
+        .expect("reload custom theme by persisted file stem");
+    assert_eq!(reloaded_ocean.chrome.resolved_theme().accent, ocean_accent);
+
+    // Custom theme whose internal `"name"` collides with built-in `"dark"` still persists `"my-dark"`.
+    let dark_effect = state.execute_slash_command("/theme my-dark");
+    assert_eq!(
+        dark_effect,
+        SlashCommandEffect::SettingChanged {
+            key: SettingKey::Theme,
+            value: "my-dark".to_owned(),
+        }
+    );
+    assert_eq!(state.chrome.theme_name, "my-dark");
+
+    let mut reloaded_dark = TuiAppState::oh_my_soup();
+    reloaded_dark
+        .apply_theme_by_name("my-dark", Some(&dir))
+        .expect("reload custom my-dark by persisted stem");
+    assert_eq!(
+        reloaded_dark.chrome.resolved_theme().accent,
+        dark_override_accent
+    );
+    assert_eq!(
+        reloaded_dark.chrome.resolved_theme().terminal_bg,
+        dark_override_bg
+    );
+
+    fs::remove_dir_all(&dir).expect("clean up custom-theme-stem-persist dir");
+}
+
+#[test]
+fn terminal_hyperlinks_respect_probed_osc8_capability() {
+    let (mut session, _update_tx, _worker_tx, _worker_rx) =
+        new_session_with_worker(UiChromeConfig::default(), 4);
+
+    let apple_caps = TerminalCapabilities::probe_from_map(&BTreeMap::from([(
+        "TERM_PROGRAM".to_owned(),
+        "Apple_Terminal".to_owned(),
+    )]));
+    assert!(!apple_caps.osc8_hyperlinks);
+    session.configure_terminal_hyperlinks(&apple_caps);
+    assert!(!session.terminal_hyperlinks_enabled());
+
+    let dumb_caps = TerminalCapabilities::probe_from_map(&BTreeMap::from([(
+        "TERM".to_owned(),
+        "dumb".to_owned(),
+    )]));
+    assert!(!dumb_caps.osc8_hyperlinks);
+    session.configure_terminal_hyperlinks(&dumb_caps);
+    assert!(!session.terminal_hyperlinks_enabled());
+
+    let kitty_caps = TerminalCapabilities::probe_from_map(&BTreeMap::from([(
+        "KITTY_WINDOW_ID".to_owned(),
+        "1".to_owned(),
+    )]));
+    assert!(kitty_caps.osc8_hyperlinks);
+    session.configure_terminal_hyperlinks(&kitty_caps);
+    assert!(session.terminal_hyperlinks_enabled());
 }

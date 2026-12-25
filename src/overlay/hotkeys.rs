@@ -1,4 +1,4 @@
-//! Binding-aware `/hotkeys` interactive overlay displaying active bindings and conflicts (`P1-18`).
+//! Binding-aware `/hotkeys` interactive overlay displaying active bindings and conflicts.
 
 use super::{SelectionStep, filter::FilterInput};
 use crate::keybindings::{HotkeyDisplayRow, KeybindingConflict, KeybindingMap};

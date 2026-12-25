@@ -1,5 +1,5 @@
 //! Rich inline Markdown parser (`code`, `**bold**`, `*italic*`, `~~strike~~`, `[link](url)`,
-//! inline `$math$`) and safe OSC 8 hyperlink codec (`P0-26`).
+//! inline `$math$`) and safe OSC 8 hyperlink codec.
 
 use std::io::{self, Write};
 
@@ -14,16 +14,25 @@ use ratatui::{
 };
 
 use super::{markdown_math::format_latex_math, palette::closest_256_color};
-use crate::{text_layout::display_width, theme::OmsTheme, tsp::is_unicode_bidi_control};
+use crate::{
+    overlay::is_safe_link_url,
+    text_layout::display_width,
+    theme::OmsTheme,
+    tsp::{is_unicode_bidi_control, sanitize_terminal_text},
+};
 
 const OSC8_PREFIX: &str = "\x1b]8;";
 const OSC_ST: &str = "\x1b\\";
 
 /// Encode `text` as an ST-terminated OSC 8 terminal hyperlink (`ESC ] 8 ; id=<id> ; <uri> ESC \`).
 ///
-/// Rejects URIs or IDs containing unsafe C0/C1 control bytes fail-closed by returning plain `text`.
+/// Rejects visible text, URIs, or IDs containing unsafe C0/C1 control or Unicode Bidi bytes
+/// fail-closed by returning sanitized plain text without OSC 8 framing.
 pub fn encode_osc8_hyperlink(text: &str, uri: &str, id: Option<&str>) -> String {
-    if text.contains(OSC8_PREFIX) || has_unsafe_osc_bytes(uri) {
+    if text.contains(OSC8_PREFIX) || has_unsafe_osc_bytes(text) {
+        return sanitize_terminal_text(text);
+    }
+    if has_unsafe_osc_bytes(uri) {
         return text.to_owned();
     }
     if let Some(link_id) = id {
@@ -132,7 +141,11 @@ pub fn write_osc8_hyperlinks<W: Write>(
     let colors = Colors::new(fg, bg);
     let mut emitted = false;
     for link in links {
-        if link.osc8 == link.label || !link.osc8.contains(OSC8_PREFIX) {
+        if link.osc8 == link.label
+            || !link.osc8.contains(OSC8_PREFIX)
+            || has_unsafe_osc_bytes(&link.label)
+            || !is_safe_link_url(&link.url)
+        {
             continue;
         }
         queue!(
@@ -389,8 +402,8 @@ fn parse_markdown_link(rest: &str) -> Option<(&str, &str, usize)> {
     }
     let after_paren = after_open.get(close_bracket + 2..)?;
     let close_paren = after_paren.find(')')?;
-    let url = after_paren.get(..close_paren)?;
-    if url.is_empty() || has_unsafe_osc_bytes(url) {
+    let url = after_paren.get(..close_paren)?.trim();
+    if !is_safe_link_url(url) || has_unsafe_osc_bytes(label) {
         return None;
     }
     let consumed = 1 + close_bracket + 2 + close_paren + 1;

@@ -6,6 +6,7 @@ use serde_json::Value;
 use thiserror::Error;
 
 use super::{OmsTheme, RgbColor, SoupLogoPalette, SymbolPreset, xterm_256_to_rgb};
+use crate::tsp::sanitize_single_line;
 
 /// Errors returned when loading or parsing a custom `oh-my-soup` theme JSON document.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -29,8 +30,8 @@ pub enum ThemeError {
 impl OmsTheme {
     /// Parse an upstream `oh-my-soup` theme JSON file (`dark.json`, `light.json`, or custom user theme).
     pub fn from_json_str(raw: &str) -> Result<Self, ThemeError> {
-        let root: Value =
-            serde_json::from_str(raw).map_err(|error| ThemeError::Json(error.to_string()))?;
+        let root: Value = serde_json::from_str(raw)
+            .map_err(|error| ThemeError::Json(sanitize_single_line(&error.to_string())))?;
         Self::from_json_value(&root)
     }
 
@@ -44,7 +45,7 @@ impl OmsTheme {
             .get("name")
             .and_then(Value::as_str)
             .ok_or_else(|| ThemeError::MissingField("name".to_owned()))?;
-        let name = crate::tsp::sanitize_single_line(raw_name);
+        let name = sanitize_single_line(raw_name);
         if name.is_empty() {
             return Err(ThemeError::InvalidName(String::new()));
         }
@@ -209,19 +210,19 @@ fn resolve_var_chain(
         }
         if visiting.contains(&current) {
             return Err(ThemeError::InvalidColor {
-                key: current.to_owned(),
+                key: sanitize_single_line(current),
                 value: "circular var reference".to_owned(),
             });
         }
         if visiting.len() >= MAX_THEME_VAR_DEPTH {
             return Err(ThemeError::InvalidColor {
-                key: current.to_owned(),
+                key: sanitize_single_line(current),
                 value: format!("var reference depth exceeds {MAX_THEME_VAR_DEPTH}"),
             });
         }
         let Some(val) = raw_vars.get(current) else {
             return Err(ThemeError::InvalidColor {
-                key: current.to_owned(),
+                key: sanitize_single_line(current),
                 value: "missing var reference".to_owned(),
             });
         };
@@ -237,8 +238,8 @@ fn resolve_var_chain(
                     current = next_key.as_str();
                 } else {
                     break RgbColor::from_hex(trimmed).ok_or_else(|| ThemeError::InvalidColor {
-                        key: current.to_owned(),
-                        value: text.clone(),
+                        key: sanitize_single_line(current),
+                        value: sanitize_single_line(text),
                     })?;
                 }
             }
@@ -268,8 +269,8 @@ fn resolve_raw_color(
                 return Ok(var_rgb);
             }
             RgbColor::from_hex(trimmed).ok_or_else(|| ThemeError::InvalidColor {
-                key: key.to_owned(),
-                value: text.clone(),
+                key: sanitize_single_line(key),
+                value: sanitize_single_line(text),
             })
         }
         Value::Number(number) => {
@@ -277,14 +278,14 @@ fn resolve_raw_color(
                 .as_u64()
                 .and_then(|wide| u8::try_from(wide).ok())
                 .ok_or_else(|| ThemeError::InvalidColor {
-                    key: key.to_owned(),
-                    value: number.to_string(),
+                    key: sanitize_single_line(key),
+                    value: sanitize_single_line(&number.to_string()),
                 })?;
             Ok(xterm_256_to_rgb(idx))
         }
         other => Err(ThemeError::InvalidColor {
-            key: key.to_owned(),
-            value: other.to_string(),
+            key: sanitize_single_line(key),
+            value: sanitize_single_line(&other.to_string()),
         }),
     }
 }

@@ -12,7 +12,7 @@ use oms_contracts::{HostUiRequest, HostUiResponse};
 use unicode_segmentation::UnicodeSegmentation;
 
 use super::SelectionStep;
-use crate::tsp::sanitize_single_line;
+use crate::tsp::{is_unicode_bidi_control, sanitize_single_line};
 
 /// Maximum UTF-8 bytes accepted in a `HostUiRequest` text input or option note (`CS-37`).
 const MAX_HOST_UI_INPUT_BYTES: usize = 2_048;
@@ -145,7 +145,7 @@ impl HostUiDialogState {
 
     /// Append a printable character to `PromptInput` or the active custom option note.
     pub fn push_char(&mut self, ch: char) {
-        if ch.is_control() {
+        if ch.is_control() || is_unicode_bidi_control(ch) {
             return;
         }
         if self.input_text.len().saturating_add(ch.len_utf8()) <= MAX_HOST_UI_INPUT_BYTES {

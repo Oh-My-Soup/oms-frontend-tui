@@ -1,5 +1,5 @@
 //! Interactive `Alt+/` incremental in-transcript search overlay with match highlighting,
-//! next/prev match navigation, and scroll restoration (`P0-21`, Wave 2A).
+//! next/prev match navigation, and scroll restoration.
 
 use super::{SelectionStep, filter::FilterInput};
 use crate::{app::TranscriptEntry, slash::subsequence_score, tsp::sanitize_single_line};

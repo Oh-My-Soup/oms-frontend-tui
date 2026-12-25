@@ -1,4 +1,4 @@
-//! Translation of physical keys into state changes and requests (`P0-21`, `P0-23`).
+//! Translation of physical keys into state changes and requests.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use oms_contracts::{ExecutionContextScope, RunId};
@@ -21,6 +21,7 @@ use crate::{
     overlay::SettingChange,
     settings::SettingKey,
     slash::find_slash_command,
+    tsp::is_unicode_bidi_control,
 };
 
 /// Maximum interval (ms) between two idle `Esc` presses to trigger `/rewind`.
@@ -213,7 +214,9 @@ pub(super) fn dispatch_terminal_key_inner(
                 state.composer.cancel_char_jump();
                 return KeyDispatchOutcome::None;
             }
-            KeyCode::Char(ch) if !ctrl && !alt && !ch.is_control() => {
+            KeyCode::Char(ch)
+                if !ctrl && !alt && !ch.is_control() && !is_unicode_bidi_control(ch) =>
+            {
                 state.composer.apply_char_jump(ch);
                 return KeyDispatchOutcome::None;
             }
@@ -258,7 +261,7 @@ fn handle_ctrl_c(state: &mut TuiAppState) -> KeyDispatchOutcome {
     if state.approval_modal.is_some() {
         return KeyDispatchOutcome::Quit;
     }
-    // First `Ctrl+C` with a non-empty draft clears the draft instead of exiting (`P0-21`).
+    // First `Ctrl+C` with a non-empty draft clears the draft instead of exiting.
     if !state.composer.is_empty() {
         state.composer.clear();
         state.mention_scope_lock = None;
@@ -505,7 +508,7 @@ fn dispatch_composer_key_with_altgr(
         KeyCode::Char(ch)
             if (!ctrl && !alt) || is_altgr_text_for(ch, key.modifiers, altgr_is_ctrl_alt) =>
         {
-            if !ch.is_control() {
+            if !ch.is_control() && !is_unicode_bidi_control(ch) {
                 state.composer.insert_char(ch);
                 if ch == ':' {
                     let cursor = state.composer.cursor_byte();

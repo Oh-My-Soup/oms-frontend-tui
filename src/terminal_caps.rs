@@ -11,7 +11,7 @@ use crate::theme::detect_light_background_from_colorfgbg;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum ViewportMode {
-    /// Alternate screen buffer fullscreen TUI (Wave 1 default).
+    /// Alternate screen buffer fullscreen TUI (default).
     #[default]
     Fullscreen,
     /// Inline scrollback mode preserving native terminal scrollback history.

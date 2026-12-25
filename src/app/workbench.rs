@@ -1,4 +1,4 @@
-//! Wave 2A state helpers on [`TuiAppState`]: keybindings, Vim mode, steering queue,
+//! Extended interactive state helpers on [`TuiAppState`]: keybindings, Vim mode, steering queue,
 //! composable dock HUD, status presets, and rich overlays.
 
 use std::path::Path;
@@ -189,7 +189,7 @@ impl TuiAppState {
             return Err(ThemeError::NotFound(sanitize_single_line(name)));
         };
         let custom = load_custom_theme_from_dir(dir, name)?;
-        self.chrome.theme_name.clone_from(&custom.name);
+        name.trim().clone_into(&mut self.chrome.theme_name);
         self.chrome.custom_theme = Some(custom);
         self.chrome.auto_theme = None;
         Ok(())

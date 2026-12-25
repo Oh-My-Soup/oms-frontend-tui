@@ -462,7 +462,7 @@ pub struct TuiAppState {
     pub tree_nodes: Vec<TreeNodeEntry>,
     /// Host-provided rewind checkpoints backing `/rewind` and `Esc Esc`.
     pub rewind_points: Vec<RewindEntry>,
-    /// User-editable `keybindings.yml` binding map with conflict detection (`P1-18`).
+    /// User-editable `keybindings.yml` binding map with conflict detection.
     pub keybindings: KeybindingMap,
     /// Modal Vim composer state machine (`Normal`/`Insert`/`Visual`/`CommandLine`).
     pub vim: VimComposerState,
@@ -540,8 +540,13 @@ impl TuiAppState {
         if chrome.auto_theme.is_some() && chrome.custom_theme.is_none() {
             chrome.resolve_auto_theme(crate::theme::terminal_is_light_from_env());
         }
+        let mut vim = VimComposerState::new(false);
+        if chrome.vim_mode {
+            vim.set_enabled(true);
+        }
         Self {
             chrome,
+            vim,
             layout_mode: TuiLayoutMode::OhMySoup,
             ..Self::default()
         }
@@ -691,7 +696,7 @@ impl TuiAppState {
             };
         SlashBadgeContext {
             context_percent,
-            model_label: self.chrome.model_label.clone(),
+            model_label: sanitize_single_line(&self.chrome.model_label),
             thinking_effort: self.chrome.thinking_effort,
             theme_name: sanitize_single_line(&self.chrome.theme_name),
             composer_shape: self.chrome.composer_shape,
@@ -703,8 +708,14 @@ impl TuiAppState {
     }
 
     /// Resolve the live unified completion popup (`/`, `/skill:`, `@`, `#`, `:emoji:`), if open.
+    ///
+    /// Suppressed while Vim mode is active outside `VimMode::Insert` so modal navigation,
+    /// edits (`x`, `dd`, `u`), and `:` command-line commands are never hijacked by completion.
     pub fn active_completion_popup(&self) -> Option<ActiveCompletionPopup> {
         if self.composer.is_popup_dismissed() {
+            return None;
+        }
+        if self.vim.is_enabled() && self.vim.mode() != crate::composer::VimMode::Insert {
             return None;
         }
         let badge_ctx = self.slash_badge_context();
@@ -720,22 +731,37 @@ impl TuiAppState {
 
     /// Populate dynamic skills available for mid-prompt `/skill:<name>` completion.
     pub fn set_available_skills(&mut self, skills: Vec<SkillCompletionEntry>) {
-        self.autocomplete.skills = skills;
+        self.autocomplete.skills = skills
+            .into_iter()
+            .map(|skill| SkillCompletionEntry {
+                name: sanitize_single_line(&skill.name),
+                description: sanitize_single_line(&skill.description),
+            })
+            .collect();
     }
 
     /// Populate dynamic workspace paths for `/export` and `@files` completions.
     pub fn set_workspace_paths(&mut self, paths: Vec<String>) {
-        self.workspace_paths = paths;
+        self.workspace_paths = paths
+            .into_iter()
+            .map(|path| sanitize_single_line(&path))
+            .collect();
     }
 
     /// Populate dynamic model names for `/model <query>` completions.
     pub fn set_available_model_names(&mut self, models: Vec<String>) {
-        self.available_model_names = models;
+        self.available_model_names = models
+            .into_iter()
+            .map(|model| sanitize_single_line(&model))
+            .collect();
     }
 
     /// Populate rich model catalog entries backing both `/model <query>` and the Model Hub.
     pub fn set_available_models(&mut self, entries: Vec<ModelPickerEntry>) {
-        self.available_model_names = entries.iter().map(|entry| entry.model_id.clone()).collect();
+        self.available_model_names = entries
+            .iter()
+            .map(|entry| sanitize_single_line(&entry.model_id))
+            .collect();
         self.available_models.clone_from(&entries);
         if let Some(Overlay::ModelPicker(picker)) = &mut self.overlay {
             picker.set_entries(entries);

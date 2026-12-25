@@ -664,13 +664,29 @@ impl InteractiveTuiSession {
         );
     }
 
+    /// Enable or disable direct OSC 8 hyperlink writes according to probed terminal capabilities.
+    pub fn configure_terminal_hyperlinks(
+        &mut self,
+        caps: &crate::terminal_caps::TerminalCapabilities,
+    ) {
+        self.terminal_hyperlinks = caps
+            .osc8_hyperlinks
+            .then_some(write_osc8_hyperlinks_to_stdout);
+    }
+
+    /// Whether direct OSC 8 hyperlink emission is currently enabled on this session.
+    pub const fn terminal_hyperlinks_enabled(&self) -> bool {
+        self.terminal_hyperlinks.is_some()
+    }
+
     /// Run the interactive terminal session on the host TTY until `/quit` or `Ctrl+C`,
     /// restoring raw mode and alternate screen automatically via [`TerminalGuard`], and suspending
     /// terminal ownership cleanly during `Ctrl+G` external `$EDITOR` invocations.
     pub async fn run_terminal(&mut self) -> Result<(), InteractiveSessionError> {
+        let caps = crate::terminal_caps::TerminalCapabilities::probe_from_env();
         self.reduced_colors = env_lacks_true_color();
         self.terminal_clipboard = Some(clipboard::write_to_terminal);
-        self.terminal_hyperlinks = Some(write_osc8_hyperlinks_to_stdout);
+        self.configure_terminal_hyperlinks(&caps);
         let prev_lifecycle = std::mem::replace(&mut self.owns_terminal_lifecycle, true);
 
         let result = loop {

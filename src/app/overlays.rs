@@ -195,7 +195,7 @@ impl TuiAppState {
         false
     }
 
-    /// Open the pasted-secret confirmation prompt (`P0-24`).
+    /// Open the pasted-secret confirmation prompt.
     pub fn open_secret_paste_prompt(&mut self, pending: PendingSecretPaste) {
         self.show_overlay(Overlay::SecretPaste(SecretPasteOverlay::new(pending)));
     }
@@ -286,8 +286,8 @@ impl TuiAppState {
         &self.settings
     }
 
-    /// The rows of the settings panel, before its filter (expands to include all Wave 2A own
-    /// settings when viewing one of the 10 tabs).
+    /// The rows of the settings panel, before its filter (expands to include all extended
+    /// interface-owned settings when viewing one of the 10 tabs).
     pub fn settings_rows(&self) -> Vec<SettingRow> {
         if let Some(Overlay::Settings(panel)) = &self.overlay {
             if let Some(tab) = panel.active_tab() {
@@ -297,9 +297,9 @@ impl TuiAppState {
         self.settings.all_rows(&self.chrome)
     }
 
-    /// All settings rows including every Wave 2A interface-owned setting (for `/settings <name>`).
+    /// All settings rows including every extended interface-owned setting (for `/settings <name>`).
     pub(crate) fn settings_command_rows(&self) -> Vec<SettingRow> {
-        self.settings.all_rows_with_wave2(&self.chrome)
+        self.settings.all_rows_with_extended_sections(&self.chrome)
     }
 
     /// Take over the settings that are in effect now.

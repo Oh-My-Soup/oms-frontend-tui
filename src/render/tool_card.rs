@@ -89,7 +89,7 @@ pub(super) fn render_read_group_card(
 }
 
 /// Render a tool invocation card in the rounded `oh-my-soup` `tools/frame.ts` look using
-/// [`ToolPresenterRegistry`] line classification while preserving exact Wave 1 card geometry.
+/// [`ToolPresenterRegistry`] line classification while preserving canonical card geometry.
 pub(super) fn render_tool_card(
     theme: &OmsTheme,
     presenters: &ToolPresenterRegistry,

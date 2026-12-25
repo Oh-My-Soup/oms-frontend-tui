@@ -529,7 +529,7 @@ impl SettingKey {
             .find(|value| value.eq_ignore_ascii_case(raw))
     }
 
-    /// Whether this setting is one of the 3 core Wave 1 own settings always shown in the
+    /// Whether this setting is one of the 3 core interface-owned settings always shown in the
     /// default unfiltered `All` view even when no host snapshot is attached.
     pub const fn is_core_own_setting(self) -> bool {
         matches!(
@@ -650,10 +650,13 @@ impl SettingsSnapshot {
             .collect()
     }
 
-    /// All rows including every Wave 2A interface-owned setting (`SymbolPreset`, `StatusPreset`,
+    /// All rows including every extended interface-owned setting (`SymbolPreset`, `StatusPreset`,
     /// `ViewportMode`, `VimMode`, `ReadGroupCollapse`) plus host rows — used by the 10-tab
     /// `/settings` views and `/settings <name> <value>` commands.
-    pub(crate) fn all_rows_with_wave2(&self, chrome: &UiChromeConfig) -> Vec<SettingRow> {
+    pub(crate) fn all_rows_with_extended_sections(
+        &self,
+        chrome: &UiChromeConfig,
+    ) -> Vec<SettingRow> {
         SettingKey::ALL
             .into_iter()
             .filter_map(|key| {
@@ -667,7 +670,7 @@ impl SettingsSnapshot {
 
     /// Rows belonging to one of the 10 [`SettingsTab`] pages.
     pub fn rows_for_tab(&self, chrome: &UiChromeConfig, tab: SettingsTab) -> Vec<SettingRow> {
-        self.all_rows_with_wave2(chrome)
+        self.all_rows_with_extended_sections(chrome)
             .into_iter()
             .filter(|row| row.key.tab() == tab)
             .collect()

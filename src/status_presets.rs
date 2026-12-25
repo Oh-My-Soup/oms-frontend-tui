@@ -23,7 +23,7 @@ use crate::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum StatusBarPreset {
-    /// Authentic Wave 1 `oh-my-soup` powerline layout (Brand, Approval, Model/Effort, CWD, Git + Gauge).
+    /// Standard `oh-my-soup` powerline layout (Brand, Approval, Model/Effort, CWD, Git + Gauge).
     #[default]
     Default,
     /// Tight single-line layout showing Brand, Approval, Model/Effort, and Context %.
@@ -132,7 +132,7 @@ impl StatusSegmentId {
     }
 }
 
-/// Additional live telemetry metadata rendered by Wave 2A status segments.
+/// Additional live telemetry metadata rendered by status bar segments.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct StatusSegmentMetadata {
     pub input_tokens: u64,
@@ -544,8 +544,8 @@ impl StatusSegmentRegistry {
 /// Render the status bar honoring `preset`, `registry`, and optional `meta`.
 ///
 /// For `StatusBarPreset::Default` when no Vim badge is active and no segments are disabled,
-/// delegates directly to the exact Wave 1 [`render_status_bar`] implementation so pixel-level
-/// Wave 1 parity is preserved 100%.
+/// delegates directly to the base [`render_status_bar`] implementation so pixel-level
+/// layout parity is preserved.
 pub fn render_status_bar_with_preset(
     theme: &OmsTheme,
     input: &StatusBarInput<'_>,

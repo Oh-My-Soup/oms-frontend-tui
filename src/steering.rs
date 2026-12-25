@@ -1,4 +1,4 @@
-//! Mid-turn steering (`Ctrl+Enter`) and follow-up (`Ctrl+Q` / `->`) message queue (`P1-18`).
+//! Mid-turn steering (`Ctrl+Enter`) and follow-up (`Ctrl+Q` / `->`) message queue.
 //!
 //! **Security Note (`R16`)**: Queued prompts are sanitized user text and NEVER carry or influence
 //! capability approvals.
