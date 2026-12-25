@@ -68,8 +68,7 @@ impl InputDetector for BurstDetector {
                 out.push(TerminalInputEvent::Paste(text));
             }
             Event::Resize(width, height) => out.push(TerminalInputEvent::Resize(width, height)),
-            Event::Mouse(mouse) => out.push(TerminalInputEvent::Mouse(mouse)),
-            Event::FocusGained | Event::FocusLost => {}
+            Event::Mouse(_) | Event::FocusGained | Event::FocusLost => {}
         }
     }
 
@@ -136,7 +135,7 @@ impl InputDetector for PasteDetector {
                 self.held = None;
                 self.held_characters.clear();
             }
-            Event::Mouse(mouse) => out.push(TerminalInputEvent::Mouse(mouse)),
+            Event::Mouse(_) => {}
         }
     }
 

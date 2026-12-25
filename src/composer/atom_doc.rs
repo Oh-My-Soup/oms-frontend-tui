@@ -1,4 +1,4 @@
-//! `AtomDocument`: inline atomic chips for collapsed pastes, mentions, and attachments.
+//! `AtomDocument`: inline atomic chips for collapsed pastes and attachments.
 
 use super::attachments::ComposerAttachment;
 
@@ -21,8 +21,6 @@ pub enum AtomKind {
         line_count: usize,
         char_count: usize,
     },
-    /// Inline atomic mention chip (e.g. `@src/main.rs`, `@m:claude`, `@git:HEAD`).
-    Mention { scope: String, target: String },
     /// Inline atomic attachment reference chip.
     Attachment(ComposerAttachment),
 }
@@ -31,7 +29,6 @@ impl AtomKind {
     pub(crate) fn approx_bytes(&self) -> usize {
         match self {
             Self::Paste { content, .. } => content.len(),
-            Self::Mention { scope, target } => scope.len().saturating_add(target.len()),
             Self::Attachment(att) => att.label.len(),
         }
     }
@@ -260,7 +257,7 @@ impl AtomDocument {
         if self.atoms.len() >= MAX_ATOMS_PER_DOCUMENT {
             let fallback_text = match &kind {
                 AtomKind::Paste { content, .. } => content.as_str(),
-                AtomKind::Mention { .. } | AtomKind::Attachment(_) => label.as_str(),
+                AtomKind::Attachment(_) => label.as_str(),
             };
             let (_, new_cursor, _) = self.replace_plain_range(insert_at, insert_at, fallback_text);
             return (new_cursor, 0);
@@ -473,7 +470,7 @@ impl AtomDocument {
             } else {
                 match &atom.kind {
                     AtomKind::Paste { content, .. } => inserted_text.push_str(content),
-                    AtomKind::Mention { .. } | AtomKind::Attachment(_) => {
+                    AtomKind::Attachment(_) => {
                         inserted_text.push_str(&atom.label);
                     }
                 }
@@ -541,7 +538,7 @@ impl AtomDocument {
             }
             match &atom.kind {
                 AtomKind::Paste { content, .. } => expanded.push_str(content),
-                AtomKind::Mention { .. } | AtomKind::Attachment(_) => {
+                AtomKind::Attachment(_) => {
                     expanded.push_str(&atom.label);
                 }
             }
@@ -563,7 +560,7 @@ impl AtomDocument {
             }
             match atom.kind {
                 AtomKind::Paste { paste_number, .. } => Some(paste_number),
-                AtomKind::Mention { .. } | AtomKind::Attachment(_) => None,
+                AtomKind::Attachment(_) => None,
             }
         })
     }

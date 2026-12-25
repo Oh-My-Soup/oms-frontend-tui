@@ -28,11 +28,10 @@ use super::{
     input_pump::pump_terminal_input,
     keys::{KeyDispatchOutcome, dispatch_terminal_key_inner},
     messages::{InteractiveRuntimeUpdate, TerminalInputEvent, WorkerRequest},
-    mouse::{MouseDispatchOutcome, TranscriptMouseController},
     overlay_keys::{PanelEffect, effect_on_overlay, type_into_filter},
 };
 use crate::{
-    actions::{ToolOutputVisibility, TuiAction, resolve_external_editor},
+    actions::{TuiAction, resolve_external_editor},
     app::{NoticeLevel, TuiAppState, UiChromeConfig},
     approval::{ApprovalChannelError, TrustedApprovalDriver, UntrustedFrontendUiHandle},
     composer::{ComposerEditor, PendingSecretPaste, scan_pasted_secrets},
@@ -100,8 +99,6 @@ pub struct InteractiveTuiSession {
     /// Shared flag set to `true` while the terminal is suspended for an external `$EDITOR`.
     external_editor_active: Arc<AtomicBool>,
     pub(super) answer_guard: AnswerGuard,
-    /// Mouse controller for wheel velocity, drag/click selection, copy-on-select, and scrollbar.
-    pub mouse: TranscriptMouseController,
 }
 
 /// What a key can change before it turns out that its request cannot be delivered.
@@ -112,10 +109,6 @@ struct BeforeKey {
     overlay: Option<Overlay>,
     model_label: String,
     thinking_effort: ThinkingEffort,
-    expanded: bool,
-    show_thinking: bool,
-    tool_visibility: ToolOutputVisibility,
-    show_link_hints: bool,
 }
 
 /// Pending non-security `HostUiRequest` state captured before key dispatch so a full
@@ -167,7 +160,6 @@ impl InteractiveTuiSession {
             pending_external_editor: None,
             external_editor_active: Arc::new(AtomicBool::new(false)),
             answer_guard: AnswerGuard::new(SETTLE_TIME),
-            mouse: TranscriptMouseController::new(),
         }
     }
 
@@ -178,12 +170,6 @@ impl InteractiveTuiSession {
     /// foreground editor do not terminate the parent TUI session.
     pub fn external_editor_active_flag(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.external_editor_active)
-    }
-
-    /// Enable or disable optional terminal mouse capture (wheel scroll, selection, scrollbar).
-    pub fn with_mouse_capture(mut self, enabled: bool) -> Self {
-        self.state.chrome.mouse_capture = enabled;
-        self
     }
 
     /// Attach an [`UntrustedFrontendUiHandle`] for routing `HostUiResponse` replies cleanly
@@ -248,19 +234,7 @@ impl InteractiveTuiSession {
         self.state.enable_oh_my_soup();
         let clean = sanitize_pasted_text(text);
         if self.state.has_active_overlay() {
-            if let Some(Overlay::PtyConsole(pty)) = self.state.overlay() {
-                let pty_id = pty.pty_id().to_owned();
-                self.dispatch_tui_action(
-                    TuiAction::PtyInput {
-                        pty_id,
-                        data: clean.into_bytes(),
-                    },
-                    None,
-                    None,
-                );
-            } else {
-                type_into_filter(&mut self.state, &clean);
-            }
+            type_into_filter(&mut self.state, &clean);
             return;
         }
         if self.state.open_host_ui_dialog().is_some() {
@@ -317,40 +291,8 @@ impl InteractiveTuiSession {
                 self.handle_paste(&text);
                 Ok(false)
             }
-            TerminalInputEvent::Mouse(mouse) => {
-                let now = self.state.chrome.now_ms;
-                if let MouseDispatchOutcome::CopySelection(selected) =
-                    self.mouse.handle_mouse_event(&mut self.state, mouse, now)
-                {
-                    self.copy_selection(selected);
-                }
-                Ok(false)
-            }
-            TerminalInputEvent::Resize(cols, rows) => {
+            TerminalInputEvent::Resize(_, _) => {
                 self.state.clamp_scroll_to_last_layout();
-                let resize_action = if let Some(Overlay::PtyConsole(pty)) = self.state.overlay_mut()
-                {
-                    let pty_id = pty.pty_id().to_owned();
-                    pty.resize(cols, rows)
-                        .map(|(next_cols, next_rows)| TuiAction::PtyResize {
-                            pty_id,
-                            cols: next_cols,
-                            rows: next_rows,
-                        })
-                } else if let Some(pty) = self.state.background_pty_mut() {
-                    let pty_id = pty.pty_id().to_owned();
-                    pty.resize(cols, rows)
-                        .map(|(next_cols, next_rows)| TuiAction::PtyResize {
-                            pty_id,
-                            cols: next_cols,
-                            rows: next_rows,
-                        })
-                } else {
-                    None
-                };
-                if let Some(action) = resize_action {
-                    self.dispatch_tui_action(action, None, None);
-                }
                 Ok(false)
             }
         }
@@ -394,10 +336,6 @@ impl InteractiveTuiSession {
             overlay: self.state.overlay().cloned(),
             model_label: self.state.chrome.model_label.clone(),
             thinking_effort: self.state.chrome.thinking_effort,
-            expanded: self.state.chrome.expanded,
-            show_thinking: self.state.chrome.show_thinking,
-            tool_visibility: self.state.chrome.tool_visibility,
-            show_link_hints: self.state.chrome.show_link_hints,
         });
 
         let open_prompt = self.state.approval_modal.clone();
@@ -527,29 +465,6 @@ impl InteractiveTuiSession {
         }
     }
 
-    /// Copy mouse-selected transcript text silently via system clipboard or OSC 52 without
-    /// appending a misleading "last answer" notice into the transcript.
-    fn copy_selection(&mut self, text: String) {
-        let undelivered = match &self.clipboard_tx {
-            Some(tx) => tx.try_send(text).err().map(|error| match error {
-                TrySendError::Full(text) | TrySendError::Closed(text) => text,
-            }),
-            None => Some(text),
-        };
-        if let Some(text) = undelivered {
-            if let Some(write) = self
-                .terminal_clipboard
-                .filter(|_| text.len() <= clipboard::MAX_TEXT_BYTES)
-            {
-                #[expect(
-                    clippy::let_underscore_must_use,
-                    reason = "best-effort silent OSC 52 copy-on-select without corrupting transcript"
-                )]
-                let _ = write(&text);
-            }
-        }
-    }
-
     fn dispatch_tui_action(
         &mut self,
         action: TuiAction,
@@ -606,11 +521,13 @@ impl InteractiveTuiSession {
                 return;
             }
         }
-        // Purely local UI toggles/search and pasted-secret choices already took effect locally;
-        // forward them to a connected worker as best-effort notifications without reverting them.
-        if is_local_only_action(&action) {
+        if matches!(action, TuiAction::PastedSecretDecision { .. }) {
             if let Some(tx) = &self.worker_request_tx {
-                drop(tx.try_send(WorkerRequest::Action(action)));
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "best-effort audit notice after local secret-paste choice"
+                )]
+                let _ = tx.try_send(WorkerRequest::Action(action));
             }
             return;
         }
@@ -653,10 +570,6 @@ impl InteractiveTuiSession {
             self.state.restore_overlay(before.overlay);
             self.state.chrome.model_label = before.model_label;
             self.state.chrome.thinking_effort = before.thinking_effort;
-            self.state.chrome.expanded = before.expanded;
-            self.state.chrome.show_thinking = before.show_thinking;
-            self.state.chrome.tool_visibility = before.tool_visibility;
-            self.state.chrome.show_link_hints = before.show_link_hints;
         }
     }
 
@@ -701,7 +614,7 @@ impl InteractiveTuiSession {
         let mut signal_shield: Option<EditorSignalShield> = None;
 
         let result = loop {
-            let mut guard = TerminalGuard::enter_with_mouse(self.state.chrome.mouse_capture)?;
+            let mut guard = TerminalGuard::enter()?;
             // Terminal raw mode has been restored; clear the external-editor flag & signal shield.
             drop(editor_guard.take());
             let _ = signal_shield.take();
@@ -864,7 +777,7 @@ impl InteractiveTuiSession {
                     metrics = self.render_frame(frame);
                 })?
                 .area;
-            if self.mouse.selection().is_none() && !metrics.hyperlinks.is_empty() {
+            if !metrics.hyperlinks.is_empty() {
                 if let Some(emit_links) = self.terminal_hyperlinks {
                     let theme = self.state.chrome.resolved_theme();
                     emit_links(
@@ -875,8 +788,6 @@ impl InteractiveTuiSession {
                     )?;
                 }
             }
-            self.mouse
-                .record_viewport(metrics.transcript_rect, metrics.visible_transcript_rows);
             self.state.clamp_scroll_to_last_layout();
             self.frame_drawn(area, Instant::now());
 
@@ -900,8 +811,7 @@ impl InteractiveTuiSession {
     }
 
     fn render_frame(&self, frame: &mut Frame<'_>) -> crate::render::FrameLayoutMetrics {
-        let metrics =
-            render_oh_my_soup_frame_with_metrics(frame, &self.state, self.mouse.selection());
+        let metrics = render_oh_my_soup_frame_with_metrics(frame, &self.state);
         if self.reduced_colors {
             reduce_to_256_colors(frame.buffer_mut());
         }
@@ -943,17 +853,6 @@ impl InteractiveTuiSession {
         pumped?;
         Ok(exit)
     }
-}
-
-fn is_local_only_action(action: &TuiAction) -> bool {
-    matches!(
-        action,
-        TuiAction::ToggleThinking { .. }
-            | TuiAction::CycleToolVisibility { .. }
-            | TuiAction::ToggleLinkHints { .. }
-            | TuiAction::OpenTranscriptSearch
-            | TuiAction::PastedSecretDecision { .. }
-    )
 }
 
 fn write_osc8_hyperlinks_to_stdout(

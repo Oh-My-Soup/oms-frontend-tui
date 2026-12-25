@@ -29,16 +29,13 @@ pub use self::{
 };
 use crate::{
     actions::ToolOutputVisibility,
-    autocomplete::{
-        ActiveCompletionPopup, AutocompleteCatalog, MentionScopeId, resolve_completion_popup,
-    },
+    autocomplete::{ActiveCompletionPopup, AutocompleteCatalog, resolve_completion_popup},
     composer::{ComposerEditor, ComposerShapeId},
     overlay::{
-        HostUiDialogState, ModelPickerEntry, Overlay, PendingChanges, PtyConsoleOverlay,
-        RewindEntry, TreeNodeEntry,
+        HostUiDialogState, ModelPickerEntry, Overlay, PendingChanges, RewindEntry, TreeNodeEntry,
     },
     settings::{ApprovalIndicator, SettingsSnapshot},
-    slash::{FrecencyTracker, SkillCompletionEntry, SlashBadgeContext},
+    slash::{FrecencyTracker, SlashBadgeContext},
     theme::{OmsTheme, SymbolPreset, ThinkingEffort},
     tsp::sanitize_terminal_text,
 };
@@ -235,8 +232,6 @@ pub struct UiChromeConfig {
     pub tool_visibility: ToolOutputVisibility,
     /// Show inline numbered link hints (`[1]`, `[2]`, …) toggled via `Alt+O`.
     pub show_link_hints: bool,
-    /// Enable terminal mouse capture in [`crate::TerminalGuard`] (wheel, selection, scrollbar).
-    pub mouse_capture: bool,
     pub tok_per_sec: Option<f64>,
     pub turn_started_at_ms: Option<u64>,
     pub intro_started_at_ms: Option<u64>,
@@ -267,7 +262,6 @@ impl Default for UiChromeConfig {
             show_thinking: false,
             tool_visibility: ToolOutputVisibility::Collapsed,
             show_link_hints: false,
-            mouse_capture: false,
             tok_per_sec: None,
             turn_started_at_ms: None,
             intro_started_at_ms: None,
@@ -416,7 +410,7 @@ pub struct TuiAppState {
     pub approval_modal: Option<ApprovalModalState>,
     pub chrome: UiChromeConfig,
     pub composer: ComposerEditor,
-    /// Host-populated autocomplete catalog (`@` mentions, `/skill:`, `#<num>` refs).
+    /// Host-populated autocomplete catalog (`#<num>` refs).
     pub autocomplete: AutocompleteCatalog,
     /// Frecency tracker boosting frequently/recently used slash commands.
     pub slash_frecency: FrecencyTracker,
@@ -434,8 +428,6 @@ pub struct TuiAppState {
     pub host_ui_dialog: HostUiDialogState,
     /// Workspace file paths available for dynamic path completions (e.g. `/export <path>`).
     pub workspace_paths: Vec<String>,
-    /// Active `@` mention scope lock toggled with `Tab`.
-    pub(crate) mention_scope_lock: Option<MentionScopeId>,
     pub thinking_traces: BTreeMap<TurnId, ThinkingTrace>,
     pub scroll_offset: usize,
     pub layout_mode: TuiLayoutMode,
@@ -451,9 +443,6 @@ pub struct TuiAppState {
     /// The panel that a key has opened. While an approval prompt is open, it is hidden and gets no
     /// keys.
     overlay: Option<Overlay>,
-    /// Detached / minimized PTY console parked in the dock. Runtime `PtyOpened` updates register
-    /// here without ever opening an overlay or clobbering an active user panel (`R16`).
-    background_pty: Option<PtyConsoleOverlay>,
     /// How many panels were opened.
     overlays_opened: u64,
     settings: SettingsSnapshot,
@@ -644,11 +633,10 @@ impl TuiAppState {
             expanded: self.chrome.expanded,
             available_models: self.available_model_names.clone(),
             workspace_paths: self.workspace_paths.clone(),
-            available_skills: self.autocomplete.skills.clone(),
         }
     }
 
-    /// Resolve the live unified completion popup (`/`, `/skill:`, `@`, `#`, `:emoji:`), if open.
+    /// Resolve the live unified completion popup (`/`, `#`, `:emoji:`), if open.
     pub fn active_completion_popup(&self) -> Option<ActiveCompletionPopup> {
         if self.composer.is_popup_dismissed() {
             return None;
@@ -660,16 +648,10 @@ impl TuiAppState {
             &self.autocomplete,
             &badge_ctx,
             &self.slash_frecency,
-            self.mention_scope_lock,
         )
     }
 
-    /// Populate dynamic skills available for mid-prompt `/skill:<name>` completion.
-    pub fn set_available_skills(&mut self, skills: Vec<SkillCompletionEntry>) {
-        self.autocomplete.skills = skills;
-    }
-
-    /// Populate dynamic workspace paths for `/export` and `@files` completions.
+    /// Populate dynamic workspace paths for `/export` completions.
     pub fn set_workspace_paths(&mut self, paths: Vec<String>) {
         self.workspace_paths = paths;
     }

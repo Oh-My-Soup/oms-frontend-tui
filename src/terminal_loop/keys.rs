@@ -11,7 +11,7 @@ use crate::{
     actions::{ComposerSubmission, TuiAction, parse_composer_submission},
     app::{ApprovalModalSelection, NoticeLevel, SlashCommandEffect, TuiAppState},
     approval::ApprovalChoice,
-    autocomplete::{parse_mention_at_cursor, try_inline_emoji_replace},
+    autocomplete::try_inline_emoji_replace,
     composer::CharJumpDirection,
     overlay::SettingChange,
     settings::SettingKey,
@@ -150,15 +150,7 @@ pub(super) fn dispatch_terminal_key_inner(
         return dispatch_approval_key(state, modal, key);
     }
 
-    // 2. Live active PTY console captures raw terminal chords (`Ctrl+C` -> 0x03 SIGINT, `Ctrl+Q`,
-    // `Ctrl+O`, `Ctrl+Shift+O`) before global TUI bindings intercept them. `F12`/`Alt+B` minimizes.
-    if state.has_live_active_pty_console() {
-        if let Some(outcome) = dispatch_overlay_key(state, key) {
-            return outcome;
-        }
-    }
-
-    // 3. Global exit / draft-clear (`Ctrl+Q`, `Ctrl+C`) and expand toggles
+    // 2. Global exit / draft-clear (`Ctrl+Q`, `Ctrl+C`) and expand toggles
     if ctrl && matches!(key.code, KeyCode::Char('q' | 'Q')) {
         return KeyDispatchOutcome::Quit;
     }
@@ -166,30 +158,22 @@ pub(super) fn dispatch_terminal_key_inner(
         return handle_ctrl_c(state);
     }
     if ctrl && shift && !alt && matches!(key.code, KeyCode::Char('o' | 'O')) {
-        let visibility = state.cycle_tool_visibility();
-        return KeyDispatchOutcome::Action(TuiAction::CycleToolVisibility { visibility });
+        let _ = state.cycle_tool_visibility();
+        return KeyDispatchOutcome::None;
     }
     if ctrl && !alt && matches!(key.code, KeyCode::Char('o' | 'O')) {
         state.toggle_expanded();
         return KeyDispatchOutcome::None;
     }
 
-    // 4. The open panel takes every key that is left, so it never competes with an approval.
+    // 3. The open panel takes every key that is left, so it never competes with an approval.
     if let Some(outcome) = dispatch_overlay_key(state, key) {
         return outcome;
     }
 
-    // 4b. Active non-security HostUiRequest (`ask` dialog) cleanly isolated from R16 approval!
+    // 3b. Active non-security HostUiRequest (`ask` dialog) cleanly isolated from R16 approval!
     if let Some(outcome) = dispatch_host_ui_key(state, key) {
         return outcome;
-    }
-
-    // 4c. Open or restore a docked/minimized PTY console overlay (`F12` or `Alt+B`).
-    if (key.code == KeyCode::F(12)
-        || (alt && !ctrl && matches!(key.code, KeyCode::Char('b' | 'B'))))
-        && state.restore_pty_console()
-    {
-        return KeyDispatchOutcome::None;
     }
 
     // 4. Armed `Ctrl+]` character jump consumes the next printable char (or `Esc` cancels it).
@@ -214,7 +198,7 @@ pub(super) fn dispatch_terminal_key_inner(
         return outcome;
     }
 
-    // 6. Active unified completion popup (`/`, `/skill:`, `@` mentions, `#` actions/refs, `:emoji:`)
+    // 6. Active unified completion popup (`/`, `#` actions/refs, `:emoji:`)
     if let Some(popup) = state.active_completion_popup() {
         if let Some(outcome) =
             dispatch_completion_popup_key(state, &popup, key, delegate_runtime_slash)
@@ -231,7 +215,6 @@ fn handle_ctrl_c(state: &mut TuiAppState) -> KeyDispatchOutcome {
     // First `Ctrl+C` with a non-empty draft clears the draft instead of exiting.
     if !state.composer.is_empty() {
         state.composer.clear();
-        state.mention_scope_lock = None;
         state.ctrl_c_cancel_sent = false;
         return KeyDispatchOutcome::None;
     }
@@ -333,14 +316,12 @@ fn dispatch_global_shortcut(
         return Some(KeyDispatchOutcome::Action(TuiAction::Suspend));
     }
     if ctrl && !alt && !shift && matches!(key.code, KeyCode::Char('t' | 'T')) {
-        let visible = state.toggle_thinking();
-        return Some(KeyDispatchOutcome::Action(TuiAction::ToggleThinking {
-            visible,
-        }));
+        let _ = state.toggle_thinking();
+        return Some(KeyDispatchOutcome::None);
     }
     if alt && !ctrl && matches!(key.code, KeyCode::Char('t' | 'T')) {
         state.open_thinking_selector();
-        return Some(KeyDispatchOutcome::Action(TuiAction::OpenThinkingSelector));
+        return Some(KeyDispatchOutcome::None);
     }
     if ctrl && !alt && matches!(key.code, KeyCode::Char('g' | 'G')) {
         return Some(KeyDispatchOutcome::Action(TuiAction::OpenExternalEditor {
@@ -356,14 +337,12 @@ fn dispatch_global_shortcut(
         return Some(KeyDispatchOutcome::Action(TuiAction::RedrawScreen));
     }
     if alt && !ctrl && matches!(key.code, KeyCode::Char('o' | 'O')) {
-        let enabled = state.toggle_link_hints();
-        return Some(KeyDispatchOutcome::Action(TuiAction::ToggleLinkHints {
-            enabled,
-        }));
+        let _ = state.toggle_link_hints();
+        return Some(KeyDispatchOutcome::None);
     }
     if alt && !ctrl && matches!(key.code, KeyCode::Char('/')) {
         state.open_transcript_search();
-        return Some(KeyDispatchOutcome::Action(TuiAction::OpenTranscriptSearch));
+        return Some(KeyDispatchOutcome::None);
     }
     if ctrl && !alt && !shift && matches!(key.code, KeyCode::Char('r' | 'R')) {
         state.open_history_search();
@@ -395,22 +374,7 @@ fn dispatch_composer_key(
     key: KeyEvent,
     delegate_runtime_slash: bool,
 ) -> KeyDispatchOutcome {
-    let outcome =
-        dispatch_composer_key_with_altgr(state, key, delegate_runtime_slash, ALTGR_IS_CTRL_ALT);
-    sync_mention_scope_lock(state);
-    outcome
-}
-
-fn sync_mention_scope_lock(state: &mut TuiAppState) {
-    if state.mention_scope_lock.is_none() {
-        return;
-    }
-    let still_implicit_mention =
-        parse_mention_at_cursor(state.composer.text(), state.composer.cursor_byte())
-            .is_some_and(|query| query.explicit_scope.is_none());
-    if !still_implicit_mention {
-        state.mention_scope_lock = None;
-    }
+    dispatch_composer_key_with_altgr(state, key, delegate_runtime_slash, ALTGR_IS_CTRL_ALT)
 }
 
 fn dispatch_composer_key_with_altgr(
@@ -618,7 +582,6 @@ fn handle_composer_esc(state: &mut TuiAppState) -> KeyDispatchOutcome {
 }
 
 fn submit_composer(state: &mut TuiAppState, delegate_runtime_slash: bool) -> KeyDispatchOutcome {
-    state.mention_scope_lock = None;
     let submitted = state.composer.take_submission();
     if submitted.trim().is_empty() {
         KeyDispatchOutcome::None

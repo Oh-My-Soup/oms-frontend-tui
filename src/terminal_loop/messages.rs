@@ -1,6 +1,6 @@
 //! What the interactive session exchanges with the terminal and with the runtime worker.
 
-use crossterm::event::{KeyEvent, MouseEvent};
+use crossterm::event::KeyEvent;
 use oms_contracts::{CanonicalMessage, EngineEvent, TurnId};
 
 use crate::{
@@ -24,7 +24,6 @@ pub enum TerminalInputEvent {
     /// connection typed keys arrive like that too, so it only answers no approval prompt.
     BurstKey(KeyEvent),
     Paste(String),
-    Mouse(MouseEvent),
     Resize(u16, u16),
 }
 
@@ -105,22 +104,8 @@ pub enum InteractiveRuntimeUpdate {
     TreeNodes(Vec<TreeNodeEntry>),
     /// Host-provided rewindable prompt checkpoints backing `/rewind`.
     RewindPoints(Vec<RewindEntry>),
-    /// Host-provided autocomplete catalog (`@` mentions, `/skill:`, `#<num>` refs).
+    /// Host-provided autocomplete catalog (`#<num>` refs).
     Autocomplete(AutocompleteCatalog),
     /// Edited draft returned from an external `$VISUAL` / `$EDITOR` invocation (`Ctrl+G`).
     ExternalEditApplied(String),
-    /// Register an interactive PTY console session in the dock (`oms-tool-shell` `pty: true`).
-    ///
-    /// Never opens an overlay automatically or clobbers an active user panel (`R16`); the
-    /// operator opens/restores the PTY console via `F12` or `Alt+B`.
-    PtyOpened {
-        pty_id: String,
-        title: String,
-        cols: u16,
-        rows: u16,
-    },
-    /// Streamed output chunk for an active or docked PTY console.
-    PtyOutput { pty_id: String, chunk: String },
-    /// Process exit notification for an active or docked PTY console.
-    PtyExited { pty_id: String, exit_code: i32 },
 }

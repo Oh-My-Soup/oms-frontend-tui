@@ -50,13 +50,11 @@ pub use approval::{
     UntrustedFrontendUiHandle, UntrustedUiEvent,
 };
 pub use autocomplete::{
-    ActiveCompletionPopup, ActiveEmojiQuery, ActiveHashQuery, ActiveMentionQuery,
-    AutocompleteCatalog, AutocompleteSuggestion, CompletionPopupKind, EMOJI_SHORTCODES,
-    EmojiSuggestion, HashSuggestion, MAX_MENTION_ITEMS_PER_SCOPE, MentionCandidate, MentionCatalog,
-    MentionScopeId, PromptActionKind, RefCandidate, SuggestionKind, emoji_suggestions,
-    hash_suggestions, lookup_emoji_shortcode, parse_emoji_at_cursor, parse_hash_at_cursor,
-    parse_mention_at_cursor, rank_mention_candidates, resolve_completion_popup,
-    resolve_mid_prompt_skill, try_inline_emoji_replace,
+    ActiveCompletionPopup, ActiveEmojiQuery, ActiveHashQuery, AutocompleteCatalog,
+    AutocompleteSuggestion, CompletionPopupKind, EMOJI_SHORTCODES, EmojiSuggestion, HashSuggestion,
+    PromptActionKind, RefCandidate, SuggestionKind, emoji_suggestions, hash_suggestions,
+    lookup_emoji_shortcode, parse_emoji_at_cursor, parse_hash_at_cursor, resolve_completion_popup,
+    try_inline_emoji_replace,
 };
 pub use composer::{
     AtomDocument, AtomKind, AttachmentKind, CharJumpDirection, ComposerAttachment, ComposerEditor,
@@ -69,12 +67,11 @@ pub use composer::{
 };
 pub use overlay::{
     FilterInput, HistorySearchOverlay, HostUiDialogState, MAX_MODEL_PICKER_ENTRIES,
-    MAX_PTY_SCROLLBACK_LINES, MAX_REWIND_ENTRIES, MAX_TREE_OVERLAY_NODES, ModelPicker,
-    ModelPickerEntry, Overlay, PtyConsoleOverlay, RewindEntry, RewindOverlay, SecretPasteChoice,
-    SecretPasteOverlay, SelectionStep, SessionEntry, SessionPicker, SessionScope, SettingChange,
-    SettingsPanel, THINKING_EFFORT_OPTIONS, ThinkingSelector, TranscriptSearchHit,
-    TranscriptSearchOverlay, TreeFilter, TreeNodeEntry, TreeNodeRole, TreeOverlay,
-    encode_key_to_pty_bytes, request_id_of,
+    MAX_REWIND_ENTRIES, MAX_TREE_OVERLAY_NODES, ModelPicker, ModelPickerEntry, Overlay,
+    RewindEntry, RewindOverlay, SecretPasteChoice, SecretPasteOverlay, SelectionStep, SessionEntry,
+    SessionPicker, SessionScope, SettingChange, SettingsPanel, THINKING_EFFORT_OPTIONS,
+    ThinkingSelector, TranscriptSearchHit, TranscriptSearchOverlay, TreeFilter, TreeNodeEntry,
+    TreeNodeRole, TreeOverlay, request_id_of,
 };
 pub use render::{
     COLLAPSED_TOOL_BODY_LIMIT, CodeLanguage, FrameLayoutMetrics, LexerState, MAX_LATEX_MATH_DEPTH,
@@ -87,9 +84,9 @@ pub use settings::{
     ApprovalIndicator, SettingChoice, SettingGroup, SettingKey, SettingRow, SettingsSnapshot,
 };
 pub use slash::{
-    BUILTIN_SLASH_COMMANDS, FrecencyTracker, MAX_FRECENCY_COMMANDS, PopupEntry,
-    SkillCompletionEntry, SlashArgument, SlashBadgeContext, SlashCategory, SlashCommandSpec,
-    description_match_score, slash_popup_entries_with_context, subsequence_score,
+    BUILTIN_SLASH_COMMANDS, FrecencyTracker, MAX_FRECENCY_COMMANDS, PopupEntry, SlashArgument,
+    SlashBadgeContext, SlashCategory, SlashCommandSpec, description_match_score,
+    slash_popup_entries_with_context, subsequence_score,
 };
 pub use status_bar::{
     RenderedStatus, StatusAttachment, StatusBarInput, format_context_window, format_workspace_cwd,
@@ -97,9 +94,7 @@ pub use status_bar::{
 };
 pub use terminal_loop::{
     InteractiveRuntimeUpdate, InteractiveSessionError, InteractiveTuiSession, KeyDispatchOutcome,
-    MouseDispatchOutcome, ScrollbarGeometry, SelectionPoint, TerminalGuard, TerminalInputEvent,
-    TranscriptMouseController, TranscriptSelection, WheelVelocity, WorkerRequest,
-    dispatch_terminal_key, sanitize_pasted_text,
+    TerminalGuard, TerminalInputEvent, WorkerRequest, dispatch_terminal_key, sanitize_pasted_text,
 };
 pub use theme::{
     ASCII_SYMBOLS, BoxGlyphs, NERD_SYMBOLS, OmsTheme, RgbColor, SoupLogoPalette, SymbolPreset,

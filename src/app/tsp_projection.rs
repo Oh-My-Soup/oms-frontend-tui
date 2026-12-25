@@ -206,14 +206,6 @@ impl TuiAppState {
                 "filter": search.filter().text(),
                 "selected": search.selected_index(),
             }),
-            Overlay::PtyConsole(pty) => json!({
-                "surface_id": surface_id,
-                "modal": "pty_console",
-                "pty_id": pty.pty_id(),
-                "title": pty.title(),
-                "minimized": pty.is_minimized(),
-                "exited": pty.exited(),
-            }),
             Overlay::SecretPaste(prompt) => json!({
                 "surface_id": surface_id,
                 "modal": "secret_paste_prompt",

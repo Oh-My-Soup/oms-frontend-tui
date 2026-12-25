@@ -1,12 +1,6 @@
 //! Layout and painting of a whole frame.
 
-use ratatui::{
-    Frame,
-    buffer::Buffer,
-    layout::Rect,
-    style::{Modifier, Style},
-    text::Line,
-};
+use ratatui::{Frame, buffer::Buffer, layout::Rect, style::Style, text::Line};
 
 use super::{
     approval_dialog::render_dock_approval_dialog,
@@ -14,7 +8,6 @@ use super::{
     host_ui_dialog::render_host_ui_dialog,
     markdown_inline::RenderedHyperlink,
     panel::{PanelRows, render_panel},
-    pty_console::render_pty_console,
     transcript::render_visible_transcript,
     working_row::render_dock_working_row,
 };
@@ -24,18 +17,15 @@ use crate::{
         RenderedComposer, composer_border_color, render_completion_popup, render_composer_in_height,
     },
     status_bar::StatusBarInput,
-    terminal_loop::{ScrollbarGeometry, TranscriptSelection},
     text_layout::display_width,
     theme::OmsTheme,
     tsp::sanitize_terminal_text,
 };
 
-/// Layout metrics captured while painting a frame, used by [`crate::TranscriptMouseController`]
-/// and post-draw terminal OSC 8 hyperlink emission.
+/// Layout metrics captured while painting a frame for post-draw terminal OSC 8 hyperlink emission.
 #[derive(Debug, Clone, Default)]
 pub struct FrameLayoutMetrics {
     pub transcript_rect: Rect,
-    pub visible_transcript_rows: Vec<String>,
     /// Visible Markdown hyperlinks painted in `transcript_rect` with pre-encoded OSC 8 payloads.
     pub hyperlinks: Vec<RenderedHyperlink>,
     /// Terminal cursor coordinates set during this frame, if any.
@@ -87,11 +77,11 @@ pub fn render_frame(frame: &mut Frame<'_>, state: &TuiAppState) {
 /// - `Composer` anchored at bottom (all 8 shapes + powerline top-border status bar & context gauge)
 /// - Optional `/` Slash-Command Completion Popup directly underneath the composer.
 pub fn render_oh_my_soup_frame(frame: &mut Frame<'_>, state: &TuiAppState) {
-    let _ = render_oh_my_soup_frame_with_metrics(frame, state, None);
+    let _ = render_oh_my_soup_frame_with_metrics(frame, state);
 }
 
-/// Render [`TuiAppState`] with optional active mouse text selection and return layout metrics
-/// (transcript rectangle and plain visible rows) for mouse selection & scrollbar hit-testing.
+/// Render [`TuiAppState`] and return layout metrics (transcript rectangle, visible Markdown
+/// hyperlinks, and cursor coordinates) for post-draw terminal OSC 8 emission.
 #[expect(
     clippy::cast_possible_truncation,
     reason = "every row height and offset is bounded by area.height, which is a u16"
@@ -99,7 +89,6 @@ pub fn render_oh_my_soup_frame(frame: &mut Frame<'_>, state: &TuiAppState) {
 pub fn render_oh_my_soup_frame_with_metrics(
     frame: &mut Frame<'_>,
     state: &TuiAppState,
-    selection: Option<TranscriptSelection>,
 ) -> FrameLayoutMetrics {
     let area = frame.area();
     if area.width == 0 || area.height == 0 {
@@ -226,24 +215,8 @@ pub fn render_oh_my_soup_frame_with_metrics(
             render_visible_transcript(&theme, state, width, transcript_h);
         let transcript_rect = Rect::new(area.x, area.y, area.width, transcript_h as u16);
         metrics.transcript_rect = transcript_rect;
-        metrics.visible_transcript_rows =
-            transcript_lines.iter().map(ToString::to_string).collect();
         render_raw_lines(frame.buffer_mut(), transcript_rect, &transcript_lines);
-        if let Some(sel) = selection {
-            apply_selection_highlight(frame.buffer_mut(), transcript_rect, sel);
-        }
-        let mut scrollbar_col: Option<u16> = None;
-        if state.chrome.mouse_capture {
-            if let Some(max_scroll) = state.last_max_scroll() {
-                if let Some(bar) =
-                    ScrollbarGeometry::compute(transcript_rect, state.scroll_offset, max_scroll)
-                {
-                    paint_scrollbar(frame.buffer_mut(), &theme, bar);
-                    scrollbar_col = Some(bar.track_x);
-                }
-            }
-        }
-        let usable_right = scrollbar_col.unwrap_or_else(|| area.x.saturating_add(area.width));
+        let usable_right = area.x.saturating_add(area.width);
         for link in visible_links {
             let link_width = display_width(&link.label);
             if link_width == 0 || link.line_idx >= transcript_h {
@@ -330,39 +303,6 @@ pub fn render_oh_my_soup_frame_with_metrics(
     metrics
 }
 
-fn apply_selection_highlight(buf: &mut Buffer, rect: Rect, selection: TranscriptSelection) {
-    let max_col = rect.width.saturating_sub(1);
-    for rel_row in 0..rect.height {
-        let Some((col_start, col_end)) = selection.col_range_for_row(rel_row, max_col) else {
-            continue;
-        };
-        let abs_y = rect.y.saturating_add(rel_row);
-        for rel_col in col_start..=col_end.min(max_col) {
-            let abs_x = rect.x.saturating_add(rel_col);
-            if let Some(cell) = buf.cell_mut((abs_x, abs_y)) {
-                cell.modifier.insert(Modifier::REVERSED);
-            }
-        }
-    }
-}
-
-fn paint_scrollbar(buf: &mut Buffer, theme: &OmsTheme, bar: ScrollbarGeometry) {
-    let term_bg = theme.terminal_bg.to_ratatui();
-    let track_style = Style::default()
-        .fg(theme.border_muted.to_ratatui())
-        .bg(term_bg);
-    let thumb_style = Style::default().fg(theme.accent.to_ratatui()).bg(term_bg);
-    for rel_row in 0..bar.track_height {
-        let abs_y = bar.track_top.saturating_add(rel_row);
-        let in_thumb =
-            rel_row >= bar.thumb_start && rel_row < bar.thumb_start.saturating_add(bar.thumb_size);
-        if let Some(cell) = buf.cell_mut((bar.track_x, abs_y)) {
-            cell.set_symbol(if in_thumb { "█" } else { "│" });
-            cell.set_style(if in_thumb { thumb_style } else { track_style });
-        }
-    }
-}
-
 /// Give the dock the rows that it needs, and the composer the rest. The draft gets no keys then.
 fn lay_out_dock_first(
     theme: &OmsTheme,
@@ -409,7 +349,7 @@ fn lay_out_composer_first(
     [width, height]: [usize; 2],
     turn_running: bool,
 ) -> BottomRows {
-    // 1. Unified completion popup (`/`, `/skill:`, `@` mentions, `#` actions/refs, `:emoji:`)
+    // 1. Unified completion popup (`/`, `#` actions/refs, `:emoji:`)
     let max_popup = height.saturating_sub(4).min(8);
     let popup = if max_popup > 0 {
         render_completion_popup(theme, state, width, max_popup)
@@ -418,19 +358,12 @@ fn lay_out_composer_first(
     };
     let popup_h = popup.len().min(height);
 
-    // 2. Dock (Working shimmer row, minimized PTY chip, or hidden HostUi indicator)
+    // 2. Dock (Working shimmer row or hidden HostUi indicator)
     let mut dock = if turn_running {
         render_dock_working_row(theme, state, width)
     } else {
         Vec::new()
     };
-    if let Some(pty) = state.background_pty() {
-        dock.extend(render_pty_console(theme, pty, width, 1).lines);
-    } else if let Some(crate::overlay::Overlay::PtyConsole(pty)) = state.overlay() {
-        if pty.is_minimized() {
-            dock.extend(render_pty_console(theme, pty, width, 1).lines);
-        }
-    }
     if let Some(host_req) = state.dock.pending_host_ui.as_ref() {
         if state.host_ui_dialog.is_hidden() {
             dock.extend(render_host_ui_dialog(

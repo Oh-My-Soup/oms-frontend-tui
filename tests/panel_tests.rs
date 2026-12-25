@@ -331,12 +331,6 @@ async fn nothing_that_the_runtime_reports_opens_a_panel() {
             code: "/settings".to_owned(),
             message: "/resume".to_owned(),
         },
-        InteractiveRuntimeUpdate::PtyOpened {
-            pty_id: "pty-r16".to_owned(),
-            title: "sh".to_owned(),
-            cols: 80,
-            rows: 24,
-        },
     ] {
         harness.update(update);
         assert!(harness.session.state.overlay().is_none());

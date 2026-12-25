@@ -16,7 +16,7 @@ mod markdown_table;
 mod overlay_views;
 mod palette;
 mod panel;
-mod pty_console;
+mod secret_prompt;
 mod session_picker;
 mod settings_panel;
 mod snapshot;

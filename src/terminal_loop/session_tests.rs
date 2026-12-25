@@ -660,57 +660,6 @@ async fn frame_loop_emits_distinct_osc8_hyperlink_ids_across_assistant_messages(
 }
 
 #[tokio::test]
-async fn mouse_copy_on_select_writes_osc52_silently_without_adding_transcript_notice() {
-    use std::sync::Mutex;
-
-    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
-
-    static COPIED_OSC52: Mutex<Vec<String>> = Mutex::new(Vec::new());
-
-    fn capture_osc52(text: &str) -> std::io::Result<()> {
-        COPIED_OSC52
-            .lock()
-            .map_err(|_| std::io::Error::other("lock poisoned"))?
-            .push(text.to_owned());
-        Ok(())
-    }
-
-    if let Ok(mut guard) = COPIED_OSC52.lock() {
-        guard.clear();
-    }
-
-    let (mut session, _channel) = new_session(4);
-    session.state.chrome.show_welcome = false;
-    session.terminal_clipboard = Some(capture_osc52);
-    session.state.push_user_message("select_me_cleanly");
-    let before_len = session.state.transcript.len();
-    session.mouse.record_viewport(
-        Rect::new(0, 0, 40, 4),
-        vec![" select_me_cleanly".to_owned()],
-    );
-
-    for (kind, col) in [
-        (MouseEventKind::Down(MouseButton::Left), 1),
-        (MouseEventKind::Drag(MouseButton::Left), 17),
-        (MouseEventKind::Up(MouseButton::Left), 17),
-    ] {
-        session
-            .handle_input_event(TerminalInputEvent::Mouse(MouseEvent {
-                kind,
-                column: col,
-                row: 0,
-                modifiers: KeyModifiers::NONE,
-            }))
-            .await
-            .unwrap();
-    }
-
-    let captured = COPIED_OSC52.lock().unwrap().clone();
-    assert_eq!(captured, vec!["select_me_cleanly".to_owned()]);
-    assert_eq!(session.state.transcript.len(), before_len);
-}
-
-#[tokio::test]
 async fn host_ui_dialog_answer_guard_blocks_premature_enter_pasted_keys_and_bursts() {
     use oms_contracts::{HostUiRequest, HostUiResponse};
 

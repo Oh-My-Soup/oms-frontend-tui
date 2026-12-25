@@ -9,8 +9,8 @@ pub(crate) use self::help::{HOTKEYS_TEXT, help_text};
 pub use self::{
     catalog::BUILTIN_SLASH_COMMANDS,
     fuzzy::{
-        FrecencyTracker, MAX_FRECENCY_COMMANDS, SkillCompletionEntry, SlashBadgeContext,
-        description_match_score, subsequence_score,
+        FrecencyTracker, MAX_FRECENCY_COMMANDS, SlashBadgeContext, description_match_score,
+        subsequence_score,
     },
 };
 use crate::settings::{SettingChoice, SettingKey};

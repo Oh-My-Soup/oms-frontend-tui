@@ -1,7 +1,5 @@
 //! Searchable Model Picker / Hub (`Alt+P` session-temp vs `Alt+M` persistent, provider grouping,
-//! pricing/context badges, and typed `oms_contracts::ModelRole` assignment).
-
-use oms_contracts::ModelRole;
+//! and pricing/context badges).
 
 use super::{SelectionStep, filter::FilterInput};
 use crate::{slash::subsequence_score, tsp::sanitize_single_line};
@@ -20,7 +18,6 @@ pub struct ModelPickerEntry {
     pub output_cost_per_million: Option<f64>,
     pub supports_thinking: bool,
     pub supports_vision: bool,
-    pub assigned_roles: Vec<ModelRole>,
     pub is_active: bool,
 }
 
@@ -34,7 +31,6 @@ impl PartialEq for ModelPickerEntry {
             && opt_f64_eq(self.output_cost_per_million, other.output_cost_per_million)
             && self.supports_thinking == other.supports_thinking
             && self.supports_vision == other.supports_vision
-            && self.assigned_roles == other.assigned_roles
             && self.is_active == other.is_active
     }
 }
@@ -89,17 +85,10 @@ impl ModelPickerEntry {
         if query.is_empty() {
             return Some(0);
         }
-        let roles_text = self
-            .assigned_roles
-            .iter()
-            .map(ModelRole::as_str)
-            .collect::<Vec<_>>()
-            .join(" ");
         let best = [
             subsequence_score(query, &self.model_id),
             subsequence_score(query, &self.display_name),
             subsequence_score(query, &self.provider).map(|score| score / 2),
-            subsequence_score(query, &roles_text).map(|score| score / 2),
         ]
         .into_iter()
         .flatten()
@@ -116,8 +105,6 @@ pub struct ModelPicker {
     selected: usize,
     /// `false` = `Alt+P` session-temporary switch, `true` = `Alt+M` persistent default.
     persistent: bool,
-    /// Optional target [`ModelRole`] being assigned to the chosen model.
-    target_role: Option<ModelRole>,
 }
 
 impl ModelPicker {
@@ -143,11 +130,10 @@ impl ModelPicker {
             filter: FilterInput::default(),
             selected,
             persistent,
-            target_role: None,
         }
     }
 
-    /// Replace model list while preserving active filter, target role, and highlighted model by
+    /// Replace model list while preserving active filter and highlighted model by
     /// `(provider, model_id)`.
     pub fn set_entries(&mut self, entries: Vec<ModelPickerEntry>) {
         let prev_key = self
@@ -156,10 +142,8 @@ impl ModelPicker {
         let prev_idx = self.selected;
         let persistent = self.persistent;
         let filter = self.filter.clone();
-        let target_role = self.target_role.clone();
         *self = Self::new(entries, persistent);
         self.filter = filter;
-        self.target_role = target_role;
         let visible = self.visible();
         self.selected = match prev_key {
             Some((provider, model_id)) => visible
@@ -181,24 +165,6 @@ impl ModelPicker {
     /// Toggle session-temp vs persistent mode (`Tab`).
     pub fn toggle_persistent(&mut self) {
         self.persistent = !self.persistent;
-    }
-
-    /// Optional [`ModelRole`] currently selected for role assignment (`Ctrl+R` / `F2` cycles).
-    pub fn target_role(&self) -> Option<&ModelRole> {
-        self.target_role.as_ref()
-    }
-
-    /// Cycle through `None -> Default -> Smol -> Slow -> Vision -> Plan -> ... -> None`.
-    pub fn cycle_target_role(&mut self) {
-        self.target_role = match &self.target_role {
-            None => ModelRole::BUILTIN_ROLES.first().cloned(),
-            Some(current) => {
-                let idx = ModelRole::BUILTIN_ROLES
-                    .iter()
-                    .position(|role| role == current);
-                idx.and_then(|pos| ModelRole::BUILTIN_ROLES.get(pos + 1).cloned())
-            }
-        };
     }
 
     pub fn filter(&self) -> &FilterInput {
@@ -249,7 +215,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn model_picker_groups_by_provider_filters_fuzzily_and_cycles_roles() {
+    fn model_picker_groups_by_provider_and_filters_fuzzily() {
         let entries = vec![
             ModelPickerEntry {
                 model_id: "gpt-5".to_owned(),
@@ -260,7 +226,6 @@ mod tests {
                 output_cost_per_million: Some(10.0),
                 supports_thinking: true,
                 supports_vision: true,
-                assigned_roles: vec![ModelRole::Default],
                 is_active: false,
             },
             ModelPickerEntry {
@@ -272,7 +237,6 @@ mod tests {
                 output_cost_per_million: Some(15.0),
                 supports_thinking: true,
                 supports_vision: true,
-                assigned_roles: vec![ModelRole::Plan],
                 is_active: true,
             },
         ];
@@ -287,11 +251,6 @@ mod tests {
 
         picker.toggle_persistent();
         assert!(picker.is_persistent());
-
-        picker.cycle_target_role();
-        assert_eq!(picker.target_role(), Some(&ModelRole::Default));
-        picker.cycle_target_role();
-        assert_eq!(picker.target_role(), Some(&ModelRole::Smol));
 
         picker.edit_filter(|filter| filter.push_str("gp5"));
         assert_eq!(picker.visible().len(), 1);
@@ -309,7 +268,6 @@ mod tests {
             output_cost_per_million: out,
             supports_thinking: false,
             supports_vision: false,
-            assigned_roles: Vec::new(),
             is_active: false,
         };
 

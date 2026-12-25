@@ -78,7 +78,7 @@ View       PageUp/Down · Alt+PgUp/Dn fast · Ctrl+O full · Ctrl+Shift+O tools
 Thinking   Shift+Tab/Alt+T effort · Ctrl+T trace · Alt+P/M models · Alt+A hub
 Tools/UI   Alt+/ search · Alt+O link hints · Alt+L redraw · Alt+H hide ask · F5 retry
 Turn       Esc cancel · Esc Esc rewind · Ctrl+C clear/exit · Ctrl+D EOF · Ctrl+Z
-Commands   Up, Down choose · Tab complete/scope · Enter run · Esc close
+Commands   Up, Down choose · Tab complete · Enter run · Esc close
 Sessions   Up, Down choose · Tab folder/all · Ctrl+S pin · Del delete · Enter resume
 Settings   Up, Down choose · Left, Right, Enter, Space change · Esc close
 Approvals  Y, S allow · N, Esc deny · Up, Down, Enter choose · Page keys";

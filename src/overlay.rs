@@ -8,7 +8,6 @@ mod filter;
 mod history_search;
 mod host_ui;
 mod model_picker;
-mod pty_console;
 mod rewind_overlay;
 mod secret_prompt;
 mod session_picker;
@@ -23,7 +22,6 @@ pub use self::{
     history_search::HistorySearchOverlay,
     host_ui::{HostUiDialogState, request_id_of},
     model_picker::{MAX_MODEL_PICKER_ENTRIES, ModelPicker, ModelPickerEntry},
-    pty_console::{MAX_PTY_SCROLLBACK_LINES, PtyConsoleOverlay, encode_key_to_pty_bytes},
     rewind_overlay::{MAX_REWIND_ENTRIES, RewindEntry, RewindOverlay},
     secret_prompt::{SecretPasteChoice, SecretPasteOverlay},
     session_picker::{SessionEntry, SessionPicker, SessionScope},
@@ -44,7 +42,6 @@ pub enum Overlay {
     Rewind(RewindOverlay),
     HistorySearch(HistorySearchOverlay),
     TranscriptSearch(TranscriptSearchOverlay),
-    PtyConsole(PtyConsoleOverlay),
     SecretPaste(SecretPasteOverlay),
 }
 

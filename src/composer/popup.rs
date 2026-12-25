@@ -1,7 +1,7 @@
-//! Drawing of the unified completion popup (`/`, `/skill:`, `@` mentions, `#` actions, `:emoji:`).
+//! Drawing of the unified completion popup (`/`, `#` actions, `:emoji:`).
 
 use ratatui::{
-    style::{Modifier, Style},
+    style::Style,
     text::{Line, Span},
 };
 use unicode_width::UnicodeWidthStr;
@@ -9,19 +9,11 @@ use unicode_width::UnicodeWidthStr;
 use super::ComposerEditor;
 use crate::{
     app::TuiAppState,
-    autocomplete::{
-        ActiveCompletionPopup, AutocompleteSuggestion, CompletionPopupKind, MentionScopeId,
-    },
+    autocomplete::{ActiveCompletionPopup, AutocompleteSuggestion, CompletionPopupKind},
     slash::PopupEntry,
     text_layout::clip_to_cols,
     theme::{OmsTheme, SymbolPreset},
 };
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PopupHeader {
-    None,
-    MentionScopes(Option<MentionScopeId>),
-}
 
 /// Render the `/` slash-command completion popup (`packages/coding-agent/src/ui/styles/composer/popup.ts`).
 pub fn render_slash_popup(
@@ -32,18 +24,11 @@ pub fn render_slash_popup(
 ) -> Vec<Line<'static>> {
     let entries = editor.matching_popup_items();
     let selected = editor.highlighted(&entries);
-    render_popup_entries(
-        theme,
-        &entries,
-        selected,
-        width,
-        max_visible_rows,
-        PopupHeader::None,
-    )
+    render_popup_entries(theme, &entries, selected, width, max_visible_rows)
 }
 
-/// Render the active unified completion popup (slash with dynamic badges & frecency, mid-prompt
-/// `/skill:`, `@` mention scope bar, `#` actions/refs, or `:emoji:`) for `state`.
+/// Render the active unified completion popup (slash with dynamic badges & frecency,
+/// `#` actions/refs, or `:emoji:`) for `state`.
 pub fn render_completion_popup(
     theme: &OmsTheme,
     state: &TuiAppState,
@@ -70,29 +55,12 @@ pub(crate) fn render_active_popup(
         .collect();
     let selected = match popup.kind {
         CompletionPopupKind::Slash => editor.highlighted(&entries),
-        CompletionPopupKind::Skill
-        | CompletionPopupKind::Mention { .. }
-        | CompletionPopupKind::PromptAction
-        | CompletionPopupKind::Emoji => {
+        CompletionPopupKind::PromptAction | CompletionPopupKind::Emoji => {
             let last = entries.len().checked_sub(1);
             last.map(|max_idx| editor.highlighted(&entries).unwrap_or(0).min(max_idx))
         }
     };
-    let scope_header = match popup.kind {
-        CompletionPopupKind::Mention { active_scope } => PopupHeader::MentionScopes(active_scope),
-        CompletionPopupKind::Slash
-        | CompletionPopupKind::Skill
-        | CompletionPopupKind::PromptAction
-        | CompletionPopupKind::Emoji => PopupHeader::None,
-    };
-    render_popup_entries(
-        theme,
-        &entries,
-        selected,
-        width,
-        max_visible_rows,
-        scope_header,
-    )
+    render_popup_entries(theme, &entries, selected, width, max_visible_rows)
 }
 
 fn render_popup_entries(
@@ -101,7 +69,6 @@ fn render_popup_entries(
     selected: Option<usize>,
     width: usize,
     max_visible_rows: usize,
-    header: PopupHeader,
 ) -> Vec<Line<'static>> {
     if entries.is_empty() || width < 10 || max_visible_rows == 0 {
         return Vec::new();
@@ -116,16 +83,7 @@ fn render_popup_entries(
     let text_style = Style::default().fg(theme.text.to_ratatui()).bg(term_bg);
     let muted_style = Style::default().fg(theme.muted.to_ratatui()).bg(term_bg);
 
-    let mut rows = Vec::new();
-    let mut remaining_rows = max_visible_rows;
-    if let PopupHeader::MentionScopes(active_scope) = header {
-        if remaining_rows >= 2 {
-            rows.push(render_mention_scope_bar(theme, active_scope, width));
-            remaining_rows -= 1;
-        }
-    }
-
-    let visible = remaining_rows.max(1);
+    let visible = max_visible_rows.max(1);
     let overflow = entries.len() > visible;
     let row_width = width.saturating_sub(usize::from(overflow));
 
@@ -162,7 +120,7 @@ fn render_popup_entries(
     };
     let end = start.saturating_add(visible).min(entries.len());
     let Some(slice) = entries.get(start..end) else {
-        return rows;
+        return Vec::new();
     };
 
     let thumb = if overflow {
@@ -184,7 +142,7 @@ fn render_popup_entries(
         0
     };
 
-    rows.reserve(slice.len());
+    let mut rows = Vec::with_capacity(slice.len());
     for (rel_idx, entry) in slice.iter().enumerate() {
         let abs_idx = start + rel_idx;
         let is_sel = selected == Some(abs_idx);
@@ -259,46 +217,4 @@ fn render_popup_entries(
     }
 
     rows
-}
-
-fn render_mention_scope_bar(
-    theme: &OmsTheme,
-    active: Option<MentionScopeId>,
-    width: usize,
-) -> Line<'static> {
-    let term_bg = theme.terminal_bg.to_ratatui();
-    let active_style = Style::default()
-        .fg(theme.accent.to_ratatui())
-        .bg(theme.selected_bg.to_ratatui())
-        .add_modifier(Modifier::BOLD);
-    let muted_style = Style::default().fg(theme.muted.to_ratatui()).bg(term_bg);
-    let dim_style = Style::default().fg(theme.dim.to_ratatui()).bg(term_bg);
-
-    let mut spans = vec![Span::styled("  @ ", dim_style)];
-    let mut used = 4usize;
-    for scope in MentionScopeId::ALL {
-        let token = match scope.namespace() {
-            Some(ns) => format!(" {ns}:{} ", scope.label()),
-            None => format!(" {} ", scope.label()),
-        };
-        let token_w = UnicodeWidthStr::width(token.as_str());
-        if used + token_w + 1 > width {
-            break;
-        }
-        let style = if active == Some(scope) {
-            active_style
-        } else {
-            muted_style
-        };
-        spans.push(Span::styled(token, style));
-        spans.push(Span::styled(" ".to_owned(), dim_style));
-        used += token_w + 1;
-    }
-    if used < width {
-        spans.push(Span::styled(
-            " ".repeat(width.saturating_sub(used)),
-            dim_style,
-        ));
-    }
-    Line::from(spans)
 }

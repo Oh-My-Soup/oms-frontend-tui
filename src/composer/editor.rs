@@ -266,7 +266,7 @@ impl ComposerEditor {
         None
     }
 
-    /// Insert an inline atomic chip (mention or attachment reference) at the cursor.
+    /// Insert an inline atomic chip (paste or attachment reference) at the cursor.
     pub fn insert_atom(&mut self, label: impl Into<String>, kind: AtomKind) -> u64 {
         self.record_undo();
         let idx = self.cursor_byte();

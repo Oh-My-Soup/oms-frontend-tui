@@ -71,7 +71,7 @@ impl KillRing {
         self.push_fragment(&AtomFragment::plain(fragment), direction);
     }
 
-    /// Record a killed [`AtomFragment`] (preserving inline collapsed paste and mention chips),
+    /// Record a killed [`AtomFragment`] (preserving inline collapsed paste chips),
     /// merging into the top entry if the previous edit was also a kill.
     pub(crate) fn push_fragment(&mut self, fragment: &AtomFragment, direction: KillDirection) {
         if fragment.is_empty() {

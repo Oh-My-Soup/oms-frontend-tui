@@ -11,16 +11,15 @@ use std::{
     time::Duration,
 };
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use oms_contracts::{
     BranchId, EngineEvent, HostUiRequest, HostUiResponse, ProviderFinishReason, RunId, SessionId,
     TurnId,
 };
 use oms_frontend_tui::{
-    AtomDocument, AtomKind, CompletionPopupKind, ComposerAttachment, ComposerEditor,
-    FrameLayoutMetrics, InteractiveRuntimeUpdate, InteractiveTuiSession, KeyDispatchOutcome,
-    MAX_ATOMS_PER_DOCUMENT, MentionCandidate, MentionScopeId, ModelPickerEntry,
-    MouseDispatchOutcome, NoticeLevel, Overlay, RewindEntry, SessionEntry, TerminalInputEvent,
+    AtomDocument, AtomKind, ComposerAttachment, ComposerEditor, FrameLayoutMetrics,
+    InteractiveRuntimeUpdate, InteractiveTuiSession, KeyDispatchOutcome, MAX_ATOMS_PER_DOCUMENT,
+    ModelPickerEntry, NoticeLevel, Overlay, RewindEntry, SessionEntry, TerminalInputEvent,
     ThinkingEffort, TranscriptEntry, TreeFilter, TreeNodeEntry, TreeNodeRole,
     TrustedTuiApprovalChannel, TuiAction, TuiAppState, UiChromeConfig, UntrustedFrontendUiHandle,
     WorkerRequest, buffer_to_string, dispatch_terminal_key, format_latex_math,
@@ -308,10 +307,10 @@ async fn thinking_selector_is_reachable_via_alt_t_and_bare_effort_slash_commands
     let mut state = TuiAppState::oh_my_soup();
     state.chrome.thinking_effort = ThinkingEffort::Medium;
 
-    // 1. Alt+T opens ThinkingSelector and emits OpenThinkingSelector.
+    // 1. Alt+T opens ThinkingSelector locally without enqueuing a worker action.
     assert_eq!(
         dispatch_terminal_key(&mut state, alt('t')),
-        KeyDispatchOutcome::Action(TuiAction::OpenThinkingSelector)
+        KeyDispatchOutcome::None
     );
     assert!(matches!(state.overlay(), Some(Overlay::Thinking(_))));
     dispatch_terminal_key(&mut state, press(KeyCode::Down));
@@ -377,105 +376,65 @@ async fn thinking_selector_is_reachable_via_alt_t_and_bare_effort_slash_commands
 }
 
 // ============================================================================
-// Issue 3: PTY console Ctrl+C/Q/O passthrough & PtyOpened R16 non-clobbering
+// Local-only shortcuts never consume worker queue capacity
 // ============================================================================
 
 #[tokio::test]
-async fn pty_console_forwards_ctrl_c_q_o_and_pty_opened_never_clobbers_secret_paste_overlay() {
+async fn local_ui_shortcuts_never_consume_worker_queue_and_alt_t_opens_when_queue_is_full() {
     let (_ch, driver, _untrusted) =
         TrustedTuiApprovalChannel::new_isolated(4, Duration::from_secs(10));
-    let (upd_tx, upd_rx) = mpsc::channel(8);
+    let (_upd_tx, upd_rx) = mpsc::channel(4);
     let (prompt_tx, _prompt_rx) = mpsc::channel(4);
-    let (worker_tx, mut worker_rx) = mpsc::channel(16);
+    let (worker_tx, mut worker_rx) = mpsc::channel(32);
 
     let mut session =
         InteractiveTuiSession::new(UiChromeConfig::default(), driver, upd_rx, prompt_tx)
             .with_worker_request_tx(worker_tx);
 
-    session.state.composer.set_text("preserve draft");
-
-    // Open SecretPasteOverlay via secret paste.
-    let secret = "sk-ant-api03-SECRETTOKENVALUE9876543210abcdef";
-    session.handle_paste(&format!("KEY={secret}"));
+    // Pressing Ctrl+T 40 times, plus Ctrl+Shift+O, Alt+O, and Alt+/ must NEVER enqueue onto worker_rx.
+    for _ in 0..40 {
+        session.handle_key_event(ctrl('t')).await.unwrap();
+    }
+    session.handle_key_event(ctrl_shift('O')).await.unwrap();
+    session.handle_key_event(alt('o')).await.unwrap();
+    session.handle_key_event(alt('/')).await.unwrap();
     assert!(matches!(
         session.state.overlay(),
-        Some(Overlay::SecretPaste(_))
+        Some(Overlay::TranscriptSearch(_))
     ));
+    session.state.close_overlay();
+    assert_eq!(worker_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
 
-    // Incoming PtyOpened + PtyOutput MUST NOT open a panel or clobber SecretPasteOverlay!
-    upd_tx
-        .send(InteractiveRuntimeUpdate::PtyOpened {
-            pty_id: "pty-safe".to_owned(),
-            title: "bash".to_owned(),
-            cols: 80,
-            rows: 24,
-        })
+    // Subsequent prompt submission succeeds cleanly without QUEUE_FULL!
+    session.state.composer.set_text("hello after toggles");
+    session
+        .handle_key_event(press(KeyCode::Enter))
         .await
         .unwrap();
-    upd_tx
-        .send(InteractiveRuntimeUpdate::PtyOutput {
-            pty_id: "pty-safe".to_owned(),
-            chunk: "$ ".to_owned(),
-        })
-        .await
-        .unwrap();
-    session.drain_pending_updates(2_000);
-    assert!(
-        matches!(session.state.overlay(), Some(Overlay::SecretPaste(_))),
-        "PtyOpened MUST NOT clobber active SecretPasteOverlay"
+    assert_eq!(
+        worker_rx.try_recv().ok(),
+        Some(WorkerRequest::Prompt("hello after toggles".to_owned()))
     );
 
-    // Dismiss SecretPasteOverlay via Esc, then open the docked PTY console via F12.
-    session.handle_key_event(press(KeyCode::Esc)).await.unwrap();
-    assert!(session.state.overlay().is_none());
-    assert!(matches!(
-        worker_rx.try_recv().ok(),
-        Some(WorkerRequest::Action(TuiAction::PastedSecretDecision {
-            allow_paste: false,
-            ..
-        }))
-    ));
-
-    session
-        .handle_key_event(press(KeyCode::F(12)))
-        .await
+    // Fill the entire 32-slot worker queue, then press Alt+T: ThinkingSelector still opens cleanly!
+    let (full_tx, _full_rx) = mpsc::channel(1);
+    full_tx
+        .try_send(WorkerRequest::Prompt("busy".to_owned()))
         .unwrap();
+    let (_ch2, driver2, _untrusted2) =
+        TrustedTuiApprovalChannel::new_isolated(4, Duration::from_secs(10));
+    let (_upd_tx2, upd_rx2) = mpsc::channel(4);
+    let (prompt_tx2, _prompt_rx2) = mpsc::channel(4);
+    let mut full_session =
+        InteractiveTuiSession::new(UiChromeConfig::default(), driver2, upd_rx2, prompt_tx2)
+            .with_worker_request_tx(full_tx);
+    let notices_before = full_session.state.transcript.len();
+    full_session.handle_key_event(alt('t')).await.unwrap();
     assert!(matches!(
-        session.state.overlay(),
-        Some(Overlay::PtyConsole(pty)) if pty.lines().front().map(String::as_str) == Some("$ ")
+        full_session.state.overlay(),
+        Some(Overlay::Thinking(_))
     ));
-
-    // Ctrl+C, Ctrl+Q, Ctrl+O, and Ctrl+Shift+O MUST pass through to PTY, never quit/clear/toggle!
-    let initial_expanded = session.state.chrome.expanded;
-    let initial_visibility = session.state.chrome.tool_visibility;
-    for (chord, expected_byte) in [
-        (ctrl('c'), 0x03u8),
-        (ctrl('q'), 0x11u8),
-        (ctrl('o'), 0x0fu8),
-        (ctrl_shift('O'), 0x0fu8),
-    ] {
-        let quit = session.handle_key_event(chord).await.unwrap();
-        assert!(!quit, "live PTY console must forward {chord:?}, not quit");
-        assert_eq!(
-            worker_rx.try_recv().ok(),
-            Some(WorkerRequest::Action(TuiAction::PtyInput {
-                pty_id: "pty-safe".to_owned(),
-                data: vec![expected_byte],
-            }))
-        );
-    }
-    assert_eq!(session.state.composer.text(), "preserve draft");
-    assert_eq!(session.state.chrome.expanded, initial_expanded);
-    assert_eq!(session.state.chrome.tool_visibility, initial_visibility);
-
-    // Minimize via F12 -> normal Ctrl+C now clears draft as expected.
-    session
-        .handle_key_event(press(KeyCode::F(12)))
-        .await
-        .unwrap();
-    assert!(session.state.overlay().is_none());
-    assert!(!session.handle_key_event(ctrl('c')).await.unwrap());
-    assert!(session.state.composer.is_empty());
+    assert_eq!(full_session.state.transcript.len(), notices_before);
 }
 
 // ============================================================================
@@ -529,91 +488,6 @@ fn hash_undo_typed_char_by_char_undoes_prior_edit_cleanly() {
 }
 
 // ============================================================================
-// Issue 5: Bare '@' Tab scope cycling skips empty scopes and never gets stuck
-// ============================================================================
-
-#[test]
-fn bare_at_tab_cycling_skips_empty_scopes_and_resets_lock_after_leaving_mention() {
-    let mut state = TuiAppState::oh_my_soup();
-    state.autocomplete.mentions.set_scope(
-        MentionScopeId::Files,
-        vec![MentionCandidate::new(
-            MentionScopeId::Files,
-            "src/lib.rs",
-            "crate root",
-        )],
-    );
-    state.autocomplete.mentions.set_scope(
-        MentionScopeId::Git,
-        vec![MentionCandidate::new(
-            MentionScopeId::Git,
-            "HEAD",
-            "current commit",
-        )],
-    );
-
-    type_str(&mut state, "@");
-    let initial = state.active_completion_popup().expect("bare @ popup");
-    assert_eq!(
-        initial.kind,
-        CompletionPopupKind::Mention { active_scope: None }
-    );
-    assert_eq!(initial.items.len(), 2);
-
-    // Tab 1 -> Files
-    dispatch_terminal_key(&mut state, press(KeyCode::Tab));
-    let files_popup = state.active_completion_popup().expect("files scope popup");
-    assert_eq!(
-        files_popup.kind,
-        CompletionPopupKind::Mention {
-            active_scope: Some(MentionScopeId::Files)
-        }
-    );
-    assert_eq!(files_popup.items.len(), 1);
-
-    // Tab 2 -> skips empty Models & Chat straight to Git!
-    dispatch_terminal_key(&mut state, press(KeyCode::Tab));
-    let git_popup = state.active_completion_popup().expect("git scope popup");
-    assert_eq!(
-        git_popup.kind,
-        CompletionPopupKind::Mention {
-            active_scope: Some(MentionScopeId::Git)
-        }
-    );
-    assert_eq!(git_popup.items[0].label, "@git:HEAD");
-
-    // Tab 3 -> skips empty Integrations, SSH, Secrets and returns cleanly to All scopes (`None`)!
-    dispatch_terminal_key(&mut state, press(KeyCode::Tab));
-    let all_popup = state.active_completion_popup().expect("all scopes popup");
-    assert_eq!(
-        all_popup.kind,
-        CompletionPopupKind::Mention { active_scope: None }
-    );
-    assert_eq!(all_popup.items.len(), 2);
-
-    // Lock to Files, then clear the Git scope externally while locked to Git to verify fail-safe fallback.
-    dispatch_terminal_key(&mut state, press(KeyCode::Tab)); // Files
-    dispatch_terminal_key(&mut state, press(KeyCode::Tab)); // Git
-    state
-        .autocomplete
-        .mentions
-        .set_scope(MentionScopeId::Git, Vec::new());
-    let fallback_popup = state
-        .active_completion_popup()
-        .expect("empty locked scope must fall back instead of breaking bare @");
-    assert_eq!(
-        fallback_popup.kind,
-        CompletionPopupKind::Mention { active_scope: None }
-    );
-    assert_eq!(fallback_popup.items[0].label, "@src/lib.rs");
-
-    // Backspace deletes `@` and resets lock; re-typing `@` opens cleanly.
-    dispatch_terminal_key(&mut state, press(KeyCode::Backspace));
-    type_str(&mut state, "@");
-    assert!(state.active_completion_popup().is_some());
-}
-
-// ============================================================================
 // Issue 6: Interactive Alt+E paste chip expansion, UTF-8 boundary safety & atom cap
 // ============================================================================
 
@@ -648,13 +522,10 @@ async fn alt_e_expands_paste_chip_interactively_and_atom_doc_handles_mid_char_an
         let mut doc = AtomDocument::from_plain_text(sample);
         let _ = doc.insert_atom(
             offset,
-            "@chip",
-            AtomKind::Mention {
-                scope: "Files".to_owned(),
-                target: "chip".to_owned(),
-            },
+            "[chip]",
+            AtomKind::Attachment(ComposerAttachment::file(1, "chip", "chip", None, None)),
         );
-        assert!(doc.text().contains("@chip"));
+        assert!(doc.text().contains("[chip]"));
 
         let mut doc2 = AtomDocument::from_plain_text(sample);
         let _ = doc2.replace_plain_range(offset, offset.saturating_add(1), "X");
@@ -670,13 +541,12 @@ async fn alt_e_expands_paste_chip_interactively_and_atom_doc_handles_mid_char_an
     let mut doc = AtomDocument::new();
     for idx in 0..MAX_ATOMS_PER_DOCUMENT {
         let pos = doc.text().len();
+        let id = u64::try_from(idx + 1).unwrap_or(u64::MAX);
+        let name = format!("f{idx}");
         let _ = doc.insert_atom(
             pos,
-            format!("@f{idx}"),
-            AtomKind::Mention {
-                scope: "Files".to_owned(),
-                target: format!("f{idx}"),
-            },
+            format!("[{name}]"),
+            AtomKind::Attachment(ComposerAttachment::file(id, &name, &name, None, None)),
         );
     }
     assert_eq!(doc.atoms().len(), MAX_ATOMS_PER_DOCUMENT);
@@ -689,12 +559,11 @@ async fn alt_e_expands_paste_chip_interactively_and_atom_doc_handles_mid_char_an
 
     let mut editor = ComposerEditor::new();
     for idx in 0..MAX_ATOMS_PER_DOCUMENT {
+        let id = u64::try_from(idx + 1).unwrap_or(u64::MAX);
+        let name = format!("f{idx}");
         let _ = editor.insert_atom(
-            format!("@f{idx}"),
-            AtomKind::Mention {
-                scope: "Files".to_owned(),
-                target: format!("f{idx}"),
-            },
+            format!("[{name}]"),
+            AtomKind::Attachment(ComposerAttachment::file(id, &name, &name, None, None)),
         );
     }
     assert_eq!(editor.insert_pasted_text(&big_paste, false), None);
@@ -702,7 +571,7 @@ async fn alt_e_expands_paste_chip_interactively_and_atom_doc_handles_mid_char_an
 }
 
 // ============================================================================
-// Issue 7: OSC 8 Markdown wiring, bounded LaTeX recursion, mouse safety & notices
+// Issue 7: OSC 8 Markdown wiring & bounded LaTeX recursion
 // ============================================================================
 
 #[test]
@@ -728,7 +597,7 @@ fn markdown_links_populate_osc8_hyperlinks_without_link_hints_and_format_latex_b
     let mut metrics = FrameLayoutMetrics::default();
     terminal
         .draw(|frame| {
-            metrics = render_oh_my_soup_frame_with_metrics(frame, &state, None);
+            metrics = render_oh_my_soup_frame_with_metrics(frame, &state);
         })
         .unwrap();
     let snap = buffer_to_string(terminal.backend().buffer());
@@ -823,7 +692,7 @@ fn multiple_visible_assistant_messages_emit_distinct_osc8_hyperlink_ids() {
     let mut metrics = FrameLayoutMetrics::default();
     terminal
         .draw(|frame| {
-            metrics = render_oh_my_soup_frame_with_metrics(frame, &state, None);
+            metrics = render_oh_my_soup_frame_with_metrics(frame, &state);
         })
         .unwrap();
 
@@ -869,7 +738,7 @@ fn multiple_visible_assistant_messages_emit_distinct_osc8_hyperlink_ids() {
     state.transcript.remove(0);
     terminal
         .draw(|frame| {
-            metrics = render_oh_my_soup_frame_with_metrics(frame, &state, None);
+            metrics = render_oh_my_soup_frame_with_metrics(frame, &state);
         })
         .unwrap();
     let shifted_ids: Vec<&str> = metrics
@@ -886,126 +755,6 @@ fn multiple_visible_assistant_messages_emit_distinct_osc8_hyperlink_ids() {
             "oms-link-e3-1"
         ]
     );
-}
-
-#[tokio::test]
-async fn mouse_copy_on_select_never_appends_copy_notice_and_ignores_background_behind_modals() {
-    let (_ch, driver, _untrusted) =
-        TrustedTuiApprovalChannel::new_isolated(4, Duration::from_secs(10));
-    let (_upd_tx, upd_rx) = mpsc::channel(4);
-    let (prompt_tx, _prompt_rx) = mpsc::channel(4);
-
-    // No clipboard_tx -> mouse selection uses OSC 52 fallback path.
-    let chrome = UiChromeConfig {
-        show_welcome: false,
-        ..UiChromeConfig::default()
-    };
-    let mut session =
-        InteractiveTuiSession::new(chrome, driver, upd_rx, prompt_tx).with_mouse_capture(true);
-    for idx in 0..20 {
-        session
-            .state
-            .push_user_message(format!("row_{idx:02} selectable_token"));
-    }
-    let transcript_len_before = session.state.transcript.len();
-
-    let mut terminal = Terminal::new(TestBackend::new(60, 14)).unwrap();
-    let mut metrics = FrameLayoutMetrics::default();
-    terminal
-        .draw(|frame| {
-            metrics = render_oh_my_soup_frame_with_metrics(frame, &session.state, None);
-        })
-        .unwrap();
-    session
-        .mouse
-        .record_viewport(metrics.transcript_rect, metrics.visible_transcript_rows);
-
-    // 1. Drag selection on transcript must NOT append any misleading "last answer" COPY notice!
-    for kind in [
-        MouseEventKind::Down(MouseButton::Left),
-        MouseEventKind::Drag(MouseButton::Left),
-        MouseEventKind::Up(MouseButton::Left),
-    ] {
-        let col = if matches!(kind, MouseEventKind::Down(_)) {
-            1
-        } else {
-            18
-        };
-        session
-            .handle_input_event(TerminalInputEvent::Mouse(MouseEvent {
-                kind,
-                column: col,
-                row: 1,
-                modifiers: KeyModifiers::NONE,
-            }))
-            .await
-            .unwrap();
-    }
-    assert_eq!(
-        session.state.transcript.len(),
-        transcript_len_before,
-        "mouse selection MUST NOT append COPY notices to the transcript"
-    );
-
-    // 2. While an active overlay (Settings) is open, mouse wheel/drag/scrollbar MUST NOT touch transcript!
-    session.state.scroll_offset = 3;
-    session.state.open_settings();
-    for event in [
-        MouseEventKind::ScrollUp,
-        MouseEventKind::ScrollDown,
-        MouseEventKind::Down(MouseButton::Left),
-        MouseEventKind::Drag(MouseButton::Left),
-        MouseEventKind::Up(MouseButton::Left),
-    ] {
-        let outcome = session.mouse.handle_mouse_event(
-            &mut session.state,
-            MouseEvent {
-                kind: event,
-                column: 5,
-                row: 1,
-                modifiers: KeyModifiers::NONE,
-            },
-            3_000,
-        );
-        assert_eq!(outcome, MouseDispatchOutcome::None);
-    }
-    assert_eq!(session.state.scroll_offset, 3);
-    assert_eq!(session.mouse.selection(), None);
-    session.state.close_overlay();
-
-    // 3. While a visible HostUiRequest dialog is open, mouse wheel/drag MUST NOT touch transcript!
-    session
-        .state
-        .apply_event(&EngineEvent::HostUiRequested(HostUiRequest::SelectOption {
-            request_id: "ask-mouse-block".to_owned(),
-            prompt: "Confirm".to_owned(),
-            options: vec!["yes".to_owned(), "no".to_owned()],
-        }));
-    session.mouse.handle_mouse_event(
-        &mut session.state,
-        MouseEvent {
-            kind: MouseEventKind::ScrollUp,
-            column: 5,
-            row: 1,
-            modifiers: KeyModifiers::NONE,
-        },
-        3_100,
-    );
-    assert_eq!(session.state.scroll_offset, 3);
-
-    // Once hidden via Alt+H, scrolling the transcript works again.
-    session.handle_key_event(alt('h')).await.unwrap();
-    session.mouse.handle_mouse_event(
-        &mut session.state,
-        MouseEvent {
-            kind: MouseEventKind::ScrollUp,
-            column: 5,
-            row: 1,
-            modifiers: KeyModifiers::NONE,
-        },
-        3_200,
-    );
-    assert!(session.state.scroll_offset > 3);
 }
 
 // ============================================================================
@@ -1094,7 +843,6 @@ fn model_picker_entry_eq_is_total_across_nan_infinities_and_signed_zero() {
         output_cost_per_million: out,
         supports_thinking: true,
         supports_vision: true,
-        assigned_roles: Vec::new(),
         is_active: false,
     };
 
@@ -1575,7 +1323,6 @@ async fn undelivered_worker_actions_revert_ui_state_when_channel_is_full_or_clos
             output_cost_per_million: None,
             supports_thinking: true,
             supports_vision: true,
-            assigned_roles: Vec::new(),
             is_active: true,
         },
         ModelPickerEntry {
@@ -1587,7 +1334,6 @@ async fn undelivered_worker_actions_revert_ui_state_when_channel_is_full_or_clos
             output_cost_per_million: None,
             supports_thinking: true,
             supports_vision: true,
-            assigned_roles: Vec::new(),
             is_active: false,
         },
     ];
@@ -1822,7 +1568,6 @@ fn tree_label_binds_entry_id_and_all_pickers_preserve_selection_by_id_across_ref
         output_cost_per_million: None,
         supports_thinking: true,
         supports_vision: false,
-        assigned_roles: Vec::new(),
         is_active: active,
     };
     state.set_available_models(vec![
