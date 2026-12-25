@@ -97,9 +97,16 @@ impl fmt::Display for PendingSecretPaste {
     }
 }
 
+/// Where the first `needle` ends that starts at `from` or later.
+fn find_after(text: &str, from: usize, needle: &str) -> Option<usize> {
+    let start = text.get(from..)?.find(needle)?;
+    Some(from + start + needle.len())
+}
+
 /// Scan `text` for common API keys, cloud credentials, personal access tokens, and PEM private keys.
 pub fn scan_pasted_secrets(text: &str) -> Vec<PastedSecretMatch> {
     const PEM_PREFIX: &str = "-----BEGIN ";
+    const PEM_KEY_SUFFIX: &str = "PRIVATE KEY-----";
     let mut hits = Vec::new();
 
     // 1. PEM private key blocks
@@ -114,15 +121,11 @@ pub fn scan_pasted_secrets(text: &str) -> Vec<PastedSecretMatch> {
             .and_then(|slice| slice.find('\n'))
             .map_or(text.len(), |off| start.saturating_add(off));
         let header = text.get(start..header_end).unwrap_or("");
-        if header.contains("PRIVATE KEY-----") {
-            let end = text
-                .get(header_end..)
-                .and_then(|slice| slice.find("PRIVATE KEY-----"))
-                .map_or(text.len(), |off| {
-                    header_end
-                        .saturating_add(off)
-                        .saturating_add("PRIVATE KEY-----".len())
-                });
+        if header.contains(PEM_KEY_SUFFIX) {
+            // A key can be cut off before its end, so the next header is no end.
+            let end = find_after(text, header_end, "-----END ")
+                .and_then(|footer| find_after(text, footer, PEM_KEY_SUFFIX))
+                .unwrap_or(text.len());
             hits.push(PastedSecretMatch {
                 kind: "PEM private key",
                 byte_start: start,
@@ -183,9 +186,10 @@ pub fn redact_detected_secrets(text: &str, matches: &[PastedSecretMatch]) -> Str
     let mut out = String::with_capacity(text.len());
     let mut cursor = 0usize;
     for hit in matches {
-        if hit.byte_start < cursor || hit.byte_end > text.len() {
+        if hit.byte_end <= cursor || hit.byte_end > text.len() {
             continue;
         }
+        // A match can begin inside the one before. Then only its rest is still to be replaced.
         if let Some(before) = text.get(cursor..hit.byte_start) {
             out.push_str(before);
         }
@@ -264,6 +268,28 @@ mod tests {
         assert_eq!(
             pending.redacted_text(),
             "export OPENAI_API_KEY=[REDACTED:OpenAI API key]\n"
+        );
+    }
+
+    #[test]
+    fn the_key_behind_a_private_key_without_an_end_is_redacted_too() {
+        let header = "-----BEGIN PRIVATE KEY-----";
+        let footer = "-----END PRIVATE KEY-----";
+        let payload = format!("{header}\nFIRST\n{header}\nSECOND\n{footer}\nbye");
+        let hits = scan_pasted_secrets(&payload);
+        let redacted = redact_detected_secrets(&payload, &hits);
+        assert_eq!(redacted, "[REDACTED:PEM private key]\nbye");
+    }
+
+    #[test]
+    fn a_private_key_right_behind_another_secret_is_redacted_too() {
+        let token = "sk-proj-1234567890abcdef1234567890abcdef";
+        let key = "-----BEGIN PRIVATE KEY-----\nBODY\n-----END PRIVATE KEY-----";
+        let payload = format!("{token}{key}\nbye");
+        let redacted = redact_detected_secrets(&payload, &scan_pasted_secrets(&payload));
+        assert_eq!(
+            redacted,
+            "[REDACTED:OpenAI API key][REDACTED:PEM private key]\nbye"
         );
     }
 

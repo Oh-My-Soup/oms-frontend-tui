@@ -307,7 +307,7 @@ fn lay_out_sections(
                     .get(turn_id)
                     .filter(|trace| !trace.thinking_text.is_empty());
                 let visible_thought = trace
-                    .filter(|_| expanded || state.chrome.show_thinking)
+                    .filter(|_| state.chrome.show_thinking)
                     .map(|trace| trace.thinking_text.as_str());
                 if let (Some(trace), None) = (trace, visible_thought) {
                     // The animated glyph depends on `now_ms`.

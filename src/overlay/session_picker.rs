@@ -195,7 +195,8 @@ impl SessionPicker {
         self.pinned.contains(&session_id)
     }
 
-    /// Toggle pin state on the selected session, returning `(session_id, is_now_pinned)`.
+    /// Toggle pin state on the selected session, returning `(session_id, is_now_pinned)`. It stays
+    /// selected at its new place in the list.
     pub fn toggle_pin_selected(&mut self) -> Option<(SessionId, bool)> {
         self.pending_delete = None;
         let session_id = self.selected()?.session_id;
@@ -205,6 +206,11 @@ impl SessionPicker {
             self.pinned.insert(session_id);
             true
         };
+        let place = self
+            .visible()
+            .iter()
+            .position(|entry| entry.session_id == session_id);
+        self.selected = place.unwrap_or(self.selected);
         Some((session_id, is_pinned))
     }
 
@@ -380,11 +386,16 @@ mod tests {
             Some((SessionId::new(20), true))
         );
         assert_eq!(picker.visible()[0].session_id.as_u64(), 20);
+        // The pinned session moves to the top, and the selection goes with it.
+        assert_eq!(
+            picker.toggle_pin_selected(),
+            Some((SessionId::new(20), false))
+        );
         // Delete requires explicit confirmation and keeps the row until the host refreshes the list.
-        assert_eq!(picker.request_delete_selected(), Some(SessionId::new(10)));
-        assert_eq!(picker.pending_delete(), Some(SessionId::new(10)));
+        assert_eq!(picker.request_delete_selected(), Some(SessionId::new(20)));
+        assert_eq!(picker.pending_delete(), Some(SessionId::new(20)));
         assert_eq!(picker.visible().len(), 2);
-        assert_eq!(picker.confirm_pending_delete(), Some(SessionId::new(10)));
+        assert_eq!(picker.confirm_pending_delete(), Some(SessionId::new(20)));
         assert_eq!(picker.pending_delete(), None);
         assert_eq!(picker.visible().len(), 2);
     }

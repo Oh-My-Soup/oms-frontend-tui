@@ -58,10 +58,16 @@ pub enum KeyDispatchOutcome {
     Quit,
 }
 
+/// Whether `key` is `Ctrl+C`.
+pub(super) fn is_interrupt(key: KeyEvent) -> bool {
+    key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, KeyCode::Char('c' | 'C'))
+}
+
 /// Whether `key` is a global interrupt/quit chord (`Ctrl+C` or `Ctrl+Q`).
 pub(super) fn ends_session(key: KeyEvent) -> bool {
-    key.modifiers.contains(KeyModifiers::CONTROL)
-        && matches!(key.code, KeyCode::Char('c' | 'C' | 'q' | 'Q'))
+    let is_quit = key.modifiers.contains(KeyModifiers::CONTROL)
+        && matches!(key.code, KeyCode::Char('q' | 'Q'));
+    is_quit || is_interrupt(key)
 }
 
 /// What a key means in an approval prompt.
@@ -199,7 +205,9 @@ pub(super) fn dispatch_terminal_key_inner(
                 return KeyDispatchOutcome::None;
             }
             KeyCode::Char(ch)
-                if !ctrl && !alt && !ch.is_control() && !is_unicode_bidi_control(ch) =>
+                if !ch.is_control()
+                    && !is_unicode_bidi_control(ch)
+                    && ((!ctrl && !alt) || is_altgr_text(ch, key.modifiers)) =>
             {
                 state.composer.apply_char_jump(ch);
                 return KeyDispatchOutcome::None;
@@ -247,6 +255,12 @@ fn handle_ctrl_c(state: &mut TuiAppState) -> KeyDispatchOutcome {
     }
     // First `Ctrl+C` with a non-empty draft clears the draft instead of exiting.
     if !state.composer.is_empty() {
+        // The draft gets no keys behind a panel or a dialog, so that one is closed instead.
+        let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+        let closed = dispatch_overlay_key(state, esc).or_else(|| dispatch_host_ui_key(state, esc));
+        if let Some(outcome) = closed {
+            return outcome;
+        }
         state.composer.clear();
         state.ctrl_c_cancel_sent = false;
         return KeyDispatchOutcome::None;
@@ -709,6 +723,31 @@ mod tests {
             assert_eq!(typed == ch.to_string(), ALTGR_IS_CTRL_ALT, "{ch}: {typed}");
         }
         assert!(!is_altgr_character('b', altgr), "a shortcut");
+    }
+
+    #[test]
+    fn a_jump_finds_characters_typed_with_altgr() {
+        let mut state = TuiAppState::new();
+        state.composer.set_text("a@b");
+        state.composer.move_home();
+        state.composer.arm_char_jump(CharJumpDirection::Forward);
+        let altgr = KeyModifiers::CONTROL | KeyModifiers::ALT;
+        dispatch_terminal_key(&mut state, KeyEvent::new(KeyCode::Char('@'), altgr));
+        assert_eq!(state.composer.text(), "a@b");
+        assert_eq!(state.composer.cursor_byte() == 1, ALTGR_IS_CTRL_ALT);
+    }
+
+    #[test]
+    fn deleting_a_character_brings_a_closed_popup_back() {
+        let mut state = TuiAppState::new();
+        state.composer.set_text("/xmodel");
+        state.composer.move_home();
+        state.composer.move_right();
+        state.composer.dismiss_popup();
+        let delete = KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE);
+        dispatch_terminal_key(&mut state, delete);
+        assert_eq!(state.composer.text(), "/model");
+        assert!(state.active_completion_popup().is_some());
     }
 
     #[test]

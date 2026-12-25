@@ -11,7 +11,7 @@ use std::{
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use oms_contracts::{HostUiRequest, RunId};
-use ratatui::{Frame, Terminal, TerminalOptions, Viewport, backend::CrosstermBackend};
+use ratatui::{Frame, Terminal, backend::CrosstermBackend};
 use thiserror::Error;
 use tokio::{
     sync::{mpsc, mpsc::error::TrySendError, watch},
@@ -19,18 +19,18 @@ use tokio::{
 };
 
 use super::{
-    answer_guard::{AnswerGuard, SETTLE_TIME},
+    answer_guard::{AnswerGuard, Question, SETTLE_TIME},
     clipboard,
     external_editor::{
         EditorSignalShield, ExternalEditorActiveGuard, ExternalEditorTracker,
         run_external_editor_with_shield,
     },
-    guard::{TerminalGuard, env_lacks_true_color},
+    guard::{TerminalGuard, create_terminal_for_viewport, env_lacks_true_color},
     host_ui_keys::{HostUiKey, HostUiKeyKind, host_ui_key},
     input_pump::pump_terminal_input,
     keys::{KeyDispatchOutcome, dispatch_terminal_key_inner},
     messages::{InteractiveRuntimeUpdate, TerminalInputEvent, WorkerRequest},
-    overlay_keys::{PanelEffect, effect_on_overlay, type_into_filter},
+    overlay_keys::{PanelEffect, effect_on_overlay, paste_into_overlay},
 };
 use crate::{
     actions::{TuiAction, resolve_external_editor},
@@ -229,7 +229,8 @@ impl InteractiveTuiSession {
     /// the composer without ever submitting on newlines or driving an active approval modal.
     ///
     /// - Pastes while an approval modal is active are dropped (`R16`).
-    /// - Pastes while a filterable panel is open go into its filter.
+    /// - Pastes while a filterable panel is open go into its filter, or into the label that is
+    ///   being edited. A panel that asks to confirm something ignores them.
     /// - Pastes containing detected secrets open the redacted confirmation prompt.
     /// - Large pastes (`> 10` lines or `> 1,000` chars) auto-collapse into editable `[Paste #N]`
     ///   chips unless `Ctrl+Shift+V` armed raw paste.
@@ -240,7 +241,7 @@ impl InteractiveTuiSession {
         self.state.enable_oh_my_soup();
         let clean = sanitize_pasted_text(text);
         if self.state.has_active_overlay() {
-            type_into_filter(&mut self.state, &clean);
+            paste_into_overlay(&mut self.state, &clean);
             return;
         }
         if self.state.open_host_ui_dialog().is_some() {
@@ -278,17 +279,13 @@ impl InteractiveTuiSession {
             TerminalInputEvent::Key(key) => self.handle_key_event(key).await,
             TerminalInputEvent::PastedKey(key) => {
                 let acts = effect_on_overlay(&self.state, key) == PanelEffect::Act;
-                let blocked_host_ui =
-                    self.state.open_host_ui_dialog().is_some() && !self.is_host_ui_input_key(key);
-                if self.state.approval_modal.is_some() || acts || blocked_host_ui {
+                if acts || self.refuses_pasted_key(key) {
                     return Ok(false);
                 }
                 self.handle_key_event(key).await
             }
             TerminalInputEvent::BurstKey(key) => {
-                let blocked_host_ui =
-                    self.state.open_host_ui_dialog().is_some() && !self.is_host_ui_input_key(key);
-                if self.state.approval_modal.is_some() || blocked_host_ui {
+                if self.refuses_pasted_key(key) {
                     return Ok(false);
                 }
                 self.handle_key_event(key).await
@@ -301,6 +298,16 @@ impl InteractiveTuiSession {
                 self.state.clamp_scroll_to_last_layout();
                 Ok(false)
             }
+        }
+    }
+
+    /// Whether what gets the keys now takes no `key` that came with other input, because it asks
+    /// something that only a deliberate key may answer.
+    fn refuses_pasted_key(&self, key: KeyEvent) -> bool {
+        match self.open_question() {
+            Some(Question::Approval(_) | Question::Confirmation(_)) => true,
+            Some(Question::HostUiDialog(_)) => !self.is_host_ui_input_key(key),
+            Some(Question::Panel(_)) | None => false,
         }
     }
 
@@ -665,18 +672,38 @@ impl InteractiveTuiSession {
     /// restoring raw mode and alternate screen automatically via [`TerminalGuard`], and suspending
     /// terminal ownership cleanly during `Ctrl+G` external `$EDITOR` invocations.
     pub async fn run_terminal(&mut self) -> Result<(), InteractiveSessionError> {
+        self.run_terminal_from(TerminalGuard::enter_with_mode).await
+    }
+
+    /// [`Self::run_terminal`] on the terminal that `enter` takes over, at the start and after each
+    /// external editor.
+    pub(super) async fn run_terminal_from(
+        &mut self,
+        enter: fn(ViewportMode) -> io::Result<TerminalGuard>,
+    ) -> Result<(), InteractiveSessionError> {
         let caps = crate::terminal_caps::TerminalCapabilities::probe_from_env();
         self.reduced_colors = env_lacks_true_color();
         self.terminal_clipboard = Some(clipboard::write_to_terminal);
         self.configure_terminal_hyperlinks(&caps);
         let prev_lifecycle = std::mem::replace(&mut self.owns_terminal_lifecycle, true);
+        let result = self.alternate_with_editor(enter).await;
+        self.external_editor_tracker.clear_now();
+        self.owns_terminal_lifecycle = prev_lifecycle;
+        result
+    }
 
+    /// Hold the terminal until the session ends, except while an external editor runs. It can return
+    /// early with an error, so the caller resets what it has set for this time.
+    async fn alternate_with_editor(
+        &mut self,
+        enter: fn(ViewportMode) -> io::Result<TerminalGuard>,
+    ) -> Result<(), InteractiveSessionError> {
         let mut editor_guard: Option<ExternalEditorActiveGuard> = None;
         let mut signal_shield: Option<EditorSignalShield> = None;
 
-        let result = loop {
+        loop {
             let viewport_mode = self.state.chrome.viewport_mode;
-            let mut guard = TerminalGuard::enter_with_mode(viewport_mode)?;
+            let mut guard = enter(viewport_mode)?;
             // Raw mode is restored: drop the editor guard to start the post-exit grace window
             // and release the signal shield.
             drop(editor_guard.take());
@@ -749,13 +776,7 @@ impl InteractiveTuiSession {
                     break Err(err);
                 }
             }
-        };
-
-        drop(editor_guard);
-        let _ = signal_shield.take();
-        self.external_editor_tracker.clear_now();
-        self.owns_terminal_lifecycle = prev_lifecycle;
-        result
+        }
     }
 
     /// Drive the frame loop like [`Self::run_with_input_channel`], with keys as the only input.
@@ -941,42 +962,6 @@ fn write_osc8_hyperlinks_to_stdout(
 ) -> io::Result<()> {
     let mut stdout = io::stdout().lock();
     write_osc8_hyperlinks(&mut stdout, links, theme, reduced_colors, restore_cursor)
-}
-
-/// Compute [`TerminalOptions`] for `viewport_mode`, preserving primary terminal scrollback in
-/// [`ViewportMode::Inline`] by selecting a bounded inline viewport height.
-pub(super) fn terminal_options_for_viewport(
-    viewport_mode: ViewportMode,
-    terminal_rows: u16,
-) -> TerminalOptions {
-    match viewport_mode {
-        ViewportMode::Fullscreen => TerminalOptions {
-            viewport: Viewport::Fullscreen,
-        },
-        ViewportMode::Inline => {
-            let max_rows = terminal_rows.max(1);
-            let inline_height = (max_rows / 2).clamp(8, 24).min(max_rows);
-            TerminalOptions {
-                viewport: Viewport::Inline(inline_height),
-            }
-        }
-    }
-}
-
-/// Construct a [`Terminal`] configured for `viewport_mode`. Only [`ViewportMode::Fullscreen`]
-/// clears the full screen buffer on startup; [`ViewportMode::Inline`] preserves existing primary
-/// terminal scrollback history above the inline viewport.
-pub(super) fn create_terminal_for_viewport<B: ratatui::backend::Backend>(
-    backend: B,
-    viewport_mode: ViewportMode,
-    terminal_rows: u16,
-) -> io::Result<Terminal<B>> {
-    let options = terminal_options_for_viewport(viewport_mode, terminal_rows);
-    let mut terminal = Terminal::with_options(backend, options)?;
-    if viewport_mode == ViewportMode::Fullscreen {
-        terminal.clear()?;
-    }
-    Ok(terminal)
 }
 
 #[expect(

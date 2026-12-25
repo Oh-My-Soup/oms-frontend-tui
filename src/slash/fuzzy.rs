@@ -3,7 +3,8 @@
 
 use std::collections::HashMap;
 
-use crate::{composer::ComposerShapeId, theme::ThinkingEffort};
+use super::find_slash_command;
+use crate::{composer::ComposerShapeId, theme::ThinkingEffort, tsp::sanitize_single_line};
 
 /// Maximum distinct slash commands tracked in the frecency table (`CS-37`).
 pub const MAX_FRECENCY_COMMANDS: usize = 256;
@@ -27,9 +28,11 @@ impl SlashBadgeContext {
     pub fn badge_for_command(&self, command: &str) -> Option<String> {
         match command {
             "/context" | "/compact" => self.context_percent.map(|pct| format!("Context: {pct}%")),
-            "/model" if !self.model_label.is_empty() => Some(self.model_label.clone()),
+            "/model" if !self.model_label.is_empty() => {
+                Some(sanitize_single_line(&self.model_label))
+            }
             "/effort" => Some(self.thinking_effort.as_str().to_owned()),
-            "/theme" if !self.theme_name.is_empty() => Some(self.theme_name.clone()),
+            "/theme" if !self.theme_name.is_empty() => Some(sanitize_single_line(&self.theme_name)),
             "/shape" => Some(self.composer_shape.as_str().to_owned()),
             "/expand" => Some(if self.expanded { "on" } else { "off" }.to_owned()),
             _ => None,
@@ -57,15 +60,13 @@ impl FrecencyTracker {
         Self::default()
     }
 
-    /// Record one execution of `command` (normalized to lowercase leading token).
+    /// Record one execution of `command`. An alias counts for the command that it runs.
     pub fn record_usage(&mut self, command: &str) {
         let Some(head) = command.split_whitespace().next() else {
             return;
         };
-        let key = head.to_ascii_lowercase();
-        if key.is_empty() {
-            return;
-        }
+        let name = find_slash_command(head).map_or(head, |spec| spec.command);
+        let key = name.to_ascii_lowercase();
         self.tick = self.tick.saturating_add(1);
         let now_tick = self.tick;
         if let Some(existing) = self.entries.get_mut(&key) {
@@ -238,6 +239,25 @@ mod tests {
         assert!(exact > prefix);
         assert!(prefix > fuzzy);
         assert_eq!(subsequence_score("xyz", "model"), None);
+    }
+
+    #[test]
+    fn badges_show_no_control_sequences() {
+        let badge_ctx = SlashBadgeContext {
+            model_label: "gpt\x1b[31m-5\n".to_owned(),
+            theme_name: "dark\x1b]0;x\x07".to_owned(),
+            ..SlashBadgeContext::default()
+        };
+        let badge = |command| badge_ctx.badge_for_command(command);
+        assert_eq!(badge("/model").as_deref(), Some("gpt-5"));
+        assert_eq!(badge("/theme").as_deref(), Some("dark"));
+    }
+
+    #[test]
+    fn an_alias_counts_for_its_command() {
+        let mut tracker = FrecencyTracker::new();
+        tracker.record_usage("/MESH status");
+        assert_eq!(tracker.uses("/swarm"), 1);
     }
 
     #[test]

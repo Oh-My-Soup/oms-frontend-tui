@@ -11,6 +11,7 @@ use crossterm::{
     execute,
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
+use ratatui::{Terminal, TerminalOptions, Viewport};
 
 use super::panic_report;
 use crate::terminal_caps::ViewportMode;
@@ -184,6 +185,42 @@ fn env_supports_kitty_keyboard_enhancement() -> bool {
         }
     }
     false
+}
+
+/// Compute [`TerminalOptions`] for `viewport_mode`, preserving primary terminal scrollback in
+/// [`ViewportMode::Inline`] by selecting a bounded inline viewport height.
+pub(super) fn terminal_options_for_viewport(
+    viewport_mode: ViewportMode,
+    terminal_rows: u16,
+) -> TerminalOptions {
+    match viewport_mode {
+        ViewportMode::Fullscreen => TerminalOptions {
+            viewport: Viewport::Fullscreen,
+        },
+        ViewportMode::Inline => {
+            let max_rows = terminal_rows.max(1);
+            let inline_height = (max_rows / 2).clamp(8, 24).min(max_rows);
+            TerminalOptions {
+                viewport: Viewport::Inline(inline_height),
+            }
+        }
+    }
+}
+
+/// Construct a [`Terminal`] configured for `viewport_mode`. Only [`ViewportMode::Fullscreen`]
+/// clears the full screen buffer on startup; [`ViewportMode::Inline`] preserves existing primary
+/// terminal scrollback history above the inline viewport.
+pub(super) fn create_terminal_for_viewport<B: ratatui::backend::Backend>(
+    backend: B,
+    viewport_mode: ViewportMode,
+    terminal_rows: u16,
+) -> io::Result<Terminal<B>> {
+    let options = terminal_options_for_viewport(viewport_mode, terminal_rows);
+    let mut terminal = Terminal::with_options(backend, options)?;
+    if viewport_mode == ViewportMode::Fullscreen {
+        terminal.clear()?;
+    }
+    Ok(terminal)
 }
 
 #[cfg(test)]

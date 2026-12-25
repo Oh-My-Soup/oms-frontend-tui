@@ -23,6 +23,7 @@ mod thinking_selector;
 mod transcript_search;
 mod tree_overlay;
 
+pub(crate) use self::settings_panel::{PendingChanges, ValueStep};
 pub use self::{
     branch_graph::{BranchGraphNode, BranchGraphOverlay, BranchGraphRow, MAX_BRANCH_GRAPH_NODES},
     btw_panel::{BtwPanelOverlay, BtwStatus, MAX_BTW_ANSWER_BYTES},
@@ -50,10 +51,6 @@ pub use self::{
         TranscriptSearchOverlay,
     },
     tree_overlay::{MAX_TREE_OVERLAY_NODES, TreeFilter, TreeNodeEntry, TreeNodeRole, TreeOverlay},
-};
-pub(crate) use self::{
-    link_browser::is_safe_link_url,
-    settings_panel::{PendingChanges, ValueStep},
 };
 
 /// The panel that is open.

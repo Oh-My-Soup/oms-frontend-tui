@@ -128,7 +128,7 @@ pub fn hash_suggestions(
             results.push(HashSuggestion {
                 label: format!("{}://{number}", known.scheme),
                 completion: format!("{}://{number} ", known.scheme),
-                description: known.title.clone(),
+                description: sanitize_single_line(&known.title),
                 unicode_glyph: if known.scheme == "pr" { "🔀" } else { "🐞" },
                 ascii_glyph: if known.scheme == "pr" { "[PR]" } else { "[#]" },
                 kind: PromptActionKind::Reference {
@@ -212,5 +212,17 @@ mod tests {
 
         // Markdown `##` heading does not trigger hash prompt actions
         assert_eq!(parse_hash_at_cursor("## heading", 2), None);
+    }
+
+    #[test]
+    fn the_title_of_a_reference_shows_no_control_sequences() {
+        let query = parse_hash_at_cursor("#7", 2).expect("#7");
+        // Not every title comes through `RefCandidate::new`.
+        let known = RefCandidate {
+            scheme: "pr",
+            number: 7,
+            title: "Fix\x1b]52;c;cHduZWQ=\x07 it".to_owned(),
+        };
+        assert_eq!(hash_suggestions(&query, &[known])[0].description, "Fix it");
     }
 }

@@ -12,6 +12,7 @@ use super::{
         format_details_within, shown_text,
     },
 };
+use crate::overlay::Overlay;
 
 /// Most stored messages that are shown.
 const MAX_MESSAGES: usize = 1_000;
@@ -58,6 +59,10 @@ impl TuiAppState {
         self.scroll_bounds.clear_jump();
         if let Ok(mut cache) = self.render_cache.inner.lock() {
             cache.entries.clear();
+        }
+        // The hits are positions in the old transcript.
+        if matches!(self.overlay, Some(Overlay::TranscriptSearch(_))) {
+            self.close_overlay();
         }
     }
 

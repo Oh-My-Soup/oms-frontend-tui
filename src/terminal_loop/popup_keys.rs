@@ -70,7 +70,6 @@ pub(super) fn dispatch_completion_popup_key(
         KeyCode::Enter if !shift && !alt => {
             if popup.kind == CompletionPopupKind::Slash {
                 if let Some(resolved) = state.composer.popup_enter_accept_items(&entries) {
-                    state.slash_frecency.record_usage(&resolved);
                     return Some(apply_submitted_text(
                         state,
                         resolved,
@@ -84,7 +83,6 @@ pub(super) fn dispatch_completion_popup_key(
         KeyCode::Char('m' | 'M') if ctrl && !alt => {
             if popup.kind == CompletionPopupKind::Slash {
                 if let Some(resolved) = state.composer.popup_enter_accept_items(&entries) {
-                    state.slash_frecency.record_usage(&resolved);
                     return Some(apply_submitted_text(
                         state,
                         resolved,

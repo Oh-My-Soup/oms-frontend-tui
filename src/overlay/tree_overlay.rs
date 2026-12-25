@@ -2,6 +2,7 @@
 //! entry jump, and inline label action.
 
 use oms_contracts::BranchId;
+use unicode_segmentation::UnicodeSegmentation;
 
 use super::{SelectionStep, filter::FilterInput};
 use crate::{
@@ -253,10 +254,13 @@ impl TreeOverlay {
         }
     }
 
-    /// Remove the last character from the inline label editor.
+    /// Remove the last grapheme cluster from the inline label editor.
     pub fn backspace_label(&mut self) {
-        if let Some((_, buf)) = &mut self.editing_label {
-            buf.pop();
+        let Some((_, buf)) = &mut self.editing_label else {
+            return;
+        };
+        if let Some((start, _)) = buf.grapheme_indices(true).next_back() {
+            buf.truncate(start);
         }
     }
 
@@ -367,5 +371,15 @@ mod tests {
         assert_eq!(tree.commit_label_edit(), Some((1, "start".to_owned())));
         tree.set_mode(TreeFilter::LabeledOnly);
         assert_eq!(tree.visible().len(), 2);
+    }
+
+    #[test]
+    fn backspace_in_a_label_deletes_a_whole_character() {
+        let mut tree = TreeOverlay {
+            editing_label: Some((1, "ok 👨‍👩‍👧".to_owned())),
+            ..TreeOverlay::default()
+        };
+        tree.backspace_label();
+        assert_eq!(tree.editing_label(), Some("ok "));
     }
 }

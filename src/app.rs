@@ -700,16 +700,16 @@ impl TuiAppState {
 
     /// Scroll backward (upward) in the transcript by `rows`, clamped to the last known `max_scroll`.
     pub fn scroll_up(&mut self, rows: usize) {
-        self.scroll_bounds.clear_jump();
         self.clamp_scroll_to_last_layout();
+        self.scroll_bounds.clear_jump();
         self.scroll_offset = self.scroll_offset.saturating_add(rows);
         self.clamp_scroll_to_last_layout();
     }
 
     /// Scroll forward (downward toward latest bottom rows) in the transcript by `rows`.
     pub fn scroll_down(&mut self, rows: usize) {
-        self.scroll_bounds.clear_jump();
         self.clamp_scroll_to_last_layout();
+        self.scroll_bounds.clear_jump();
         self.scroll_offset = self.scroll_offset.saturating_sub(rows);
     }
 

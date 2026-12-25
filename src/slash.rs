@@ -13,7 +13,10 @@ pub use self::{
         subsequence_score,
     },
 };
-use crate::settings::{SettingChoice, SettingKey};
+use crate::{
+    settings::{SettingChoice, SettingKey},
+    tsp::sanitize_single_line,
+};
 
 /// Built-in slash command metadata displayed in the `/` completion popup.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -236,6 +239,12 @@ pub fn slash_popup_entries_with_context(
         .collect()
 }
 
+/// Whether the popup and the draft can show `name` unchanged. File names can have control
+/// characters, and without them the completion would mean another file.
+fn is_shown_as_it_is(name: &str) -> bool {
+    sanitize_single_line(name) == name
+}
+
 fn dynamic_model_entries(
     spec: &SlashCommandSpec,
     command: &str,
@@ -257,6 +266,7 @@ fn dynamic_model_entries(
     scored.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| left.1.cmp(&right.1)));
     scored
         .into_iter()
+        .filter(|(_, _, model_id)| is_shown_as_it_is(model_id))
         .take(16)
         .map(|(_, _, model_id)| {
             let label = format!("{command} {model_id}");
@@ -290,6 +300,7 @@ fn dynamic_path_entries(
     scored.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| left.1.cmp(&right.1)));
     scored
         .into_iter()
+        .filter(|(_, _, path)| is_shown_as_it_is(path))
         .take(16)
         .map(|(_, _, path)| {
             let label = format!("{command} {path}");
@@ -458,6 +469,31 @@ mod tests {
             .flat_map(SlashCommandSpec::names)
         {
             assert!(names.insert(name), "{name}");
+        }
+    }
+
+    /// A completion with other characters than the name would mean another file or model.
+    #[test]
+    fn names_that_cannot_be_shown_as_they_are_get_no_completion() {
+        let names = [
+            "notes\x1b]52;c;cHduZWQ=\x07.md",
+            "a\u{202E}b.md",
+            "notes.md",
+        ];
+        let names = names.map(str::to_owned).to_vec();
+        let badge_ctx = SlashBadgeContext {
+            available_models: names.clone(),
+            workspace_paths: names,
+            ..SlashBadgeContext::default()
+        };
+        for command in ["/export", "/model"] {
+            let entries = slash_popup_entries_with_context(
+                &format!("{command} "),
+                &badge_ctx,
+                &FrecencyTracker::default(),
+            );
+            let labels: Vec<_> = entries.into_iter().map(|entry| entry.label).collect();
+            assert_eq!(labels, [format!("{command} notes.md")]);
         }
     }
 

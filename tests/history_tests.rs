@@ -6,8 +6,8 @@ use oms_contracts::{
     TurnId,
 };
 use oms_frontend_tui::{
-    NoticeLevel, ToolExecutionView, TranscriptEntry, TuiAppState, buffer_to_string,
-    render_oh_my_soup_to_test_buffer,
+    NoticeLevel, ToolExecutionView, ToolOutputVisibility, TranscriptEntry, TuiAppState,
+    buffer_to_string, render_oh_my_soup_to_test_buffer,
 };
 use serde_json::json;
 
@@ -412,4 +412,21 @@ fn an_escape_sequence_without_an_end_hides_only_its_own_block() {
         state.assistant_thinking_text(TurnId::new(2)),
         Some("one two")
     );
+}
+
+#[test]
+fn hidden_output_leaves_only_the_edges_of_a_tool_card() {
+    let mut state = TuiAppState::oh_my_soup();
+    let output = completed("one\ntwo");
+    state.hydrate_transcript(
+        &[
+            message(1, MessageRole::Assistant, vec![call(7)]),
+            message(2, MessageRole::Tool, vec![result(7, output)]),
+        ],
+        0,
+    );
+    state.chrome.tool_visibility = ToolOutputVisibility::Hidden;
+    let screen = buffer_to_string(&render_oh_my_soup_to_test_buffer(&state, 80, 24));
+    assert!(screen.contains("read_file"), "{screen}");
+    assert!(!screen.contains("more lines"), "{screen}");
 }

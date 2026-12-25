@@ -1,12 +1,17 @@
 //! Unit tests for [`InteractiveTuiSession`] answer-guard timing and prompt safety.
 
-use std::time::{Duration, Instant};
+use std::{
+    io,
+    sync::atomic::Ordering,
+    time::{Duration, Instant},
+};
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use oms_contracts::{
     ApprovalDecision, ApprovalRequest, ApprovalSeverity, ArtifactDigest, AuthorizationBinding,
-    BranchId, CapabilityEpoch, ContentDigest, EngineEvent, LeaseEpoch, LogicalCallId, PolicyEpoch,
-    ResourceHandleId, RunId, SessionId, SpeculationClass, TurnId,
+    BranchId, CapabilityEpoch, ContentDigest, EngineEvent, HostUiRequest, HostUiResponse,
+    LeaseEpoch, LogicalCallId, PolicyEpoch, ResourceHandleId, RunId, SessionId, SpeculationClass,
+    TurnId,
 };
 use oms_sdk::TrustedApprovalChannel;
 use ratatui::{Terminal, backend::TestBackend, layout::Rect};
@@ -16,11 +21,14 @@ use super::{
     answer_guard::{AnswerGuard, SETTLE_TIME},
     messages::{TerminalInputEvent, WorkerRequest},
     paste_detection::{BurstDetector, InputDetector},
-    session::InteractiveTuiSession,
+    session::{InteractiveSessionError, InteractiveTuiSession},
 };
 use crate::{
     TrustedTuiApprovalChannel,
+    actions::TuiAction,
     app::{TuiAppState, UiChromeConfig},
+    approval::UntrustedFrontendUiHandle,
+    overlay::{Overlay, SecretPasteChoice, SessionEntry, TreeFilter, TreeNodeEntry, TreeNodeRole},
     settings::{SettingKey, SettingRow, SettingsSnapshot},
 };
 
@@ -549,10 +557,10 @@ async fn frame_loop_emits_osc8_hyperlinks_for_markdown_links_without_link_hints(
         _theme: &crate::theme::OmsTheme,
         _reduced_colors: bool,
         _restore_cursor: Option<(u16, u16)>,
-    ) -> std::io::Result<()> {
+    ) -> io::Result<()> {
         EMITTED_OSC8
             .lock()
-            .map_err(|_| std::io::Error::other("lock poisoned"))?
+            .map_err(|_| io::Error::other("lock poisoned"))?
             .extend(links.iter().map(|link| link.osc8.clone()));
         Ok(())
     }
@@ -604,10 +612,10 @@ async fn frame_loop_emits_distinct_osc8_hyperlink_ids_across_assistant_messages(
         _theme: &crate::theme::OmsTheme,
         _reduced_colors: bool,
         _restore_cursor: Option<(u16, u16)>,
-    ) -> std::io::Result<()> {
+    ) -> io::Result<()> {
         MULTI_EMITTED_OSC8
             .lock()
-            .map_err(|_| std::io::Error::other("lock poisoned"))?
+            .map_err(|_| io::Error::other("lock poisoned"))?
             .extend(links.iter().map(|link| link.osc8.clone()));
         Ok(())
     }
@@ -661,10 +669,6 @@ async fn frame_loop_emits_distinct_osc8_hyperlink_ids_across_assistant_messages(
 
 #[tokio::test]
 async fn host_ui_dialog_answer_guard_blocks_premature_enter_pasted_keys_and_bursts() {
-    use oms_contracts::{HostUiRequest, HostUiResponse};
-
-    use crate::approval::UntrustedFrontendUiHandle;
-
     let (session, _channel) = new_session(4);
     let (untrusted_handle, mut host_ui_rx) = UntrustedFrontendUiHandle::new_channel(8);
     let mut session = session.with_untrusted_ui_handle(untrusted_handle);
@@ -795,10 +799,6 @@ async fn host_ui_dialog_answer_guard_blocks_premature_enter_pasted_keys_and_burs
 
 #[tokio::test]
 async fn prompt_input_accepts_early_typing_and_burst_keys_while_still_guarding_enter() {
-    use oms_contracts::{HostUiRequest, HostUiResponse};
-
-    use crate::approval::UntrustedFrontendUiHandle;
-
     let (session, _channel) = new_session(4);
     let (untrusted_handle, mut host_ui_rx) = UntrustedFrontendUiHandle::new_channel(8);
     let mut session = session.with_untrusted_ui_handle(untrusted_handle);
@@ -910,7 +910,7 @@ async fn prompt_input_accepts_early_typing_and_burst_keys_while_still_guarding_e
 fn inline_viewport_preserves_primary_scrollback_while_fullscreen_clears_buffer() {
     use ratatui::{Viewport, backend::Backend};
 
-    use super::session::{create_terminal_for_viewport, terminal_options_for_viewport};
+    use super::guard::{create_terminal_for_viewport, terminal_options_for_viewport};
     use crate::terminal_caps::ViewportMode;
 
     assert_eq!(
@@ -1011,10 +1011,7 @@ async fn btw_and_setup_wizard_actions_are_blocked_from_pasted_and_unsettled_keys
         worker_rx.try_recv().is_err(),
         "pasted inject/branch must not fire"
     );
-    assert!(matches!(
-        session.state.overlay(),
-        Some(crate::overlay::Overlay::Btw(_))
-    ));
+    assert!(matches!(session.state.overlay(), Some(Overlay::Btw(_))));
 
     // Unsettled typed `b` / `Alt+I` right after opening is also suppressed by `answer_guard`.
     let opened_at = Instant::now();
@@ -1028,10 +1025,7 @@ async fn btw_and_setup_wizard_actions_are_blocked_from_pasted_and_unsettled_keys
         .await
         .unwrap();
     assert!(worker_rx.try_recv().is_err());
-    assert!(matches!(
-        session.state.overlay(),
-        Some(crate::overlay::Overlay::Btw(_))
-    ));
+    assert!(matches!(session.state.overlay(), Some(Overlay::Btw(_))));
 
     // Scrolling with `Down` counts as `Look` and settles the guard so `Alt+I` then works.
     assert_eq!(
@@ -1054,16 +1048,14 @@ async fn btw_and_setup_wizard_actions_are_blocked_from_pasted_and_unsettled_keys
         .unwrap();
     assert!(matches!(
         worker_rx.try_recv().ok(),
-        Some(WorkerRequest::Action(
-            crate::actions::TuiAction::BtwInject { .. }
-        ))
+        Some(WorkerRequest::Action(TuiAction::BtwInject { .. }))
     ));
 
     // 2. `SetupWizard` overlay: `Left`/`Right`/`Space`/`Backspace`/`Enter` classify as `Act`
     //    and are blocked from `PastedKey` and unsettled presses.
     session.state.open_setup_wizard();
     // Advance once directly so we are on Scene 2 (`ProviderAuth`) where `Right`/`Space`/`Backspace` mutate.
-    if let Some(crate::overlay::Overlay::SetupWizard(wizard)) = session.state.overlay_mut() {
+    if let Some(Overlay::SetupWizard(wizard)) = session.state.overlay_mut() {
         wizard.next_scene();
         assert_eq!(wizard.scene(), SetupWizardScene::ProviderAuth);
     }
@@ -1082,7 +1074,7 @@ async fn btw_and_setup_wizard_actions_are_blocked_from_pasted_and_unsettled_keys
             .await
             .unwrap();
     }
-    if let Some(crate::overlay::Overlay::SetupWizard(wizard)) = session.state.overlay() {
+    if let Some(Overlay::SetupWizard(wizard)) = session.state.overlay() {
         assert_eq!(wizard.scene(), SetupWizardScene::ProviderAuth);
         assert_eq!(wizard.selected_provider(), "anthropic");
     } else {
@@ -1099,10 +1091,336 @@ async fn btw_and_setup_wizard_actions_are_blocked_from_pasted_and_unsettled_keys
         .receive(TerminalInputEvent::Key(bs_key), wizard_opened_at)
         .await
         .unwrap();
-    if let Some(crate::overlay::Overlay::SetupWizard(wizard)) = session.state.overlay() {
+    if let Some(Overlay::SetupWizard(wizard)) = session.state.overlay() {
         assert_eq!(wizard.scene(), SetupWizardScene::ProviderAuth);
         assert_eq!(wizard.selected_provider(), "anthropic");
     } else {
         panic!("unsettled SetupWizard keys must not mutate scene or provider");
     }
+}
+
+fn session_entry(id: u64) -> SessionEntry {
+    SessionEntry {
+        session_id: SessionId::new(id),
+        branch_id: BranchId::initial(),
+        title: Some(format!("Session {id}")),
+        first_message: None,
+        last_message: None,
+        turn_count: 1,
+        updated_at_ms: 0,
+        is_current: false,
+        is_elsewhere: false,
+    }
+}
+
+/// What a terminal without marks for pasted text reports if `codes` arrive together.
+fn burst_of(codes: impl IntoIterator<Item = KeyCode>) -> Vec<TerminalInputEvent> {
+    let mut detector = BurstDetector::default();
+    let mut burst = Vec::new();
+    for code in codes {
+        let key = KeyEvent::new(code, KeyModifiers::NONE);
+        detector.push(Event::Key(key), &mut burst);
+    }
+    detector.finish(&mut burst);
+    burst
+}
+
+fn pending_delete(session: &InteractiveTuiSession) -> Option<SessionId> {
+    match session.state.overlay() {
+        Some(Overlay::Sessions(picker)) => picker.pending_delete(),
+        _ => None,
+    }
+}
+
+#[tokio::test]
+async fn only_a_key_after_the_question_was_seen_deletes_a_session() {
+    let (session, _channel) = new_session(4);
+    let (request_tx, mut requests) = mpsc::channel(8);
+    let mut session = session.with_worker_request_tx(request_tx);
+    session.state.open_session_picker(false);
+    session
+        .state
+        .fill_session_picker(vec![session_entry(10), session_entry(20)], false);
+    let start = Instant::now();
+    let at = |millis| start + Duration::from_millis(millis);
+    let letter_y = KeyCode::Char('y');
+    let session_id = SessionId::new(20);
+
+    // The arrow shows that the list was seen, but not the question that `Delete` asks.
+    session.frame_drawn(SCREEN, at(0));
+    for (millis, code) in [
+        (10, KeyCode::Down),
+        (20, KeyCode::Delete),
+        (30, KeyCode::Enter),
+    ] {
+        session.receive(press(code), at(millis)).await.unwrap();
+    }
+    assert_eq!(pending_delete(&session), Some(session_id), "not drawn yet");
+
+    session.frame_drawn(SCREEN, at(40));
+    session.receive(press(letter_y), at(100)).await.unwrap();
+    assert_eq!(pending_delete(&session), Some(session_id), "too early");
+    for event in burst_of([letter_y, KeyCode::Enter]) {
+        session.receive(event, at(5_000)).await.unwrap();
+    }
+    session.receive(press(letter_y), at(5_100)).await.unwrap();
+    assert_eq!(pending_delete(&session), Some(session_id), "pasted");
+    assert_eq!(requests.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+
+    session.receive(press(letter_y), at(5_800)).await.unwrap();
+    let action = TuiAction::DeleteSession { session_id };
+    assert_eq!(requests.try_recv(), Ok(WorkerRequest::Action(action)));
+}
+
+#[tokio::test]
+async fn the_answer_to_a_question_that_is_gone_does_not_resume_a_session() {
+    let (session, _channel) = new_session(4);
+    let (request_tx, mut requests) = mpsc::channel(8);
+    let mut session = session.with_worker_request_tx(request_tx);
+    session.state.open_session_picker(false);
+    session
+        .state
+        .fill_session_picker(vec![session_entry(10), session_entry(20)], false);
+    let start = Instant::now();
+    let at = |millis| start + Duration::from_millis(millis);
+    session.frame_drawn(SCREEN, at(0));
+    session
+        .receive(press(KeyCode::Delete), at(1_000))
+        .await
+        .unwrap();
+    session.frame_drawn(SCREEN, at(1_010));
+
+    // Somebody else has deleted the session meanwhile.
+    session
+        .state
+        .fill_session_picker(vec![session_entry(20)], false);
+    session
+        .receive(press(KeyCode::Enter), at(3_000))
+        .await
+        .unwrap();
+    assert_eq!(requests.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+    assert!(session.state.overlay().is_some());
+}
+
+#[tokio::test]
+async fn keys_that_come_with_a_pasted_secret_do_not_insert_it() {
+    let secret = "sk-ant-api03-SECRETTOKENVALUE9876543210abcdef";
+    let [down, enter] = [KeyCode::Down, KeyCode::Enter];
+    let start = Instant::now();
+    let at = |millis| start + Duration::from_millis(millis);
+
+    for too_early in [
+        [KeyCode::Tab, enter],
+        [KeyCode::PageDown, enter],
+        [down, enter],
+    ] {
+        let (mut session, _channel) = new_session(4);
+        session.handle_paste(secret);
+        session.frame_drawn(SCREEN, at(0));
+        for (millis, code) in [100, 200].into_iter().zip(too_early) {
+            session.receive(press(code), at(millis)).await.unwrap();
+        }
+        assert!(session.state.overlay().is_some(), "{too_early:?}");
+        assert_eq!(session.state.composer.text(), "");
+    }
+
+    let (mut session, _channel) = new_session(4);
+    session.handle_paste(secret);
+    session.frame_drawn(SCREEN, at(0));
+    for event in burst_of([down, down, enter]) {
+        session.receive(event, at(5_000)).await.unwrap();
+    }
+    let Some(Overlay::SecretPaste(prompt)) = session.state.overlay() else {
+        panic!("a burst has answered");
+    };
+    assert_eq!(prompt.selected_choice(), SecretPasteChoice::InsertRaw);
+    session.receive(press(enter), at(5_100)).await.unwrap();
+    assert!(session.state.overlay().is_some(), "right after the burst");
+
+    session.receive(press(enter), at(5_800)).await.unwrap();
+    assert!(session.state.overlay().is_none());
+    assert_eq!(session.state.composer.text(), secret);
+}
+
+#[tokio::test]
+async fn a_space_in_a_burst_does_not_dismiss_a_notification() {
+    let (session, _channel) = new_session(4);
+    let (handle, mut responses) = UntrustedFrontendUiHandle::new_channel(8);
+    let mut session = session.with_untrusted_ui_handle(handle);
+    let request_id = "notify-1".to_owned();
+    session
+        .state
+        .apply_event(&EngineEvent::HostUiRequested(HostUiRequest::Notify {
+            request_id: request_id.clone(),
+            title: "Build".to_owned(),
+            body: "It has failed.".to_owned(),
+        }));
+    let start = Instant::now();
+    let at = |millis| start + Duration::from_millis(millis);
+    session.frame_drawn(SCREEN, start);
+
+    // The session can be slow, so that some of the keys reach it much later.
+    let pasted = burst_of(" hello world".chars().map(KeyCode::Char));
+    for (millis, event) in (5_000_u64..).step_by(1_000).zip(pasted) {
+        session.receive(event, at(millis)).await.unwrap();
+    }
+    assert_eq!(responses.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+
+    for event in burst_of([KeyCode::Char(' ')]) {
+        session.receive(event, at(60_000)).await.unwrap();
+    }
+    let acknowledged = HostUiResponse::Acknowledged { request_id };
+    assert_eq!(responses.try_recv(), Ok(acknowledged));
+}
+
+#[tokio::test]
+async fn a_session_that_does_not_get_the_terminal_gives_up_the_editor() {
+    let (session, _channel) = new_session(4);
+    let (request_tx, mut requests) = mpsc::channel(8);
+    let mut session = session.with_worker_request_tx(request_tx);
+    // The editor has just ended.
+    let is_editing = session.external_editor_active_flag();
+    is_editing.store(true, Ordering::SeqCst);
+
+    let result = session
+        .run_terminal_from(|_| Err(io::Error::other("no terminal")))
+        .await;
+    assert!(matches!(result, Err(InteractiveSessionError::Io(_))));
+    assert!(!is_editing.load(Ordering::SeqCst));
+
+    // Without a terminal of its own, the session leaves the editor to the host.
+    let ctrl_g = KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL);
+    session.handle_key_event(ctrl_g).await.unwrap();
+    assert!(matches!(
+        requests.try_recv(),
+        Ok(WorkerRequest::Action(TuiAction::OpenExternalEditor { .. }))
+    ));
+}
+
+#[tokio::test]
+async fn ctrl_c_keeps_a_draft_that_is_behind_a_panel_or_a_dialog() {
+    let (session, _channel) = new_session(4);
+    let (handle, mut responses) = UntrustedFrontendUiHandle::new_channel(8);
+    let mut session = session.with_untrusted_ui_handle(handle);
+    let ctrl_c = TerminalInputEvent::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+    let start = Instant::now();
+    let at = |millis| start + Duration::from_millis(millis);
+
+    session.state.composer.set_text("abc");
+    session.state.open_settings();
+    session.frame_drawn(SCREEN, at(0));
+    assert!(!session.receive(ctrl_c.clone(), at(100)).await.unwrap());
+    assert!(session.state.overlay().is_none());
+    assert_eq!(session.state.composer.text(), "abc");
+
+    let request_id = "notify-1".to_owned();
+    session
+        .state
+        .apply_event(&EngineEvent::HostUiRequested(HostUiRequest::Notify {
+            request_id: request_id.clone(),
+            title: "Build".to_owned(),
+            body: "It has failed.".to_owned(),
+        }));
+    session.frame_drawn(SCREEN, at(1_000));
+    // It was for the draft, because nobody has read the dialog yet.
+    assert!(!session.receive(ctrl_c.clone(), at(1_100)).await.unwrap());
+    assert_eq!(responses.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+    assert!(!session.receive(ctrl_c.clone(), at(1_800)).await.unwrap());
+    let dismissed = HostUiResponse::Dismissed { request_id };
+    assert_eq!(responses.try_recv(), Ok(dismissed));
+    assert_eq!(session.state.composer.text(), "abc");
+
+    assert!(!session.receive(ctrl_c.clone(), at(1_900)).await.unwrap());
+    assert_eq!(session.state.composer.text(), "");
+    assert!(session.receive(ctrl_c, at(2_000)).await.unwrap());
+}
+
+#[tokio::test]
+async fn a_paste_goes_into_the_label_that_is_being_edited() {
+    let (mut session, _channel) = new_session(4);
+    session.state.set_tree_nodes(vec![TreeNodeEntry {
+        entry_id: 1,
+        parent_entry_id: None,
+        branch_id: BranchId::initial(),
+        depth: 0,
+        role: TreeNodeRole::User,
+        summary: "fix the parser".to_owned(),
+        label: None,
+        is_current: true,
+        timestamp_ms: 0,
+    }]);
+    session.state.open_tree_overlay(TreeFilter::All);
+    let ctrl_l = KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL);
+    session.handle_key_event(ctrl_l).await.unwrap();
+    session.handle_paste("good\nstate");
+    let Some(Overlay::Tree(tree)) = session.state.overlay() else {
+        panic!("the tree is open");
+    };
+    assert_eq!(tree.editing_label(), Some("good state"));
+    assert_eq!(tree.filter().text(), "");
+}
+
+#[tokio::test]
+async fn a_session_is_pinned_only_by_a_key_after_the_list_was_seen() {
+    let (session, _channel) = new_session(4);
+    let (request_tx, mut requests) = mpsc::channel(8);
+    let mut session = session.with_worker_request_tx(request_tx);
+    session.state.open_session_picker(false);
+    session
+        .state
+        .fill_session_picker(vec![session_entry(10)], false);
+    let start = Instant::now();
+    let at = |millis| start + Duration::from_millis(millis);
+    let pin = KeyCode::F(2);
+    session.frame_drawn(SCREEN, at(0));
+    session.receive(press(pin), at(100)).await.unwrap();
+    session.receive(repeat(pin), at(1_000)).await.unwrap();
+    assert_eq!(requests.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+    session.receive(press(pin), at(1_100)).await.unwrap();
+    assert!(requests.try_recv().is_ok());
+}
+
+#[tokio::test]
+async fn a_dialog_behind_a_panel_takes_no_letters_from_it() {
+    let (mut session, _channel) = new_session(4);
+    session
+        .state
+        .apply_event(&EngineEvent::HostUiRequested(HostUiRequest::SelectOption {
+            request_id: "ask-1".to_owned(),
+            prompt: "Which one?".to_owned(),
+            options: vec!["first".to_owned()],
+        }));
+    session.state.open_settings();
+    for event in burst_of("json".chars().map(KeyCode::Char)) {
+        session.handle_input_event(event).await.unwrap();
+    }
+    let Some(Overlay::Settings(panel)) = session.state.overlay() else {
+        panic!("the settings are open");
+    };
+    assert_eq!(panel.filter().text(), "json");
+}
+
+#[tokio::test]
+async fn the_esc_that_closed_a_panel_does_not_open_the_rewind_list() {
+    let (session, _channel) = new_session(4);
+    let (request_tx, _requests) = mpsc::channel(64);
+    let mut session = session.with_worker_request_tx(request_tx);
+    session.state.open_settings();
+    let start = Instant::now();
+    let at = |millis| start + Duration::from_millis(millis);
+    let esc = KeyCode::Esc;
+    session.frame_drawn(SCREEN, at(0));
+    session.receive(press(esc), at(1_000)).await.unwrap();
+    let unmarked = (1_660..4_000)
+        .step_by(30)
+        .map(|millis| (millis, press(esc)));
+    for (millis, event) in unmarked.chain([(4_000, repeat(esc)), (4_030, repeat(esc))]) {
+        session.receive(event, at(millis)).await.unwrap();
+        assert!(session.state.overlay().is_none(), "{millis} ms");
+    }
+
+    for millis in [5_000, 5_200] {
+        session.receive(press(esc), at(millis)).await.unwrap();
+    }
+    assert!(matches!(session.state.overlay(), Some(Overlay::Rewind(_))));
 }

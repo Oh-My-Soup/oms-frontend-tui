@@ -284,7 +284,7 @@ pub(super) fn render_tool_card(
         ]));
     }
 
-    if hidden_count > 0 {
+    if hidden_count > 0 && visibility != ToolOutputVisibility::Hidden {
         let hint = format!(
             "… {hidden_count} more lines {}ctrl+o: Expand{}",
             sym.bracket_left, sym.bracket_right
