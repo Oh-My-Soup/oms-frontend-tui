@@ -8,9 +8,11 @@ mod settings_command;
 mod slash_execution;
 mod tool_output;
 mod tsp_projection;
+mod workbench;
 
 use std::{
     collections::{BTreeMap, HashMap},
+    path::PathBuf,
     sync::{
         Mutex,
         atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering},
@@ -32,14 +34,20 @@ use crate::{
     autocomplete::{
         ActiveCompletionPopup, AutocompleteCatalog, MentionScopeId, resolve_completion_popup,
     },
-    composer::{ComposerEditor, ComposerShapeId},
+    composer::{ComposerEditor, ComposerShapeId, VimComposerState},
+    dock_hud::DockHud,
+    keybindings::KeybindingMap,
     overlay::{
-        HostUiDialogState, ModelPickerEntry, Overlay, PendingChanges, PtyConsoleOverlay,
-        RewindEntry, TreeNodeEntry,
+        BranchGraphNode, ContextBreakdownCategory, HostUiDialogState, ModelPickerEntry, Overlay,
+        PendingChanges, PtyConsoleOverlay, RewindEntry, SubagentTreeNode, TreeNodeEntry,
     },
     settings::{ApprovalIndicator, SettingsSnapshot},
     slash::{FrecencyTracker, SkillCompletionEntry, SlashBadgeContext},
-    theme::{OmsTheme, SymbolPreset, ThinkingEffort},
+    status_presets::{StatusBarPreset, StatusSegmentMetadata, StatusSegmentRegistry},
+    steering::SteeringQueue,
+    terminal_caps::{TerminalCapabilities, ViewportMode},
+    theme::{AutoThemeSelector, OmsTheme, SymbolPreset, ThinkingEffort},
+    tool_presenters::ToolPresenterRegistry,
     tsp::sanitize_terminal_text,
 };
 
@@ -225,7 +233,15 @@ pub struct UiChromeConfig {
     pub composer_shape: ComposerShapeId,
     pub theme_name: String,
     pub custom_theme: Option<OmsTheme>,
+    pub custom_themes_dir: Option<PathBuf>,
+    pub auto_theme: Option<AutoThemeSelector>,
     pub symbol_preset: SymbolPreset,
+    pub status_bar_preset: StatusBarPreset,
+    pub viewport_mode: ViewportMode,
+    /// Whether Vim modal composer editing is active (toggleable in `/settings`).
+    pub vim_mode: bool,
+    /// Collapse 2+ consecutive completed `read_file` tool calls into one compact summary card.
+    pub collapse_read_groups: bool,
     /// How permission requests are answered. The status bar shows it unless it is the default.
     pub approval: ApprovalIndicator,
     pub show_welcome: bool,
@@ -260,7 +276,13 @@ impl Default for UiChromeConfig {
             composer_shape: ComposerShapeId::Box,
             theme_name: "dark".to_owned(),
             custom_theme: None,
+            custom_themes_dir: None,
+            auto_theme: None,
             symbol_preset: SymbolPreset::Unicode,
+            status_bar_preset: StatusBarPreset::Default,
+            viewport_mode: ViewportMode::Fullscreen,
+            vim_mode: false,
+            collapse_read_groups: true,
             approval: ApprovalIndicator::Default,
             show_welcome: true,
             expanded: false,
@@ -279,16 +301,24 @@ impl Default for UiChromeConfig {
 }
 
 impl UiChromeConfig {
-    /// Resolve the active [`OmsTheme`] including any custom JSON theme and symbol preset override.
+    /// Resolve the active [`OmsTheme`] including auto light/dark selection, custom JSON theme,
+    /// and symbol preset override.
     pub fn resolved_theme(&self) -> OmsTheme {
-        if let Some(custom) = &self.custom_theme {
-            if self.symbol_preset == SymbolPreset::Unicode {
-                custom.clone()
-            } else {
-                custom.clone().with_symbol_preset(self.symbol_preset)
-            }
+        let base = if let Some(custom) = &self.custom_theme {
+            custom.clone()
+        } else if let Some(auto) = &self.auto_theme {
+            let terminal_is_light = crate::theme::detect_light_background_from_colorfgbg(
+                std::env::var("COLORFGBG").ok().as_deref(),
+            )
+            .unwrap_or(false);
+            auto.resolve(terminal_is_light, self.custom_themes_dir.as_deref())
         } else {
-            OmsTheme::by_name_or_dark(&self.theme_name).with_symbol_preset(self.symbol_preset)
+            OmsTheme::by_name_or_dark(&self.theme_name)
+        };
+        if self.symbol_preset == SymbolPreset::Unicode && self.custom_theme.is_some() {
+            base
+        } else {
+            base.with_symbol_preset(self.symbol_preset)
         }
     }
 }
@@ -356,6 +386,10 @@ pub(crate) struct CachedTranscriptEntry {
 
 /// The rendered rows of every [`TranscriptEntry`] that does not change with the time.
 #[derive(Debug, Default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "mirrors independent boolean render toggle flags for cache invalidation"
+)]
 pub(crate) struct TranscriptRenderCacheInner {
     pub width: usize,
     pub theme_fingerprint: u64,
@@ -363,6 +397,7 @@ pub(crate) struct TranscriptRenderCacheInner {
     pub show_thinking: bool,
     pub tool_visibility: ToolOutputVisibility,
     pub show_link_hints: bool,
+    pub collapse_read_groups: bool,
     pub entries: HashMap<usize, CachedTranscriptEntry>,
     pub hits: u64,
     pub misses: u64,
@@ -401,6 +436,28 @@ pub struct TuiAppState {
     pub tree_nodes: Vec<TreeNodeEntry>,
     /// Host-provided rewind checkpoints backing `/rewind` and `Esc Esc`.
     pub rewind_points: Vec<RewindEntry>,
+    /// User-editable `keybindings.yml` binding map with conflict detection (`P1-18`).
+    pub keybindings: KeybindingMap,
+    /// Modal Vim composer state machine (`Normal`/`Insert`/`Visual`/`CommandLine`).
+    pub vim: VimComposerState,
+    /// Mid-turn immediate steering (`Ctrl+Enter`) & follow-up (`Ctrl+Q`) queue.
+    pub steering_queue: SteeringQueue,
+    /// Composable multi-slot Dock HUD (`TodoHud`, `SubagentHud`, `JobLines`, `TangentsHud`, custom).
+    pub dock_hud: DockHud,
+    /// Customizable status bar segment registry backing [`StatusBarPreset`].
+    pub status_segments: StatusSegmentRegistry,
+    /// Live telemetry metadata rendered by status bar segments (cost, tier, daemon/mesh, etc.).
+    pub status_metadata: StatusSegmentMetadata,
+    /// Per-tool transcript presenter registry (40 built-in presenters).
+    pub tool_presenters: ToolPresenterRegistry,
+    /// Detected terminal emulator capabilities (color depth, notify protocol, mux, etc.).
+    pub terminal_caps: TerminalCapabilities,
+    /// Host-provided session branches backing the visual branch graph picker (`Alt+B`).
+    pub branch_graph_nodes: Vec<BranchGraphNode>,
+    /// Host-provided subagent tree nodes backing `/context`.
+    pub subagent_tree_nodes: Vec<SubagentTreeNode>,
+    /// Host-provided token breakdown categories backing `/context`.
+    pub context_categories: Vec<ContextBreakdownCategory>,
     /// R16-isolated interactive state for `dock.pending_host_ui`.
     pub host_ui_dialog: HostUiDialogState,
     /// Workspace file paths available for dynamic path completions (e.g. `/export <path>`).

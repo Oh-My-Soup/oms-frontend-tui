@@ -10,6 +10,10 @@ use unicode_width::UnicodeWidthStr;
 use super::{ComposerEditor, ComposerShapeId, composer_border_color, editor::is_newline_grapheme};
 use crate::{
     status_bar::{StatusAttachment, StatusBarInput, render_status_bar},
+    status_presets::{
+        StatusBarPreset, StatusSegmentMetadata, StatusSegmentRegistry,
+        render_status_bar_with_preset,
+    },
     theme::OmsTheme,
     tsp::sanitize_terminal_text,
 };
@@ -46,6 +50,36 @@ pub fn render_composer_in_height(
     status_input: &StatusBarInput<'_>,
     width: usize,
     max_height: Option<usize>,
+) -> RenderedComposer {
+    render_composer_in_height_with_status(
+        theme,
+        shape,
+        editor,
+        status_input,
+        width,
+        max_height,
+        StatusBarPreset::Default,
+        &StatusSegmentRegistry::default(),
+        &StatusSegmentMetadata::default(),
+    )
+}
+
+/// Render the active composer shape constrained to `max_height` while applying a customizable
+/// [`StatusBarPreset`], [`StatusSegmentRegistry`], and live [`StatusSegmentMetadata`].
+#[expect(
+    clippy::too_many_arguments,
+    reason = "composer rendering requires theme, shape, editor, status inputs, dimensions, and preset metadata"
+)]
+pub(crate) fn render_composer_in_height_with_status(
+    theme: &OmsTheme,
+    shape: ComposerShapeId,
+    editor: &ComposerEditor,
+    status_input: &StatusBarInput<'_>,
+    width: usize,
+    max_height: Option<usize>,
+    preset: StatusBarPreset,
+    registry: &StatusSegmentRegistry,
+    meta: &StatusSegmentMetadata,
 ) -> RenderedComposer {
     if width < 6 || max_height == Some(0) {
         return RenderedComposer {
@@ -88,7 +122,15 @@ pub fn render_composer_in_height(
                 box_g.horizontal, box_g.horizontal, box_g.top_right
             );
             let fill = width.saturating_sub(6);
-            let status = render_status_bar(theme, &status_in, StatusAttachment::TopBorder, fill);
+            let status = render_status_bar_with_preset(
+                theme,
+                &status_in,
+                StatusAttachment::TopBorder,
+                fill,
+                preset,
+                registry,
+                meta,
+            );
             let rem = fill.saturating_sub(status.width);
 
             let mut top_spans = Vec::with_capacity(status.spans.len() + 3);
@@ -101,7 +143,15 @@ pub fn render_composer_in_height(
             top_lines.push(Line::from(top_spans));
         }
         ComposerShapeId::Band => {
-            let status = render_status_bar(theme, &status_in, StatusAttachment::TopBand, width);
+            let status = render_status_bar_with_preset(
+                theme,
+                &status_in,
+                StatusAttachment::TopBand,
+                width,
+                preset,
+                registry,
+                meta,
+            );
             top_lines.push(Line::from(status.spans));
         }
         ComposerShapeId::Claude | ComposerShapeId::Rule => {
@@ -173,7 +223,15 @@ pub fn render_composer_in_height(
                 box_g.horizontal.repeat(width),
                 border_style,
             )));
-            let bottom = render_status_bar(theme, &status_in, StatusAttachment::BottomLeft, width);
+            let bottom = render_status_bar_with_preset(
+                theme,
+                &status_in,
+                StatusAttachment::BottomLeft,
+                width,
+                preset,
+                registry,
+                meta,
+            );
             bottom_lines.push(Line::from(bottom.spans));
         }
         ComposerShapeId::Pi => {
@@ -181,21 +239,53 @@ pub fn render_composer_in_height(
                 box_g.horizontal.repeat(width),
                 border_style,
             )));
-            let bottom = render_status_bar(theme, &status_in, StatusAttachment::BottomFull, width);
+            let bottom = render_status_bar_with_preset(
+                theme,
+                &status_in,
+                StatusAttachment::BottomFull,
+                width,
+                preset,
+                registry,
+                meta,
+            );
             bottom_lines.push(Line::from(bottom.spans));
         }
         ComposerShapeId::Borderless => {
-            let bottom = render_status_bar(theme, &status_in, StatusAttachment::BottomFull, width);
+            let bottom = render_status_bar_with_preset(
+                theme,
+                &status_in,
+                StatusAttachment::BottomFull,
+                width,
+                preset,
+                registry,
+                meta,
+            );
             bottom_lines.push(Line::from(bottom.spans));
         }
         ComposerShapeId::Rule => {
             bottom_lines.push(Line::from(Span::styled(" ".repeat(width), text_style)));
-            let bottom = render_status_bar(theme, &status_in, StatusAttachment::BottomLeft, width);
+            let bottom = render_status_bar_with_preset(
+                theme,
+                &status_in,
+                StatusAttachment::BottomLeft,
+                width,
+                preset,
+                registry,
+                meta,
+            );
             bottom_lines.push(Line::from(bottom.spans));
         }
         ComposerShapeId::Field | ComposerShapeId::Rail => {
             bottom_lines.push(Line::from(Span::styled(" ".repeat(width), text_style)));
-            let bottom = render_status_bar(theme, &status_in, StatusAttachment::BottomFull, width);
+            let bottom = render_status_bar_with_preset(
+                theme,
+                &status_in,
+                StatusAttachment::BottomFull,
+                width,
+                preset,
+                registry,
+                meta,
+            );
             bottom_lines.push(Line::from(bottom.spans));
         }
     }

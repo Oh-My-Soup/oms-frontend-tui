@@ -14,13 +14,15 @@ use super::{
     },
     markdown::{MarkdownRenderOptions, render_assistant_markdown_with_options},
     markdown_inline::EntryHyperlink,
-    tool_card::render_tool_card,
+    tool_card::{render_read_group_card, render_tool_card},
 };
 use crate::{
     app::{NoticeLevel, TranscriptEntry, TranscriptRenderCacheInner, TuiAppState},
+    overlay::Overlay,
     status_bar::format_context_window,
     text_layout::{display_width, expand_tabs, wrap_plain_text, wrap_soft_words},
     theme::OmsTheme,
+    tool_presenters::{TranscriptGroupItem, collapse_consecutive_reads},
     tsp::sanitize_terminal_text,
     welcome::{WelcomeCardSpec, render_welcome_card},
 };
@@ -103,7 +105,62 @@ pub(super) fn render_visible_transcript(
             break;
         }
     }
+    let active_search_query = match state.overlay() {
+        Some(Overlay::TranscriptSearch(search)) if !search.active_query().trim().is_empty() => {
+            Some(search.active_query().to_owned())
+        }
+        _ => None,
+    };
+    if let Some(query) = active_search_query {
+        lines = lines
+            .into_iter()
+            .map(|line| highlight_search_line(line, &query, theme))
+            .collect();
+    }
     (lines, visible_links)
+}
+
+fn highlight_search_line(line: Line<'static>, query: &str, theme: &OmsTheme) -> Line<'static> {
+    let needle = query.to_ascii_lowercase();
+    if needle.is_empty() {
+        return line;
+    }
+    let match_style = Style::default()
+        .fg(theme.terminal_bg.to_ratatui())
+        .bg(theme.accent.to_ratatui())
+        .add_modifier(Modifier::BOLD | Modifier::REVERSED);
+    let mut new_spans = Vec::with_capacity(line.spans.len());
+    for span in line.spans {
+        let content = span.content.as_ref();
+        let lower = content.to_ascii_lowercase();
+        if !lower.contains(&needle) {
+            new_spans.push(span);
+            continue;
+        }
+        // Only split when ASCII-safe byte indices match cleanly to avoid slicing inside UTF-8 chars.
+        if lower.len() != content.len() {
+            new_spans.push(Span::styled(content.to_owned(), match_style));
+            continue;
+        }
+        let mut cursor = 0usize;
+        while let Some(rel) = lower.get(cursor..).and_then(|rest| rest.find(&needle)) {
+            let start = cursor.saturating_add(rel);
+            let end = start.saturating_add(needle.len());
+            if start > cursor {
+                if let Some(before) = content.get(cursor..start) {
+                    new_spans.push(Span::styled(before.to_owned(), span.style));
+                }
+            }
+            if let Some(matched) = content.get(start..end) {
+                new_spans.push(Span::styled(matched.to_owned(), match_style));
+            }
+            cursor = end;
+        }
+        if let Some(tail) = content.get(cursor..).filter(|rest| !rest.is_empty()) {
+            new_spans.push(Span::styled(tail.to_owned(), span.style));
+        }
+    }
+    Line::from(new_spans)
 }
 
 /// Drop the rows of entries that are gone, or all rows if the layout has changed. Returns whether it is
@@ -120,7 +177,8 @@ fn keep_valid_rows(
         && cache.expanded == state.chrome.expanded
         && cache.show_thinking == state.chrome.show_thinking
         && cache.tool_visibility == state.chrome.tool_visibility
-        && cache.show_link_hints == state.chrome.show_link_hints;
+        && cache.show_link_hints == state.chrome.show_link_hints
+        && cache.collapse_read_groups == state.chrome.collapse_read_groups;
     if is_same {
         let len = state.transcript.len();
         cache.entries.retain(|&idx, _| idx < len);
@@ -131,6 +189,7 @@ fn keep_valid_rows(
         cache.show_thinking = state.chrome.show_thinking;
         cache.tool_visibility = state.chrome.tool_visibility;
         cache.show_link_hints = state.chrome.show_link_hints;
+        cache.collapse_read_groups = state.chrome.collapse_read_groups;
         cache.entries.clear();
     }
     is_same
@@ -170,7 +229,22 @@ fn lay_out_sections(
     }
 
     let expanded = state.chrome.expanded;
-    for (entry_index, entry) in state.transcript.iter().enumerate() {
+    let should_collapse_reads = state.chrome.collapse_read_groups && !expanded;
+    let grouped = collapse_consecutive_reads(&state.transcript, should_collapse_reads);
+
+    for item in grouped {
+        let entry_index = match item {
+            TranscriptGroupItem::ReadGroup(group) => {
+                let mut card = render_read_group_card(theme, &group, width);
+                card.push(Line::from(""));
+                sections.push(Section::Fresh(card));
+                continue;
+            }
+            TranscriptGroupItem::Single(idx) => idx,
+        };
+        let Some(entry) = state.transcript.get(entry_index) else {
+            continue;
+        };
         match entry {
             TranscriptEntry::User { text } => {
                 ensure_cached(cache, entry_index, fingerprint_user(text), || {
@@ -240,6 +314,7 @@ fn lay_out_sections(
                 // The spinner depends on `now_ms`.
                 let mut card = render_tool_card(
                     theme,
+                    &state.tool_presenters,
                     tool,
                     expanded,
                     state.chrome.tool_visibility,
@@ -254,6 +329,7 @@ fn lay_out_sections(
                 ensure_cached(cache, entry_index, fingerprint_tool(tool), || {
                     let mut card = render_tool_card(
                         theme,
+                        &state.tool_presenters,
                         tool,
                         expanded,
                         state.chrome.tool_visibility,

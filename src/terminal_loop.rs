@@ -15,10 +15,12 @@ mod overlay_keys;
 mod panic_report;
 mod paste_detection;
 mod popup_keys;
+mod rich_overlay_keys;
 mod session;
 mod session_guard;
 #[cfg(test)]
 mod session_tests;
+mod shortcut_keys;
 mod updates;
 
 pub use self::{

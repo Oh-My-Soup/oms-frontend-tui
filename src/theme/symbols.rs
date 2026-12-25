@@ -15,13 +15,36 @@ pub enum SymbolPreset {
 }
 
 impl SymbolPreset {
-    /// Parse preset name (`unicode`, `nerd`, `ascii`).
+    /// All supported symbol presets in display order.
+    pub const ALL: [Self; 3] = [Self::Unicode, Self::Nerd, Self::Ascii];
+    /// Alias constant for [`Self::Nerd`] matching the `NerdFont` naming convention.
+    pub const NERD_FONT: Self = Self::Nerd;
+
+    /// Parse preset name (`unicode`, `nerd` / `nerdfont`, `ascii`).
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "unicode" => Some(Self::Unicode),
-            "nerd" => Some(Self::Nerd),
+            "nerd" | "nerdfont" | "nerd-font" | "nerd_font" => Some(Self::Nerd),
             "ascii" => Some(Self::Ascii),
             _ => None,
+        }
+    }
+
+    /// Canonical lowercase preset name.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Unicode => "unicode",
+            Self::Nerd => "nerd",
+            Self::Ascii => "ascii",
+        }
+    }
+
+    /// Short description shown in `/settings` and the setup wizard.
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::Unicode => "Box-drawing and Unicode symbols (default)",
+            Self::Nerd => "Nerd Font powerline and developer icon glyphs",
+            Self::Ascii => "Pure 7-bit ASCII glyphs for basic terminals",
         }
     }
 

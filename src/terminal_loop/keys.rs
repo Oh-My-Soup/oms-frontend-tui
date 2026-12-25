@@ -4,11 +4,15 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use oms_contracts::{ExecutionContextScope, RunId};
 
 use super::{
-    host_ui_keys::dispatch_host_ui_key, overlay_keys::dispatch_overlay_key,
+    host_ui_keys::dispatch_host_ui_key,
+    overlay_keys::dispatch_overlay_key,
     popup_keys::dispatch_completion_popup_key,
+    shortcut_keys::{
+        dispatch_steering_key, dispatch_vim_composer_key, dispatch_wave2_global_shortcuts,
+    },
 };
 use crate::{
-    actions::{ComposerSubmission, TuiAction, parse_composer_submission},
+    actions::{ComposerSubmission, ReloadMode, TuiAction, parse_composer_submission},
     app::{ApprovalModalSelection, NoticeLevel, SlashCommandEffect, TuiAppState},
     approval::ApprovalChoice,
     autocomplete::{parse_mention_at_cursor, try_inline_emoji_replace},
@@ -158,10 +162,8 @@ pub(super) fn dispatch_terminal_key_inner(
         }
     }
 
-    // 3. Global exit / draft-clear (`Ctrl+Q`, `Ctrl+C`) and expand toggles
-    if ctrl && matches!(key.code, KeyCode::Char('q' | 'Q')) {
-        return KeyDispatchOutcome::Quit;
-    }
+    // 3. Global exit / draft-clear (`Ctrl+C`), expand toggles, and mid-turn steering/follow-up
+    //    queue (`Ctrl+Enter`, `Ctrl+Q`, `Alt+Up`). Note: `Ctrl+Q` on an empty composer still quits.
     if ctrl && matches!(key.code, KeyCode::Char('c' | 'C')) {
         return handle_ctrl_c(state);
     }
@@ -182,6 +184,15 @@ pub(super) fn dispatch_terminal_key_inner(
     // 4b. Active non-security HostUiRequest (`ask` dialog) cleanly isolated from R16 approval!
     if let Some(outcome) = dispatch_host_ui_key(state, key) {
         return outcome;
+    }
+
+    // 4c. Mid-turn steering (`Ctrl+Enter`), follow-up queue (`Ctrl+Q` with draft, quit when empty),
+    //     and dequeue-to-composer (`Alt+Up` / `Shift+Up`).
+    if let Some(outcome) = dispatch_steering_key(state, key) {
+        return outcome;
+    }
+    if ctrl && matches!(key.code, KeyCode::Char('q' | 'Q')) {
+        return KeyDispatchOutcome::Quit;
     }
 
     // 4c. Open or restore a docked/minimized PTY console overlay (`F12` or `Alt+B`).
@@ -209,7 +220,10 @@ pub(super) fn dispatch_terminal_key_inner(
         }
     }
 
-    // 5. Global view, effort, hub, redraw, retry & scrolling shortcuts (`P0-21`)
+    // 5. Wave 2A keybinding overrides & shortcuts, then Wave 1 global shortcuts (`P0-21`)
+    if let Some(outcome) = dispatch_wave2_global_shortcuts(state, key, delegate_runtime_slash) {
+        return outcome;
+    }
     if let Some(outcome) = dispatch_global_shortcut(state, key, delegate_runtime_slash) {
         return outcome;
     }
@@ -223,7 +237,10 @@ pub(super) fn dispatch_terminal_key_inner(
         }
     }
 
-    // 7. Multi-line Composer editing, readline, kill ring, undo/redo & submission
+    // 7. Vim modal composer (when enabled) & multi-line readline Composer editing
+    if let Some(outcome) = dispatch_vim_composer_key(state, key, delegate_runtime_slash) {
+        return outcome;
+    }
     dispatch_composer_key(state, key, delegate_runtime_slash)
 }
 
@@ -743,6 +760,26 @@ fn delegate_command(state: &mut TuiAppState, command: &str) -> KeyDispatchOutcom
     }
     if command_name == Some("/rewind") {
         state.open_rewind_overlay();
+    }
+    if command_name == Some("/context") {
+        state.open_context_overlay();
+        return KeyDispatchOutcome::Action(TuiAction::OpenContextInspector);
+    }
+    if command_name == Some("/branch") && argument.trim().eq_ignore_ascii_case("graph") {
+        state.open_branch_graph();
+        return KeyDispatchOutcome::Action(TuiAction::OpenBranchGraph);
+    }
+    if command_name == Some("/btw") && has_argument {
+        state.open_btw_panel(argument.trim());
+    }
+    if command_name == Some("/reload") {
+        return match ReloadMode::parse(argument) {
+            Ok(mode) => KeyDispatchOutcome::Action(TuiAction::ReloadConfig { mode }),
+            Err(problem) => {
+                state.push_notice(NoticeLevel::Warning, "RELOAD", problem);
+                KeyDispatchOutcome::None
+            }
+        };
     }
     KeyDispatchOutcome::RuntimeCommand(command.to_owned())
 }

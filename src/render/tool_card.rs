@@ -12,16 +12,86 @@ use crate::{
     app::ToolExecutionView,
     text_layout::{clip_to_cols, display_width, expand_tabs, wrap_soft_words},
     theme::OmsTheme,
+    tool_presenters::{ReadGroupCollapse, ToolLineKind, ToolPresenterRegistry},
 };
 
 /// Maximum tool body lines shown when collapsed (`Ctrl+O` expands all lines).
 pub const COLLAPSED_TOOL_BODY_LIMIT: usize = 6;
 
-/// Render a tool invocation card in the rounded `oh-my-soup` `tools/frame.ts` look:
-/// `╭─── <glyph> <tool_name> <summary> ───╮`, filled `#1d2129`/`#161a1f`/`#291d1d`,
-/// `+` green / `-` red unified diff coloring, and collapsed `… N more lines ⟦ctrl+o: Expand⟧` hint.
+/// Render a collapsed card summarizing two or more consecutive completed `read_file` tool calls.
+pub(super) fn render_read_group_card(
+    theme: &OmsTheme,
+    group: &ReadGroupCollapse,
+    width: usize,
+) -> Vec<Line<'static>> {
+    if width < 8 {
+        return Vec::new();
+    }
+    let sym = theme.symbols();
+    let box_g = sym.box_round;
+    let bg = theme.tool_success_bg.to_ratatui();
+    let border_style = Style::default().fg(theme.dim.to_ratatui()).bg(bg);
+    let glyph_style = Style::default().fg(theme.success.to_ratatui()).bg(bg);
+    let title_style = Style::default()
+        .fg(theme.accent.to_ratatui())
+        .bg(bg)
+        .add_modifier(Modifier::BOLD);
+    let dim_style = Style::default().fg(theme.dim.to_ratatui()).bg(bg);
+
+    let lead = format!("{}{} ", box_g.top_left, box_g.horizontal.repeat(3));
+    let lead_w = UnicodeWidthStr::width(lead.as_str());
+    let right_w = UnicodeWidthStr::width(box_g.top_right);
+    let max_head = width.saturating_sub(lead_w + right_w + 1);
+
+    let headline = format!(" {}", group.summary_headline());
+    let glyph_w = UnicodeWidthStr::width(sym.status_success);
+    let clipped_head = clip_to_cols(&headline, max_head.saturating_sub(glyph_w));
+    let head_used = glyph_w + display_width(&clipped_head) + 1;
+    let fill_top = width.saturating_sub(lead_w + head_used + right_w);
+
+    let top = Line::from(vec![
+        Span::styled(lead, border_style),
+        Span::styled(sym.status_success.to_owned(), glyph_style),
+        Span::styled(clipped_head, title_style),
+        Span::styled(" ".to_owned(), border_style),
+        Span::styled(
+            format!("{}{}", box_g.horizontal.repeat(fill_top), box_g.top_right),
+            border_style,
+        ),
+    ]);
+
+    let hint = format!(
+        " {} collapsed reads {}ctrl+o: Expand{} ",
+        group.entry_indices.len(),
+        sym.bracket_left,
+        sym.bracket_right
+    );
+    let foot_lead = format!("{}{}", box_g.bottom_left, box_g.horizontal.repeat(3));
+    let foot_lead_w = UnicodeWidthStr::width(foot_lead.as_str());
+    let foot_right_w = UnicodeWidthStr::width(box_g.bottom_right);
+    let foot_clipped = clip_to_cols(&hint, width.saturating_sub(foot_lead_w + foot_right_w));
+    let fill_bot = width.saturating_sub(foot_lead_w + display_width(&foot_clipped) + foot_right_w);
+    let bottom = Line::from(vec![
+        Span::styled(foot_lead, border_style),
+        Span::styled(foot_clipped, dim_style),
+        Span::styled(
+            format!(
+                "{}{}",
+                box_g.horizontal.repeat(fill_bot),
+                box_g.bottom_right
+            ),
+            border_style,
+        ),
+    ]);
+
+    vec![top, bottom]
+}
+
+/// Render a tool invocation card in the rounded `oh-my-soup` `tools/frame.ts` look using
+/// [`ToolPresenterRegistry`] line classification while preserving exact Wave 1 card geometry.
 pub(super) fn render_tool_card(
     theme: &OmsTheme,
+    presenters: &ToolPresenterRegistry,
     tool: &ToolExecutionView,
     expanded: bool,
     visibility: ToolOutputVisibility,
@@ -155,6 +225,7 @@ pub(super) fn render_tool_card(
     }
     let hidden_count = body.total - body.shown.len();
 
+    let presented = presenters.present(tool, theme);
     for body_line in &body.shown {
         let line_style = if body_line.starts_with('+') {
             Style::default()
@@ -167,7 +238,22 @@ pub(super) fn render_tool_card(
         } else if body_line.starts_with("@@") {
             Style::default().fg(theme.border_accent.to_ratatui()).bg(bg)
         } else {
-            Style::default().fg(theme.tool_output.to_ratatui()).bg(bg)
+            let fg = presented
+                .body_lines
+                .iter()
+                .find(|row| row.text == *body_line)
+                .map_or(theme.tool_output, |row| match row.kind {
+                    ToolLineKind::Added => theme.tool_diff_added,
+                    ToolLineKind::Removed => theme.tool_diff_removed,
+                    ToolLineKind::HunkHeader | ToolLineKind::Path => theme.border_accent,
+                    ToolLineKind::Accent => theme.accent,
+                    ToolLineKind::Success => theme.success,
+                    ToolLineKind::Warning => theme.warning,
+                    ToolLineKind::Error => theme.error,
+                    ToolLineKind::Dim => theme.dim,
+                    ToolLineKind::Normal | ToolLineKind::Code => theme.tool_output,
+                });
+            Style::default().fg(fg.to_ratatui()).bg(bg)
         };
 
         let clipped = clip_to_cols(body_line, inner);

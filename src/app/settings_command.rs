@@ -31,7 +31,8 @@ impl TuiAppState {
             self.push_notice(NoticeLevel::Info, CODE, text);
             return SlashCommandEffect::Handled;
         }
-        match find_change(&rows, name, value) {
+        let command_rows = self.settings_command_rows();
+        match find_change(&command_rows, name, value) {
             Ok(Request::Explain(row)) => {
                 let text = explain(row, self.pending_settings());
                 self.push_notice(NoticeLevel::Info, CODE, text);

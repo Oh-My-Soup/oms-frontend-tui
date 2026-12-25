@@ -3,19 +3,26 @@
 //!
 //! Provides 1:1 graphical parity with upstream `oh-my-soup` v18.20.11 alongside 100% of
 //! OMS v2 Phase 2 security & TSP invariants:
-//! - [`theme`]: Authentic `oh-my-soup` Theme (`dark`, `light`, `alabaster`, `amethyst`, custom JSON)
-//!   & Symbol Preset Engine (`unicode`, `nerd`, `ascii`).
+//! - [`theme`]: All 103 built-in `oh-my-soup` themes (`dark`, `light`, `alabaster`, `amethyst`,
+//!   and the complete `defaults.json` catalog), `~/.oms/themes/*.json` custom theme loader,
+//!   automatic light/dark selector, and `SymbolPreset` engine (`Unicode`, `Nerd`, `Ascii`).
+//! - [`keybindings`]: User-editable `keybindings.yml` loader (`KeybindingMap`) with conflict
+//!   detection and binding-aware `/hotkeys` overlay.
 //! - [`welcome`]: 24×20 half-block pixel soup bowl + `oms` wordmark + 3s diagonal highlight sweep + `tips.txt`.
-//! - [`status_bar`], [`composer`] & [`slash`]: Powerline top-border status bar, embedded context gauge,
-//!   all 8 built-in composer shapes (`box`, `band`, `claude`, `pi`, `borderless`, `rule`, `field`, `rail`),
-//!   dynamic `!`/`$`/`/btw` mode border coloring, and `/` slash-command completion popup.
-//! - [`overlay`] & [`settings`]: The session picker and the settings panel, which only a key can open.
-//! - [`app`] & [`render`]: Reactive [`TuiAppState`] + `ratatui` `AppFrame` renderer (`#221d1a` user bubbles,
-//!   assistant thinking pulse & Markdown, rounded tool execution cards with diffs, dock `Working…` shimmer,
-//!   and rounded dock `ApprovalDialog`).
+//! - [`status_bar`], [`status_presets`], [`dock_hud`], [`steering`], [`composer`] & [`slash`]:
+//!   Powerline top-border status bar, customizable presets & segments, composable multi-slot
+//!   `DockHud`, mid-turn steering & follow-up queue, all 8 composer shapes, Vim modal editing,
+//!   and unified fuzzy completion popups.
+//! - [`tool_presenters`]: 40 built-in per-tool transcript presenters and consecutive `read_file`
+//!   group collapsing.
+//! - [`terminal_caps`] & [`notifications`]: Non-blocking terminal capability probe, `ViewportMode`
+//!   (`Fullscreen`/`Inline`), and escape-sanitized OSC-9 / OSC-99 / BEL notifications.
+//! - [`overlay`] & [`settings`]: 10-tab `/settings`, incremental `Alt+/` search, `/context`
+//!   inspector, visual branch graph (`Alt+B`), `/btw` side-panel, `/copy` extractor, `/open`
+//!   link browser, and 6-scene interactive setup wizard.
+//! - [`app`] & [`render`]: Reactive [`TuiAppState`] + `ratatui` `AppFrame` renderer.
 //! - [`terminal_loop`]: 60 FPS [`InteractiveTuiSession`] & RAII [`TerminalGuard`].
-//! - [`tsp`]: Tern Surface Protocol (TSP) APC codec (`ESC _ tsp ; <verb> ; <json_body> ESC \`),
-//!   escape-injection sanitization, 3 semantic regions (`Main`, `Dock`, `Layer`), and credit flow control.
+//! - [`tsp`]: Tern Surface Protocol (TSP) APC codec, escape sanitization, and credit flow control.
 //! - [`approval`]: Physically separated [`TrustedTuiApprovalChannel`] implementing
 //!   [`oms_sdk::TrustedApprovalChannel`] so unprivileged UI views/extensions cannot forge approvals (`R16`).
 
@@ -24,19 +31,26 @@ pub mod app;
 pub mod approval;
 pub mod autocomplete;
 pub mod composer;
+pub mod dock_hud;
+pub mod keybindings;
+pub mod notifications;
 pub mod overlay;
 pub mod render;
 pub mod settings;
 pub mod slash;
 pub mod status_bar;
+pub mod status_presets;
+pub mod steering;
+pub mod terminal_caps;
 pub mod terminal_loop;
 mod text_layout;
 pub mod theme;
+pub mod tool_presenters;
 pub mod tsp;
 pub mod welcome;
 
 pub use actions::{
-    ComposerSubmission, ToolOutputVisibility, TuiAction, parse_composer_submission,
+    ComposerSubmission, ReloadMode, ToolOutputVisibility, TuiAction, parse_composer_submission,
     resolve_external_editor,
 };
 pub use app::{
@@ -62,19 +76,42 @@ pub use composer::{
     AtomDocument, AtomKind, AttachmentKind, CharJumpDirection, ComposerAttachment, ComposerEditor,
     ComposerInputMode, ComposerShapeId, KillDirection, KillRing, LARGE_PASTE_MAX_CHARS,
     LARGE_PASTE_MAX_LINES, MAX_ATOMS_PER_DOCUMENT, MAX_COMPOSER_ATTACHMENTS, MAX_KILL_ENTRY_BYTES,
-    MAX_KILL_RING_ENTRIES, MAX_UNDO_DEPTH, MAX_UNDO_TOTAL_BYTES, PastedSecretMatch,
-    PendingSecretPaste, PositionedAtom, RenderedComposer, composer_border_color, format_byte_size,
-    redact_detected_secrets, render_completion_popup, render_composer, render_composer_in_height,
-    render_slash_popup, scan_pasted_secrets,
+    MAX_KILL_RING_ENTRIES, MAX_UNDO_DEPTH, MAX_UNDO_TOTAL_BYTES, MAX_VIM_COMMAND_BYTES,
+    MAX_VIM_COUNT, PastedSecretMatch, PendingSecretPaste, PositionedAtom, RenderedComposer,
+    VimCommandAction, VimComposerState, VimDispatchResult, VimMode, VimOperator,
+    composer_border_color, format_byte_size, redact_detected_secrets, render_completion_popup,
+    render_composer, render_composer_in_height, render_slash_popup, scan_pasted_secrets,
+};
+pub use dock_hud::{
+    CustomWidgetSlot, DockHud, DockSlotKind, JobLineEntry, JobLines, JobStatus,
+    MAX_CUSTOM_WIDGET_LINES, MAX_CUSTOM_WIDGET_SLOTS, MAX_JOB_HUD_LINES, MAX_SUBAGENT_HUD_ITEMS,
+    MAX_TANGENT_HUD_ITEMS, MAX_TODO_HUD_ITEMS, SubagentHud, SubagentHudEntry, SubagentStatus,
+    TangentEntry, TangentsHud, TodoHud, TodoHudItem, TodoStatus,
+};
+pub use keybindings::{
+    HotkeyDisplayRow, KeyActionId, KeyChord, KeyChordParseError, KeybindingConflict,
+    KeybindingLoadError, KeybindingMap, KeybindingScope, MAX_KEYBINDING_ENTRIES,
+    MAX_KEYBINDINGS_FILE_BYTES,
+};
+pub use notifications::{
+    MAX_NOTIFICATION_TEXT_BYTES, MAX_OSC99_ID_LEN, NotificationUrgency, TerminalNotification,
+    emit_terminal_notification, format_terminal_notification, is_notification_suppressed,
+    sanitize_notification_text, sanitize_osc99_id, wrap_tmux_passthrough,
 };
 pub use overlay::{
-    FilterInput, HistorySearchOverlay, HostUiDialogState, MAX_MODEL_PICKER_ENTRIES,
-    MAX_PTY_SCROLLBACK_LINES, MAX_REWIND_ENTRIES, MAX_TREE_OVERLAY_NODES, ModelPicker,
+    BranchGraphNode, BranchGraphOverlay, BranchGraphRow, BtwPanelOverlay, BtwStatus,
+    ContextBreakdownCategory, ContextOverlay, ContextOverlayTab, CopyExtractKind,
+    CopyExtractorOverlay, ExtractedCopyItem, ExtractedLink, FilterInput, HistorySearchOverlay,
+    HostUiDialogState, HotkeysOverlay, KeybindingProfile, LinkBrowserOverlay,
+    MAX_BRANCH_GRAPH_NODES, MAX_BTW_ANSWER_BYTES, MAX_CONTEXT_CATEGORIES, MAX_COPY_ITEMS,
+    MAX_LINK_BROWSER_ITEMS, MAX_MODEL_PICKER_ENTRIES, MAX_PTY_SCROLLBACK_LINES, MAX_REWIND_ENTRIES,
+    MAX_SUBAGENT_TREE_NODES, MAX_TRANSCRIPT_SEARCH_MATCHES, MAX_TREE_OVERLAY_NODES, ModelPicker,
     ModelPickerEntry, Overlay, PtyConsoleOverlay, RewindEntry, RewindOverlay, SecretPasteChoice,
     SecretPasteOverlay, SelectionStep, SessionEntry, SessionPicker, SessionScope, SettingChange,
-    SettingsPanel, THINKING_EFFORT_OPTIONS, ThinkingSelector, TranscriptSearchHit,
-    TranscriptSearchOverlay, TreeFilter, TreeNodeEntry, TreeNodeRole, TreeOverlay,
-    encode_key_to_pty_bytes, request_id_of,
+    SettingsPanel, SetupAuthMethod, SetupWizardResult, SetupWizardScene, SetupWizardState,
+    SubagentTreeNode, THINKING_EFFORT_OPTIONS, ThinkingSelector, TranscriptMatchSpan,
+    TranscriptSearchHit, TranscriptSearchOverlay, TreeFilter, TreeNodeEntry, TreeNodeRole,
+    TreeOverlay, encode_key_to_pty_bytes, request_id_of,
 };
 pub use render::{
     COLLAPSED_TOOL_BODY_LIMIT, CodeLanguage, FrameLayoutMetrics, LexerState, MAX_LATEX_MATH_DEPTH,
@@ -85,6 +122,7 @@ pub use render::{
 };
 pub use settings::{
     ApprovalIndicator, SettingChoice, SettingGroup, SettingKey, SettingRow, SettingsSnapshot,
+    SettingsTab,
 };
 pub use slash::{
     BUILTIN_SLASH_COMMANDS, FrecencyTracker, MAX_FRECENCY_COMMANDS, PopupEntry,
@@ -95,6 +133,17 @@ pub use status_bar::{
     RenderedStatus, StatusAttachment, StatusBarInput, format_context_window, format_workspace_cwd,
     render_context_gauge_spans, render_status_bar,
 };
+pub use status_presets::{
+    StatusBarPreset, StatusSegmentId, StatusSegmentMetadata, StatusSegmentRegistry,
+    render_status_bar_with_preset,
+};
+pub use steering::{
+    MAX_QUEUED_MESSAGE_BYTES, MAX_STEERING_QUEUE_ITEMS, QueuedTurnMessage, SteeringKind,
+    SteeringQueue,
+};
+pub use terminal_caps::{
+    ColorDepth, MultiplexerKind, NotifyProtocol, TerminalCapabilities, ViewportMode,
+};
 pub use terminal_loop::{
     InteractiveRuntimeUpdate, InteractiveSessionError, InteractiveTuiSession, KeyDispatchOutcome,
     MouseDispatchOutcome, ScrollbarGeometry, SelectionPoint, TerminalGuard, TerminalInputEvent,
@@ -102,8 +151,17 @@ pub use terminal_loop::{
     dispatch_terminal_key, sanitize_pasted_text,
 };
 pub use theme::{
-    ASCII_SYMBOLS, BoxGlyphs, NERD_SYMBOLS, OmsTheme, RgbColor, SoupLogoPalette, SymbolPreset,
-    SymbolTable, ThemeError, ThinkingEffort, UNICODE_SYMBOLS, xterm_256_to_rgb,
+    ASCII_SYMBOLS, AutoThemeSelector, BUILTIN_THEME_COUNT, BUILTIN_THEME_NAMES, BoxGlyphs,
+    MAX_THEME_JSON_BYTES, NERD_SYMBOLS, OmsTheme, RgbColor, SoupLogoPalette, SymbolPreset,
+    SymbolTable, ThemeAppearance, ThemeError, ThinkingEffort, UNICODE_SYMBOLS,
+    builtin_theme_description, default_custom_themes_dir, detect_light_background_from_colorfgbg,
+    list_available_themes, load_custom_theme_from_dir, load_theme_by_name, resolve_theme_alias,
+    xterm_256_to_rgb,
+};
+pub use tool_presenters::{
+    BUILTIN_TOOL_PRESENTER_NAMES, PresentedToolCard, PresentedToolLine, ReadGroupCollapse,
+    ToolLineKind, ToolPresenterCategory, ToolPresenterFn, ToolPresenterRegistry,
+    TranscriptGroupItem, builtin_presenter_count, collapse_consecutive_reads,
 };
 pub use tsp::{
     CreditGate, SurfaceRegion, TSP_APC_PREFIX, TSP_DEFAULT_APC_LIMIT, TSP_DEFAULT_CREDITS,

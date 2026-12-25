@@ -5,7 +5,12 @@
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-use super::keys::{KeyDispatchOutcome, is_altgr_text};
+use super::{
+    keys::{KeyDispatchOutcome, is_altgr_text},
+    rich_overlay_keys::{
+        dispatch_btw_key, dispatch_setup_wizard_key, dispatch_transcript_search_step,
+    },
+};
 use crate::{
     actions::TuiAction,
     app::TuiAppState,
@@ -38,11 +43,18 @@ fn panel_key(overlay: &Overlay, key: KeyEvent) -> Option<PanelKey> {
     };
     let uses_tab_toggle = matches!(
         overlay,
-        Overlay::Sessions(_) | Overlay::ModelPicker(_) | Overlay::Tree(_)
+        Overlay::Sessions(_)
+            | Overlay::Settings(_)
+            | Overlay::ModelPicker(_)
+            | Overlay::Tree(_)
+            | Overlay::Context(_)
+            | Overlay::CopyExtractor(_)
     );
     let is_history = matches!(overlay, Overlay::HistorySearch(_));
+    let settings_backtab = matches!(overlay, Overlay::Settings(_));
     Some(match key.code {
         KeyCode::Esc => PanelKey::Close,
+        KeyCode::BackTab if settings_backtab => PanelKey::PinOrRoleAction,
         KeyCode::Up | KeyCode::BackTab => PanelKey::Select(SelectionStep::Previous),
         KeyCode::Tab if uses_tab_toggle => PanelKey::TabAction,
         KeyCode::Down | KeyCode::Tab => PanelKey::Select(SelectionStep::Next),
@@ -147,6 +159,15 @@ pub(super) fn dispatch_overlay_key(
     }
     if matches!(state.overlay(), Some(Overlay::SecretPaste(_))) {
         return Some(dispatch_secret_paste_key(state, key));
+    }
+    if matches!(state.overlay(), Some(Overlay::Btw(_))) {
+        return Some(dispatch_btw_key(state, key));
+    }
+    if matches!(state.overlay(), Some(Overlay::SetupWizard(_))) {
+        return Some(dispatch_setup_wizard_key(state, key));
+    }
+    if let Some(outcome) = dispatch_transcript_search_step(state, key) {
+        return Some(outcome);
     }
     if let Some(Overlay::Tree(tree)) = state.overlay() {
         if tree.editing_label().is_some() {
@@ -343,7 +364,12 @@ fn move_overlay_selection(state: &mut TuiAppState, step: SelectionStep) {
         Some(Overlay::HistorySearch(history)) => history.move_selection(step),
         Some(Overlay::TranscriptSearch(search)) => search.move_selection(step),
         Some(Overlay::SecretPaste(prompt)) => prompt.move_selection(step),
-        Some(Overlay::PtyConsole(_)) | None => {}
+        Some(Overlay::Hotkeys(hotkeys)) => hotkeys.move_selection(step),
+        Some(Overlay::Context(ctx)) => ctx.move_selection(step),
+        Some(Overlay::BranchGraph(graph)) => graph.move_selection(step),
+        Some(Overlay::CopyExtractor(extractor)) => extractor.move_selection(step),
+        Some(Overlay::LinkBrowser(browser)) => browser.move_selection(step),
+        Some(Overlay::PtyConsole(_) | Overlay::Btw(_) | Overlay::SetupWizard(_)) | None => {}
     }
 }
 
@@ -352,11 +378,20 @@ fn handle_tab_action(state: &mut TuiAppState) -> KeyDispatchOutcome {
         Some(Overlay::Sessions(picker)) => {
             picker.toggle_scope();
         }
+        Some(Overlay::Settings(panel)) => {
+            panel.next_tab();
+        }
         Some(Overlay::ModelPicker(picker)) => {
             picker.toggle_persistent();
         }
         Some(Overlay::Tree(tree)) => {
             tree.cycle_mode();
+        }
+        Some(Overlay::Context(ctx)) => {
+            ctx.toggle_tab();
+        }
+        Some(Overlay::CopyExtractor(extractor)) => {
+            extractor.cycle_kind_filter();
         }
         _ => {}
     }
@@ -372,6 +407,9 @@ fn handle_pin_or_role_action(state: &mut TuiAppState) -> KeyDispatchOutcome {
                     pinned,
                 });
             }
+        }
+        Some(Overlay::Settings(panel)) => {
+            panel.prev_tab();
         }
         Some(Overlay::ModelPicker(picker)) => {
             picker.cycle_target_role();
@@ -405,16 +443,39 @@ fn edit_filter(state: &mut TuiAppState, edit: impl FnOnce(&mut crate::overlay::F
         Some(Overlay::Rewind(rewind)) => rewind.edit_filter(edit),
         Some(Overlay::HistorySearch(history)) => history.edit_filter(edit),
         Some(Overlay::TranscriptSearch(search)) => search.edit_filter(edit),
-        Some(Overlay::PtyConsole(_) | Overlay::SecretPaste(_)) | None => {}
+        Some(Overlay::Hotkeys(hotkeys)) => hotkeys.edit_filter(edit),
+        Some(Overlay::Context(ctx)) => ctx.edit_filter(edit),
+        Some(Overlay::BranchGraph(graph)) => graph.edit_filter(edit),
+        Some(Overlay::CopyExtractor(extractor)) => extractor.edit_filter(edit),
+        Some(Overlay::LinkBrowser(browser)) => browser.edit_filter(edit),
+        Some(
+            Overlay::PtyConsole(_)
+            | Overlay::SecretPaste(_)
+            | Overlay::Btw(_)
+            | Overlay::SetupWizard(_),
+        )
+        | None => {}
     }
 }
 
 fn close(state: &mut TuiAppState) -> KeyDispatchOutcome {
+    if let Some(Overlay::Context(ctx)) = state.overlay_mut() {
+        if ctx.exit_drill() {
+            return KeyDispatchOutcome::None;
+        }
+    }
+    let restore_scroll = match state.overlay() {
+        Some(Overlay::TranscriptSearch(search)) => Some(search.saved_scroll_offset()),
+        _ => None,
+    };
     let has_no_session = match state.overlay() {
         Some(Overlay::Sessions(picker)) => picker.is_at_start(),
         _ => false,
     };
     state.close_overlay();
+    if let Some(saved) = restore_scroll {
+        state.scroll_offset = saved;
+    }
     if has_no_session {
         return KeyDispatchOutcome::RuntimeCommand("/new".to_owned());
     }
@@ -495,7 +556,10 @@ fn accept(state: &mut TuiAppState) -> KeyDispatchOutcome {
             KeyDispatchOutcome::None
         }
         Some(Overlay::TranscriptSearch(search)) => {
-            let hit_index = search.selected().map(|hit| hit.entry_index);
+            let hit_index = search
+                .active_match()
+                .map(|span| span.entry_index)
+                .or_else(|| search.selected().map(|hit| hit.entry_index));
             state.close_overlay();
             if let Some(idx) = hit_index {
                 let from_end = state.transcript.len().saturating_sub(idx.saturating_add(1));
@@ -504,7 +568,45 @@ fn accept(state: &mut TuiAppState) -> KeyDispatchOutcome {
             }
             KeyDispatchOutcome::None
         }
-        Some(Overlay::PtyConsole(_) | Overlay::SecretPaste(_)) | None => KeyDispatchOutcome::None,
+        Some(Overlay::Context(_)) => {
+            if let Some(Overlay::Context(ctx)) = state.overlay_mut() {
+                let _ = ctx.drill_selected();
+            }
+            KeyDispatchOutcome::None
+        }
+        Some(Overlay::BranchGraph(graph)) => {
+            let Some(row) = graph.selected() else {
+                return KeyDispatchOutcome::None;
+            };
+            let branch_id = row.node.branch_id;
+            state.close_overlay();
+            KeyDispatchOutcome::Action(TuiAction::SwitchBranch { branch_id })
+        }
+        Some(Overlay::CopyExtractor(extractor)) => {
+            let Some(item) = extractor.selected() else {
+                return KeyDispatchOutcome::None;
+            };
+            let content = item.content.clone();
+            state.close_overlay();
+            KeyDispatchOutcome::Copy(content)
+        }
+        Some(Overlay::LinkBrowser(browser)) => {
+            let Some(link) = browser.selected() else {
+                return KeyDispatchOutcome::None;
+            };
+            let url = link.url.clone();
+            let label = link.label.clone();
+            state.close_overlay();
+            KeyDispatchOutcome::Action(TuiAction::OpenLink { url, label })
+        }
+        Some(
+            Overlay::Hotkeys(_)
+            | Overlay::PtyConsole(_)
+            | Overlay::SecretPaste(_)
+            | Overlay::Btw(_)
+            | Overlay::SetupWizard(_),
+        )
+        | None => KeyDispatchOutcome::None,
     }
 }
 

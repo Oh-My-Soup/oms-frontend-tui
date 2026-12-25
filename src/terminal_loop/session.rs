@@ -638,7 +638,10 @@ impl InteractiveTuiSession {
         let prev_lifecycle = std::mem::replace(&mut self.owns_terminal_lifecycle, true);
 
         let result = loop {
-            let mut guard = TerminalGuard::enter_with_mouse(self.state.chrome.mouse_capture)?;
+            let mut guard = TerminalGuard::enter_with_mode(
+                self.state.chrome.viewport_mode,
+                self.state.chrome.mouse_capture,
+            )?;
             let backend = CrosstermBackend::new(io::stdout());
             let mut terminal: Terminal<CrosstermBackend<Stdout>> = Terminal::new(backend)?;
             terminal.clear()?;

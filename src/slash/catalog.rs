@@ -78,7 +78,7 @@ pub const BUILTIN_SLASH_COMMANDS: &[SlashCommandSpec] = &[
         "/theme",
         Display,
         ["🎨", "[T]"],
-        "Switch color theme (dark, light, alabaster, amethyst)",
+        "Switch color theme (103 built-in palettes or custom JSON)",
     )
     .takes(Required),
     SlashCommandSpec::local(
@@ -282,13 +282,27 @@ pub const BUILTIN_SLASH_COMMANDS: &[SlashCommandSpec] = &[
         "/reload",
         System,
         ["🔄", "[@]"],
-        "Read the config file again",
-    ),
+        "Reload configuration (/reload [keep|tree])",
+    )
+    .takes(Optional),
     SlashCommandSpec::local(
         "/copy",
         Display,
         ["📎", "[=]"],
-        "Copy the last answer to the clipboard",
+        "Copy last answer or extract [code|cmd|link] blocks",
+    )
+    .takes(Optional),
+    SlashCommandSpec::local(
+        "/open",
+        Display,
+        ["🔗", "[O]"],
+        "Open interactive link browser for transcript URLs (Alt+O)",
+    ),
+    SlashCommandSpec::local(
+        "/setup",
+        System,
+        ["✨", "[W]"],
+        "Launch 6-scene interactive first-run setup wizard",
     ),
     SlashCommandSpec::local(
         "/clear",

@@ -7,7 +7,7 @@ use thiserror::Error;
 
 use super::{OmsTheme, RgbColor, SoupLogoPalette, SymbolPreset, xterm_256_to_rgb};
 
-/// Errors returned when parsing a custom `oh-my-soup` theme JSON document.
+/// Errors returned when loading or parsing a custom `oh-my-soup` theme JSON document.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum ThemeError {
     #[error("invalid theme JSON: {0}")]
@@ -16,6 +16,14 @@ pub enum ThemeError {
     MissingField(String),
     #[error("invalid color token `{key}` value `{value}`")]
     InvalidColor { key: String, value: String },
+    #[error("theme `{0}` not found")]
+    NotFound(String),
+    #[error("invalid theme name `{0}`")]
+    InvalidName(String),
+    #[error("theme file exceeds {max_bytes} byte limit")]
+    FileTooLarge { max_bytes: usize },
+    #[error("theme I/O error: {0}")]
+    Io(String),
 }
 
 impl OmsTheme {
@@ -23,6 +31,11 @@ impl OmsTheme {
     pub fn from_json_str(raw: &str) -> Result<Self, ThemeError> {
         let root: Value =
             serde_json::from_str(raw).map_err(|error| ThemeError::Json(error.to_string()))?;
+        Self::from_json_value(&root)
+    }
+
+    /// Parse an upstream `oh-my-soup` theme from a deserialized JSON [`Value`].
+    pub fn from_json_value(root: &Value) -> Result<Self, ThemeError> {
         let obj = root
             .as_object()
             .ok_or_else(|| ThemeError::Json("root value must be a JSON object".to_owned()))?;
@@ -33,18 +46,7 @@ impl OmsTheme {
             .ok_or_else(|| ThemeError::MissingField("name".to_owned()))?
             .to_owned();
 
-        let mut vars: BTreeMap<String, RgbColor> = BTreeMap::new();
-        if let Some(vars_obj) = obj.get("vars").and_then(Value::as_object) {
-            for (key, value) in vars_obj {
-                let rgb = resolve_raw_color(
-                    key,
-                    value,
-                    &BTreeMap::new(),
-                    RgbColor::new(0xd4, 0xd4, 0xd4),
-                )?;
-                vars.insert(key.clone(), rgb);
-            }
-        }
+        let vars = resolve_vars_map(obj.get("vars").and_then(Value::as_object))?;
 
         let base = Self::dark();
         let term_obj = obj.get("terminal").and_then(Value::as_object);
@@ -169,6 +171,68 @@ impl OmsTheme {
             },
         })
     }
+}
+
+fn resolve_vars_map(
+    vars_obj: Option<&serde_json::Map<String, Value>>,
+) -> Result<BTreeMap<String, RgbColor>, ThemeError> {
+    let Some(raw_vars) = vars_obj else {
+        return Ok(BTreeMap::new());
+    };
+    let mut resolved = BTreeMap::new();
+    let fallback = RgbColor::new(0xd4, 0xd4, 0xd4);
+    for key in raw_vars.keys() {
+        let mut visiting = Vec::new();
+        let rgb = resolve_var_recursive(key, raw_vars, &mut resolved, &mut visiting, fallback)?;
+        resolved.insert(key.clone(), rgb);
+    }
+    Ok(resolved)
+}
+
+fn resolve_var_recursive(
+    key: &str,
+    raw_vars: &serde_json::Map<String, Value>,
+    resolved: &mut BTreeMap<String, RgbColor>,
+    visiting: &mut Vec<String>,
+    fallback: RgbColor,
+) -> Result<RgbColor, ThemeError> {
+    if let Some(&cached) = resolved.get(key) {
+        return Ok(cached);
+    }
+    if visiting.iter().any(|seen| seen == key) {
+        return Err(ThemeError::InvalidColor {
+            key: key.to_owned(),
+            value: "circular var reference".to_owned(),
+        });
+    }
+    let Some(val) = raw_vars.get(key) else {
+        return Err(ThemeError::InvalidColor {
+            key: key.to_owned(),
+            value: "missing var reference".to_owned(),
+        });
+    };
+    visiting.push(key.to_owned());
+    let result = match val {
+        Value::String(text) => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                Ok(fallback)
+            } else if raw_vars.contains_key(trimmed) {
+                resolve_var_recursive(trimmed, raw_vars, resolved, visiting, fallback)
+            } else {
+                RgbColor::from_hex(trimmed).ok_or_else(|| ThemeError::InvalidColor {
+                    key: key.to_owned(),
+                    value: text.clone(),
+                })
+            }
+        }
+        other => resolve_raw_color(key, other, resolved, fallback),
+    };
+    let _ = visiting.pop();
+    if let Ok(rgb) = result {
+        resolved.insert(key.to_owned(), rgb);
+    }
+    result
 }
 
 fn resolve_raw_color(

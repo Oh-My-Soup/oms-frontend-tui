@@ -876,6 +876,32 @@ impl ComposerEditor {
         }
     }
 
+    /// Directly position the caret at `byte_pos`, snapped to a valid grapheme/atom boundary.
+    pub(crate) fn set_cursor_byte(&mut self, byte_pos: usize) {
+        let prev = self.cursor_byte();
+        let snapped = self.clamped_grapheme_boundary(byte_pos);
+        self.cursor_byte = self.doc.clamp_cursor(snapped, prev);
+        self.preferred_col = None;
+        self.kill_ring.break_chain();
+        self.pending_char_jump = None;
+    }
+
+    /// Delete `[start..end]` and return the removed text, recording an undo snapshot.
+    pub(crate) fn delete_byte_range(&mut self, start: usize, end: usize) -> String {
+        let len = self.doc.text().len();
+        let clamped_start = self.clamped_grapheme_boundary(start.min(len));
+        let clamped_end = self.clamped_grapheme_boundary(end.min(len));
+        if clamped_start >= clamped_end {
+            return String::new();
+        }
+        self.record_undo();
+        let (snapped_start, _, removed) =
+            self.doc.replace_plain_range(clamped_start, clamped_end, "");
+        self.cursor_byte = self.clamped_grapheme_boundary(snapped_start);
+        self.after_mutation(true);
+        removed
+    }
+
     fn push_history_entry(&mut self, entry: String) {
         if self.history.len() >= MAX_HISTORY_ENTRIES {
             self.history.remove(0);

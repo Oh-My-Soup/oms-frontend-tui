@@ -2,10 +2,12 @@
 
 use super::{NoticeLevel, TranscriptEntry, TuiAppState};
 use crate::{
+    actions::ReloadMode,
     composer::ComposerShapeId,
+    overlay::CopyExtractKind,
     settings::SettingKey,
-    slash::{HOTKEYS_TEXT, find_slash_command, help_text},
-    theme::{BUILTIN_THEMES, ThinkingEffort},
+    slash::{find_slash_command, help_text},
+    theme::{BUILTIN_THEME_NAMES, ThinkingEffort},
     tsp::sanitize_terminal_text,
 };
 
@@ -50,17 +52,44 @@ impl TuiAppState {
             "/theme" => return self.change_theme(arg),
             "/shape" => return self.change_shape(arg),
             "/copy" => {
-                if let Some(text) = self.last_answer() {
-                    return SlashCommandEffect::Copy(text.to_owned());
+                if arg.is_empty() {
+                    if let Some(text) = self.last_answer() {
+                        return SlashCommandEffect::Copy(text.to_owned());
+                    }
+                    self.push_notice(NoticeLevel::Info, "COPY", "There is no answer to copy yet.");
+                } else if let Some(kind) = CopyExtractKind::parse(arg) {
+                    self.open_copy_extractor(kind);
+                } else {
+                    self.push_notice(
+                        NoticeLevel::Warning,
+                        "COPY",
+                        format!(
+                            "Unknown `/copy` mode `{arg}`. Use `code`, `cmd`, `link`, or `all`."
+                        ),
+                    );
                 }
-                self.push_notice(NoticeLevel::Info, "COPY", "There is no answer to copy yet.");
             }
+            "/open" => self.open_link_browser(),
+            "/setup" => self.open_setup_wizard(),
             "/help" => self.push_notice(NoticeLevel::Info, "HELP", help_text()),
-            "/hotkeys" => self.push_notice(NoticeLevel::Info, "HOTKEYS", HOTKEYS_TEXT),
+            "/hotkeys" => self.open_hotkeys_overlay(),
             "/settings" => return self.settings_command(arg),
             // From here on: reached only without a live runtime worker, which executes these
             // commands itself.
             "/effort" if arg.is_empty() => self.open_thinking_selector(),
+            "/context" => self.open_context_overlay(),
+            "/branch" if arg.eq_ignore_ascii_case("graph") => self.open_branch_graph(),
+            "/reload" => match ReloadMode::parse(arg) {
+                Ok(mode) => self.push_notice(
+                    NoticeLevel::Warning,
+                    "RELOAD",
+                    format!(
+                        "`/reload {}` needs a connected runtime. Nothing was done.",
+                        mode.as_str()
+                    ),
+                ),
+                Err(problem) => self.push_notice(NoticeLevel::Warning, "RELOAD", problem),
+            },
             "/model" => {
                 if arg.is_empty() {
                     self.chrome.thinking_effort = self.chrome.thinking_effort.cycle_next();
@@ -97,15 +126,15 @@ impl TuiAppState {
     /// Set the theme, or go to the next one without an argument.
     fn change_theme(&mut self, arg: &str) -> SlashCommandEffect {
         let name = if arg.is_empty() {
-            let current = BUILTIN_THEMES
+            let current = BUILTIN_THEME_NAMES
                 .iter()
-                .position(|(name, _)| name.eq_ignore_ascii_case(&self.chrome.theme_name))
+                .position(|name| name.eq_ignore_ascii_case(&self.chrome.theme_name))
                 .unwrap_or(0);
             #[expect(
                 clippy::indexing_slicing,
                 reason = "the index is reduced modulo the non-empty array length"
             )]
-            let (next, _) = BUILTIN_THEMES[(current + 1) % BUILTIN_THEMES.len()];
+            let next = BUILTIN_THEME_NAMES[(current + 1) % BUILTIN_THEME_NAMES.len()];
             next
         } else {
             arg
@@ -120,8 +149,8 @@ impl TuiAppState {
             NoticeLevel::Warning,
             "THEME",
             format!(
-                "Unknown theme `{arg}`. Built-ins: {}",
-                BUILTIN_THEMES.map(|(name, _)| name).join(", ")
+                "Unknown theme `{arg}`. {} built-ins available (e.g. dark, light, alabaster, amethyst, dark-catppuccin, dark-tokyo-night, dark-gruvbox, dark-dracula, dark-nord).",
+                BUILTIN_THEME_NAMES.len()
             ),
         );
         SlashCommandEffect::Handled

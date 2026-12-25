@@ -13,6 +13,11 @@ use super::{
         render_thinking_selector, render_transcript_search, render_tree_overlay,
     },
     pty_console::{render_pty_console, render_secret_paste_prompt},
+    rich_overlays::{
+        render_branch_graph_overlay, render_btw_panel_overlay, render_context_overlay,
+        render_copy_extractor_overlay, render_hotkeys_overlay, render_link_browser_overlay,
+        render_setup_wizard_overlay,
+    },
     session_picker::render_session_picker,
     settings_panel::render_settings_panel,
 };
@@ -56,6 +61,17 @@ pub(super) fn render_panel(
         Some(Overlay::PtyConsole(pty)) => return render_pty_console(theme, pty, width, max_height),
         Some(Overlay::SecretPaste(prompt)) => {
             return render_secret_paste_prompt(theme, prompt, width, max_height);
+        }
+        Some(Overlay::Hotkeys(hotkeys)) => render_hotkeys_overlay(theme, hotkeys),
+        Some(Overlay::Context(ctx)) => render_context_overlay(theme, ctx, width),
+        Some(Overlay::BranchGraph(graph)) => render_branch_graph_overlay(theme, state, graph),
+        Some(Overlay::Btw(btw)) => {
+            return render_btw_panel_overlay(theme, btw, state.chrome.now_ms, width, max_height);
+        }
+        Some(Overlay::CopyExtractor(extractor)) => render_copy_extractor_overlay(theme, extractor),
+        Some(Overlay::LinkBrowser(browser)) => render_link_browser_overlay(theme, browser),
+        Some(Overlay::SetupWizard(wizard)) => {
+            return render_setup_wizard_overlay(theme, wizard, width, max_height);
         }
         None => {
             return PanelRows {
