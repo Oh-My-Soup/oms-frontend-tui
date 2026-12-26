@@ -8,6 +8,8 @@ mod settings_command;
 mod slash_execution;
 mod tool_output;
 mod tsp_projection;
+mod types;
+mod workbench;
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -17,275 +19,36 @@ use std::{
     },
 };
 
-use oms_contracts::{
-    ApprovalRequest, BranchId, EffectLifecycleState, HostUiRequest, LeaseEpoch, LogicalCallId,
-    ProviderFinishReason, RunId, SessionId, TurnId,
-};
+use oms_contracts::{ApprovalRequest, LogicalCallId, RunId, TurnId};
 use ratatui::text::Line;
 
 pub use self::{
-    hydration::history_tail, slash_execution::SlashCommandEffect,
+    hydration::history_tail,
+    slash_execution::SlashCommandEffect,
     tool_output::format_structured_details,
+    types::{
+        ApprovalModalSelection, ApprovalModalState, DockStatus, NoticeLevel, ThinkingTrace,
+        ToolExecutionView, TranscriptEntry, TuiLayoutMode, UiChromeConfig,
+    },
 };
 use crate::{
     actions::ToolOutputVisibility,
     autocomplete::{ActiveCompletionPopup, AutocompleteCatalog, resolve_completion_popup},
-    composer::{ComposerEditor, ComposerShapeId},
+    composer::{ComposerEditor, VimComposerState},
+    dock_hud::DockHud,
+    keybindings::KeybindingMap,
     overlay::{
-        HostUiDialogState, ModelPickerEntry, Overlay, PendingChanges, RewindEntry, TreeNodeEntry,
+        BranchGraphNode, ContextBreakdownCategory, HostUiDialogState, ModelPickerEntry, Overlay,
+        PendingChanges, RewindEntry, SubagentTreeNode, TreeNodeEntry,
     },
-    settings::{ApprovalIndicator, SettingsSnapshot},
+    settings::SettingsSnapshot,
     slash::{FrecencyTracker, SlashBadgeContext},
-    theme::{OmsTheme, SymbolPreset, ThinkingEffort},
-    tsp::sanitize_terminal_text,
+    status_presets::{StatusSegmentMetadata, StatusSegmentRegistry},
+    steering::SteeringQueue,
+    terminal_caps::TerminalCapabilities,
+    tool_presenters::ToolPresenterRegistry,
+    tsp::{sanitize_single_line, sanitize_terminal_text},
 };
-
-/// What an inline notice in the transcript tells.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum NoticeLevel {
-    /// The answer to a command. Nothing is wrong.
-    Info,
-    /// Something that the user asked for was done.
-    Success,
-    /// Something needs attention, such as an unknown argument or a feature that is not available.
-    Warning,
-    /// Something failed.
-    Error,
-}
-
-/// Structured view of a single tool invocation rendered in the transcript.
-///
-/// Tools NEVER emit raw ANSI; all text and `details_json` entries are sanitized
-/// and formatted cleanly by the frontend.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ToolExecutionView {
-    pub logical_call_id: LogicalCallId,
-    pub tool_name: String,
-    pub state: EffectLifecycleState,
-    pub progress_messages: Vec<String>,
-    pub bytes_processed: Option<u64>,
-    pub total_bytes: Option<u64>,
-    pub output_text: Vec<String>,
-    pub details_lines: Vec<String>,
-    pub artifacts: Vec<String>,
-    pub is_error: bool,
-    pub terminal_summary: Option<String>,
-}
-
-impl ToolExecutionView {
-    /// Whether the call has no outcome yet. It may still wait for approval.
-    pub(crate) const fn is_pending(&self) -> bool {
-        match self.state {
-            EffectLifecycleState::Proposed
-            | EffectLifecycleState::Prepared
-            | EffectLifecycleState::Authorized
-            | EffectLifecycleState::DispatchCommitted
-            | EffectLifecycleState::Dispatched => true,
-            EffectLifecycleState::Completed
-            | EffectLifecycleState::Recorded
-            | EffectLifecycleState::Failed
-            | EffectLifecycleState::Denied
-            | EffectLifecycleState::Cancelled
-            | EffectLifecycleState::OutcomeUnknown => false,
-        }
-    }
-}
-
-/// A single entry in the TUI transcript (`Main` surface region).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum TranscriptEntry {
-    User {
-        text: String,
-    },
-    Assistant {
-        turn_id: TurnId,
-        text: String,
-        completed: bool,
-        finish_reason: Option<ProviderFinishReason>,
-    },
-    Tool(ToolExecutionView),
-    Notice {
-        level: NoticeLevel,
-        code: String,
-        message: String,
-    },
-}
-
-/// Dock status bar state (`Dock` surface region).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DockStatus {
-    pub session_id: Option<SessionId>,
-    pub branch_id: Option<BranchId>,
-    pub lease_epoch: Option<LeaseEpoch>,
-    pub active_run_id: Option<RunId>,
-    pub active_turn_id: Option<TurnId>,
-    pub status_label: String,
-    pub pending_host_ui: Option<HostUiRequest>,
-    pub tsp_credits_available: usize,
-}
-
-impl Default for DockStatus {
-    fn default() -> Self {
-        Self {
-            session_id: None,
-            branch_id: None,
-            lease_epoch: None,
-            active_run_id: None,
-            active_turn_id: None,
-            status_label: "Idle".to_owned(),
-            pending_host_ui: None,
-            tsp_credits_available: crate::tsp::TSP_DEFAULT_CREDITS,
-        }
-    }
-}
-
-/// Highlighted option inside the display-only approval modal (`Layer` / `Dock` surface region).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ApprovalModalSelection {
-    ApproveOnce,
-    ApproveForScope,
-    Deny,
-}
-
-impl ApprovalModalSelection {
-    /// Move cursor up across `[ApproveOnce, ApproveForScope, Deny]`.
-    pub const fn prev(self) -> Self {
-        match self {
-            Self::ApproveOnce => Self::Deny,
-            Self::ApproveForScope => Self::ApproveOnce,
-            Self::Deny => Self::ApproveForScope,
-        }
-    }
-
-    /// Move cursor down across `[ApproveOnce, ApproveForScope, Deny]`.
-    pub const fn next(self) -> Self {
-        match self {
-            Self::ApproveOnce => Self::ApproveForScope,
-            Self::ApproveForScope => Self::Deny,
-            Self::Deny => Self::ApproveOnce,
-        }
-    }
-}
-
-/// Display-only approval modal state rendered in the `Layer` / `Dock` overlay.
-///
-/// **Security Note (`R16`)**: Mutating this display state NEVER resolves or authorizes a
-/// [`oms_contracts::ApprovalDecision`]; actual approvals travel exclusively through
-/// [`crate::approval::TrustedTuiApprovalChannel`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ApprovalModalState {
-    pub request: ApprovalRequest,
-    pub selected: ApprovalModalSelection,
-    /// Rows of the request text scrolled off above the visible part.
-    pub scroll: usize,
-}
-
-/// Thinking trace associated with an assistant turn (`thinking_text` + streamed token count).
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct ThinkingTrace {
-    pub thinking_text: String,
-    pub tokens: u64,
-}
-
-/// Rendering layout profile selector.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum TuiLayoutMode {
-    /// Automatically preserves Phase 2 contract framing for untouched `TuiAppState::new()` callers,
-    /// while activating 1:1 `oh-my-soup` `AppFrame` chrome whenever `chrome`, `composer`,
-    /// `thinking_traces`, or `scroll_offset` is configured.
-    #[default]
-    Auto,
-    /// Always render the 1:1 `oh-my-soup` graphical `AppFrame` (Welcome Card, Powerline Status Bar,
-    /// 8 Composer Shapes, `#221d1a` User Bubbles, Assistant Thinking/Markdown, Rounded Tool Cards,
-    /// Shimmering `Working…` Dock Row, and Rounded Dock `ApprovalDialog`).
-    OhMySoup,
-    /// Force Phase 2 diagnostic boxed region view.
-    Phase2Contract,
-}
-
-/// Visual chrome configuration matching `oh-my-soup` v18.20.11 1:1.
-#[derive(Debug, Clone, PartialEq)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "independent display flags exposed as public fields"
-)]
-pub struct UiChromeConfig {
-    pub version: String,
-    pub model_label: String,
-    pub thinking_effort: ThinkingEffort,
-    pub cwd_display: String,
-    pub home_dir: Option<String>,
-    pub git_branch: Option<String>,
-    pub git_dirty: bool,
-    pub context_used_tokens: u64,
-    pub context_window_tokens: u64,
-    pub composer_shape: ComposerShapeId,
-    pub theme_name: String,
-    pub custom_theme: Option<OmsTheme>,
-    pub symbol_preset: SymbolPreset,
-    /// How permission requests are answered. The status bar shows it unless it is the default.
-    pub approval: ApprovalIndicator,
-    pub show_welcome: bool,
-    pub expanded: bool,
-    pub show_thinking: bool,
-    /// Tool card body visibility mode cycled via `Ctrl+Shift+O`.
-    pub tool_visibility: ToolOutputVisibility,
-    /// Show inline numbered link hints (`[1]`, `[2]`, …) toggled via `Alt+O`.
-    pub show_link_hints: bool,
-    pub tok_per_sec: Option<f64>,
-    pub turn_started_at_ms: Option<u64>,
-    pub intro_started_at_ms: Option<u64>,
-    pub now_ms: u64,
-    pub tip_index: usize,
-    pub custom_tip: Option<String>,
-}
-
-impl Default for UiChromeConfig {
-    fn default() -> Self {
-        Self {
-            version: "0.2.0".to_owned(),
-            model_label: "Qwen3-32B FP8 (local-vllm)".to_owned(),
-            thinking_effort: ThinkingEffort::High,
-            cwd_display: "~".to_owned(),
-            home_dir: None,
-            git_branch: None,
-            git_dirty: false,
-            context_used_tokens: 0,
-            context_window_tokens: 131_072,
-            composer_shape: ComposerShapeId::Box,
-            theme_name: "dark".to_owned(),
-            custom_theme: None,
-            symbol_preset: SymbolPreset::Unicode,
-            approval: ApprovalIndicator::Default,
-            show_welcome: true,
-            expanded: false,
-            show_thinking: false,
-            tool_visibility: ToolOutputVisibility::Collapsed,
-            show_link_hints: false,
-            tok_per_sec: None,
-            turn_started_at_ms: None,
-            intro_started_at_ms: None,
-            now_ms: 3_000,
-            tip_index: 5,
-            custom_tip: None,
-        }
-    }
-}
-
-impl UiChromeConfig {
-    /// Resolve the active [`OmsTheme`] including any custom JSON theme and symbol preset override.
-    pub fn resolved_theme(&self) -> OmsTheme {
-        if let Some(custom) = &self.custom_theme {
-            if self.symbol_preset == SymbolPreset::Unicode {
-                custom.clone()
-            } else {
-                custom.clone().with_symbol_preset(self.symbol_preset)
-            }
-        } else {
-            OmsTheme::by_name_or_dark(&self.theme_name).with_symbol_preset(self.symbol_preset)
-        }
-    }
-}
 
 /// Interior-mutable record of the most recent transcript layout computed by the renderer.
 #[derive(Debug)]
@@ -392,6 +155,10 @@ pub(crate) struct CachedTranscriptEntry {
 
 /// The rendered rows of every [`TranscriptEntry`] that does not change with the time.
 #[derive(Debug, Default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "mirrors independent boolean render toggle flags for cache invalidation"
+)]
 pub(crate) struct TranscriptRenderCacheInner {
     pub width: usize,
     pub theme_fingerprint: u64,
@@ -399,6 +166,7 @@ pub(crate) struct TranscriptRenderCacheInner {
     pub show_thinking: bool,
     pub tool_visibility: ToolOutputVisibility,
     pub show_link_hints: bool,
+    pub collapse_read_groups: bool,
     pub entries: HashMap<usize, CachedTranscriptEntry>,
     pub hits: u64,
     pub misses: u64,
@@ -437,6 +205,28 @@ pub struct TuiAppState {
     pub tree_nodes: Vec<TreeNodeEntry>,
     /// Host-provided rewind checkpoints backing `/rewind` and `Esc Esc`.
     pub rewind_points: Vec<RewindEntry>,
+    /// User-editable `keybindings.yml` binding map with conflict detection.
+    pub keybindings: KeybindingMap,
+    /// Modal Vim composer state machine (`Normal`/`Insert`/`Visual`/`CommandLine`).
+    pub vim: VimComposerState,
+    /// Mid-turn immediate steering (`Ctrl+Enter`) & follow-up (`Ctrl+Q`) queue.
+    pub steering_queue: SteeringQueue,
+    /// Composable multi-slot Dock HUD (`TodoHud`, `SubagentHud`, `JobLines`, `TangentsHud`, custom).
+    pub dock_hud: DockHud,
+    /// Customizable status bar segment registry backing [`crate::StatusBarPreset`].
+    pub status_segments: StatusSegmentRegistry,
+    /// Live telemetry metadata rendered by status bar segments (cost, tier, daemon/mesh, etc.).
+    pub status_metadata: StatusSegmentMetadata,
+    /// Per-tool transcript presenter registry (40 built-in presenters).
+    pub tool_presenters: ToolPresenterRegistry,
+    /// Detected terminal emulator capabilities (color depth, notify protocol, mux, etc.).
+    pub terminal_caps: TerminalCapabilities,
+    /// Host-provided session branches backing the visual branch graph picker (`Alt+B`).
+    pub branch_graph_nodes: Vec<BranchGraphNode>,
+    /// Host-provided subagent tree nodes backing `/context`.
+    pub subagent_tree_nodes: Vec<SubagentTreeNode>,
+    /// Host-provided token breakdown categories backing `/context`.
+    pub context_categories: Vec<ContextBreakdownCategory>,
     /// R16-isolated interactive state for `dock.pending_host_ui`.
     pub host_ui_dialog: HostUiDialogState,
     /// Workspace file paths available for dynamic path completions (e.g. `/export <path>`).
@@ -487,9 +277,17 @@ impl TuiAppState {
     }
 
     /// Construct a TUI application state with custom `oh-my-soup` [`UiChromeConfig`].
-    pub fn with_chrome(chrome: UiChromeConfig) -> Self {
+    pub fn with_chrome(mut chrome: UiChromeConfig) -> Self {
+        if chrome.auto_theme.is_some() && chrome.custom_theme.is_none() {
+            chrome.resolve_auto_theme(crate::theme::terminal_is_light_from_env());
+        }
+        let mut vim = VimComposerState::new(false);
+        if chrome.vim_mode {
+            vim.set_enabled(true);
+        }
         Self {
             chrome,
+            vim,
             layout_mode: TuiLayoutMode::OhMySoup,
             ..Self::default()
         }
@@ -640,9 +438,9 @@ impl TuiAppState {
             };
         SlashBadgeContext {
             context_percent,
-            model_label: self.chrome.model_label.clone(),
+            model_label: sanitize_single_line(&self.chrome.model_label),
             thinking_effort: self.chrome.thinking_effort,
-            theme_name: self.chrome.theme_name.clone(),
+            theme_name: sanitize_single_line(&self.chrome.theme_name),
             composer_shape: self.chrome.composer_shape,
             expanded: self.chrome.expanded,
             available_models: self.available_model_names.clone(),
@@ -651,8 +449,14 @@ impl TuiAppState {
     }
 
     /// Resolve the live unified completion popup (`/`, `#`, `:emoji:`), if open.
+    ///
+    /// Suppressed while Vim mode is active outside `VimMode::Insert` so modal navigation,
+    /// edits (`x`, `dd`, `u`), and `:` command-line commands are never hijacked by completion.
     pub fn active_completion_popup(&self) -> Option<ActiveCompletionPopup> {
         if self.composer.is_popup_dismissed() {
+            return None;
+        }
+        if self.vim.is_enabled() && self.vim.mode() != crate::composer::VimMode::Insert {
             return None;
         }
         let badge_ctx = self.slash_badge_context();
@@ -667,17 +471,26 @@ impl TuiAppState {
 
     /// Populate dynamic workspace paths for `/export` completions.
     pub fn set_workspace_paths(&mut self, paths: Vec<String>) {
-        self.workspace_paths = paths;
+        self.workspace_paths = paths
+            .into_iter()
+            .map(|path| sanitize_single_line(&path))
+            .collect();
     }
 
     /// Populate dynamic model names for `/model <query>` completions.
     pub fn set_available_model_names(&mut self, models: Vec<String>) {
-        self.available_model_names = models;
+        self.available_model_names = models
+            .into_iter()
+            .map(|model| sanitize_single_line(&model))
+            .collect();
     }
 
     /// Populate rich model catalog entries backing both `/model <query>` and the Model Hub.
     pub fn set_available_models(&mut self, entries: Vec<ModelPickerEntry>) {
-        self.available_model_names = entries.iter().map(|entry| entry.model_id.clone()).collect();
+        self.available_model_names = entries
+            .iter()
+            .map(|entry| sanitize_single_line(&entry.model_id))
+            .collect();
         self.available_models.clone_from(&entries);
         if let Some(Overlay::ModelPicker(picker)) = &mut self.overlay {
             picker.set_entries(entries);

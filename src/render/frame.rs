@@ -1,10 +1,17 @@
 //! Layout and painting of a whole frame.
 
-use ratatui::{Frame, buffer::Buffer, layout::Rect, style::Style, text::Line};
+use ratatui::{
+    Frame,
+    buffer::Buffer,
+    layout::Rect,
+    style::{Modifier, Style},
+    text::Line,
+};
 
 use super::{
     approval_dialog::render_dock_approval_dialog,
     contract_view::render_phase2_contract_frame,
+    dock_hud::render_dock_hud,
     host_ui_dialog::render_host_ui_dialog,
     markdown_inline::RenderedHyperlink,
     panel::{PanelRows, render_panel},
@@ -14,7 +21,8 @@ use super::{
 use crate::{
     app::TuiAppState,
     composer::{
-        RenderedComposer, composer_border_color, render_completion_popup, render_composer_in_height,
+        RenderedComposer, composer_border_color, render_completion_popup,
+        render_composer_in_height_with_status,
     },
     status_bar::StatusBarInput,
     text_layout::display_width,
@@ -306,14 +314,18 @@ fn lay_out_dock_first(
     min_dock_rows: usize,
     draw_dock: impl FnOnce(usize) -> PanelRows,
 ) -> BottomRows {
+    let live_meta = state.live_status_metadata();
     let draw_composer = |budget: usize| {
-        render_composer_in_height(
+        render_composer_in_height_with_status(
             theme,
             state.chrome.composer_shape,
             &state.composer,
             status_input,
             width,
             Some(budget),
+            state.chrome.status_bar_preset,
+            &state.status_segments,
+            &live_meta,
         )
     };
     let wanted_by_composer = draw_composer(IDLE_COMPOSER_ROWS).lines.len();
@@ -352,12 +364,21 @@ fn lay_out_composer_first(
     };
     let popup_h = popup.len().min(height);
 
-    // 2. Dock (Working shimmer row or hidden HostUi indicator)
-    let mut dock = if turn_running {
-        render_dock_working_row(theme, state, width)
-    } else {
-        Vec::new()
-    };
+    // 2. Dock (Composable DockHud + Steering Queue, Working shimmer row, Vim `:` command line,
+    //    or hidden HostUi indicator)
+    let mut dock = render_dock_hud(theme, state, width);
+    if turn_running {
+        dock.extend(render_dock_working_row(theme, state, width));
+    }
+    if let Some(cmd_line) = state.vim.command_line() {
+        dock.push(Line::from(ratatui::text::Span::styled(
+            format!(":{cmd_line}"),
+            Style::default()
+                .fg(theme.accent.to_ratatui())
+                .bg(theme.terminal_bg.to_ratatui())
+                .add_modifier(Modifier::BOLD),
+        )));
+    }
     if let Some(host_req) = state.dock.pending_host_ui.as_ref() {
         if state.host_ui_dialog.is_hidden() {
             dock.extend(render_host_ui_dialog(theme, state, host_req, width, 1));
@@ -371,13 +392,17 @@ fn lay_out_composer_first(
 
     // 3. Composer with caret-tracking viewport
     let composer_budget = height.saturating_sub(popup_h + dock_reserve);
-    let composer = render_composer_in_height(
+    let live_meta = state.live_status_metadata();
+    let composer = render_composer_in_height_with_status(
         theme,
         state.chrome.composer_shape,
         &state.composer,
         status_input,
         width,
         Some(composer_budget),
+        state.chrome.status_bar_preset,
+        &state.status_segments,
+        &live_meta,
     );
     let composer_height = composer.lines.len().min(composer_budget);
     let dock_budget = height.saturating_sub(popup_h + composer_height);

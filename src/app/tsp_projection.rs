@@ -6,7 +6,9 @@ use serde_json::{Value, json};
 use super::{TranscriptEntry, TuiAppState};
 use crate::{
     overlay::Overlay,
-    tsp::{SurfaceRegion, TspFrame, TspVerb, sanitize_approval_text},
+    tsp::{
+        SurfaceRegion, TspFrame, TspVerb, sanitize_approval_single_line, sanitize_approval_text,
+    },
 };
 
 impl TuiAppState {
@@ -86,10 +88,10 @@ impl TuiAppState {
                 json!({
                     "surface_id": surface_id,
                     "modal": "trusted_approval",
-                    "approval_id": modal.request.approval_id,
+                    "approval_id": sanitize_approval_single_line(&modal.request.approval_id),
                     "severity": modal.request.severity,
                     "summary": sanitize_approval_text(&modal.request.summary),
-                    "tool_id": modal.request.binding.tool_id,
+                    "tool_id": sanitize_approval_single_line(&modal.request.binding.tool_id),
                     "lease_epoch": modal.request.binding.lease_epoch.as_u64(),
                 }),
             ));
@@ -212,6 +214,58 @@ impl TuiAppState {
                 "detected_kinds": prompt.pending().detected_kinds(),
                 "byte_len": prompt.pending().byte_len(),
                 "selected": prompt.selected_index(),
+            }),
+            Overlay::Hotkeys(hotkeys) => json!({
+                "surface_id": surface_id,
+                "modal": "hotkeys",
+                "filter": hotkeys.filter().text(),
+                "selected": hotkeys.selected_index(),
+                "conflicts": hotkeys.conflicts().len(),
+            }),
+            Overlay::Context(ctx) => json!({
+                "surface_id": surface_id,
+                "modal": "context",
+                "tab": ctx.active_tab().label(),
+                "used_tokens": ctx.used_tokens(),
+                "window_tokens": ctx.window_tokens(),
+                "occupancy_percent": ctx.occupancy_percent(),
+            }),
+            Overlay::BranchGraph(graph) => json!({
+                "surface_id": surface_id,
+                "modal": "branch_graph",
+                "filter": graph.filter().text(),
+                "selected": graph.selected_index(),
+                "count": graph.visible().len(),
+            }),
+            Overlay::Btw(btw) => json!({
+                "surface_id": surface_id,
+                "modal": "btw",
+                "question": btw.question(),
+                "status": format!("{:?}", btw.status()),
+                "copied": btw.is_copied(),
+                "injected": btw.is_injected(),
+            }),
+            Overlay::CopyExtractor(extractor) => json!({
+                "surface_id": surface_id,
+                "modal": "copy_extractor",
+                "kind": extractor.kind_filter().label(),
+                "filter": extractor.filter().text(),
+                "selected": extractor.selected_index(),
+                "count": extractor.visible().len(),
+            }),
+            Overlay::LinkBrowser(browser) => json!({
+                "surface_id": surface_id,
+                "modal": "link_browser",
+                "filter": browser.filter().text(),
+                "selected": browser.selected_index(),
+                "count": browser.visible().len(),
+            }),
+            Overlay::SetupWizard(wizard) => json!({
+                "surface_id": surface_id,
+                "modal": "setup_wizard",
+                "scene": wizard.scene().step_label(),
+                "scene_index": wizard.scene_index(),
+                "total_scenes": wizard.total_scenes(),
             }),
         }
     }

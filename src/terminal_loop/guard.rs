@@ -11,14 +11,17 @@ use crossterm::{
     execute,
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
+use ratatui::{Terminal, TerminalOptions, Viewport};
 
 use super::panic_report;
+use crate::terminal_caps::ViewportMode;
 
-/// RAII terminal mode guard entering raw mode, alternate screen, bracketed paste,
-/// and best-effort Kitty keyboard enhancement on creation, and unconditionally restoring
-/// everything on `restore()` or `Drop` (including panics).
+/// RAII terminal mode guard entering raw mode, optional alternate screen (`Fullscreen` vs `Inline`),
+/// bracketed paste, and best-effort Kitty keyboard enhancement on creation, and unconditionally
+/// restoring everything on `restore()` or `Drop` (including panics).
 pub struct TerminalGuard {
     active: bool,
+    viewport_mode: ViewportMode,
     keyboard_enhanced: bool,
 }
 
@@ -27,20 +30,31 @@ impl TerminalGuard {
     /// and ask for unambiguous keys and marked repeats when the terminal advertises keyboard
     /// enhancement. `Enter`, `Tab` and `Backspace` stay as they were in that protocol, so their
     /// repeats look like new presses.
+    pub fn enter() -> io::Result<Self> {
+        Self::enter_with_mode(ViewportMode::Fullscreen)
+    }
+
+    /// Enter terminal modes using the selected [`ViewportMode`] (`Fullscreen` uses the alternate
+    /// screen buffer; `Inline` preserves the primary terminal scrollback buffer).
     #[expect(
         clippy::let_underscore_must_use,
         reason = "best-effort cleanup; the original setup error is the one returned"
     )]
-    pub fn enter() -> io::Result<Self> {
+    pub fn enter_with_mode(viewport_mode: ViewportMode) -> io::Result<Self> {
         enable_raw_mode()?;
         let mut stdout = io::stdout();
-        let entered = execute!(stdout, EnterAlternateScreen).and_then(|()| {
+        let entered = if viewport_mode == ViewportMode::Fullscreen {
+            execute!(stdout, EnterAlternateScreen)
+        } else {
+            Ok(())
+        }
+        .and_then(|()| {
             let paste_marks = execute!(stdout, EnableBracketedPaste);
             // An old Windows console has no such mode. Pastes are recognized without it there.
             if cfg!(windows) { Ok(()) } else { paste_marks }
         });
         if let Err(err) = entered {
-            let _ = leave_screen(&mut stdout);
+            let _ = leave_screen(&mut stdout, viewport_mode);
             let _ = disable_raw_mode();
             return Err(err);
         }
@@ -59,8 +73,14 @@ impl TerminalGuard {
         panic_report::hold();
         Ok(Self {
             active: true,
+            viewport_mode,
             keyboard_enhanced,
         })
+    }
+
+    /// Active [`ViewportMode`] (`Fullscreen` vs `Inline`) managed by this guard.
+    pub const fn viewport_mode(&self) -> ViewportMode {
+        self.viewport_mode
     }
 
     /// Explicitly restore terminal state early before `Drop`.
@@ -76,7 +96,7 @@ impl TerminalGuard {
         } else {
             Ok(())
         };
-        let screen_res = leave_screen(&mut stdout);
+        let screen_res = leave_screen(&mut stdout, self.viewport_mode);
         let raw_res = disable_raw_mode();
         panic_report::print_held();
         kb_res.and(screen_res).and(raw_res)
@@ -96,18 +116,22 @@ impl Drop for TerminalGuard {
                 self.keyboard_enhanced = false;
                 let _ = execute!(stdout, PopKeyboardEnhancementFlags);
             }
-            let _ = leave_screen(&mut stdout);
+            let _ = leave_screen(&mut stdout, self.viewport_mode);
             let _ = disable_raw_mode();
             panic_report::print_held();
         }
     }
 }
 
-/// Undo the screen modes of [`TerminalGuard::enter`]. The first error does not keep the others from
-/// being undone.
-fn leave_screen(stdout: &mut io::Stdout) -> io::Result<()> {
+/// Undo the screen modes of [`TerminalGuard::enter_with_mode`]. The first error does not keep
+/// the others from being undone.
+fn leave_screen(stdout: &mut io::Stdout, viewport_mode: ViewportMode) -> io::Result<()> {
     let paste_res = execute!(stdout, DisableBracketedPaste);
-    let screen_res = execute!(stdout, LeaveAlternateScreen, Show);
+    let screen_res = if viewport_mode == ViewportMode::Fullscreen {
+        execute!(stdout, LeaveAlternateScreen, Show)
+    } else {
+        execute!(stdout, Show)
+    };
     if cfg!(windows) {
         // An old Windows console never had the paste mode.
         return screen_res;
@@ -161,6 +185,42 @@ fn env_supports_kitty_keyboard_enhancement() -> bool {
         }
     }
     false
+}
+
+/// Compute [`TerminalOptions`] for `viewport_mode`, preserving primary terminal scrollback in
+/// [`ViewportMode::Inline`] by selecting a bounded inline viewport height.
+pub(super) fn terminal_options_for_viewport(
+    viewport_mode: ViewportMode,
+    terminal_rows: u16,
+) -> TerminalOptions {
+    match viewport_mode {
+        ViewportMode::Fullscreen => TerminalOptions {
+            viewport: Viewport::Fullscreen,
+        },
+        ViewportMode::Inline => {
+            let max_rows = terminal_rows.max(1);
+            let inline_height = (max_rows / 2).clamp(8, 24).min(max_rows);
+            TerminalOptions {
+                viewport: Viewport::Inline(inline_height),
+            }
+        }
+    }
+}
+
+/// Construct a [`Terminal`] configured for `viewport_mode`. Only [`ViewportMode::Fullscreen`]
+/// clears the full screen buffer on startup; [`ViewportMode::Inline`] preserves existing primary
+/// terminal scrollback history above the inline viewport.
+pub(super) fn create_terminal_for_viewport<B: ratatui::backend::Backend>(
+    backend: B,
+    viewport_mode: ViewportMode,
+    terminal_rows: u16,
+) -> io::Result<Terminal<B>> {
+    let options = terminal_options_for_viewport(viewport_mode, terminal_rows);
+    let mut terminal = Terminal::with_options(backend, options)?;
+    if viewport_mode == ViewportMode::Fullscreen {
+        terminal.clear()?;
+    }
+    Ok(terminal)
 }
 
 #[cfg(test)]

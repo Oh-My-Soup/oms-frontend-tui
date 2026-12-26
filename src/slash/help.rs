@@ -1,4 +1,4 @@
-//! The texts of `/help` and `/hotkeys`.
+//! The text of `/help`.
 
 use std::fmt::Write as _;
 
@@ -65,23 +65,6 @@ fn push_line(text: &mut String, label: &str, content: &str) {
     )]
     let _ = write!(text, "\n{label:<LABEL_COLS$}{content}");
 }
-
-/// All key bindings, one line for each place. The lines fit on a screen with 80 columns.
-pub(crate) const HOTKEYS_TEXT: &str = "\
-Keys, by where they work.
-Send       Enter, Ctrl+M · new line: Ctrl+J, Alt+Enter, Shift+Enter
-Edit       Ctrl+A/E line · Alt+B/F word · Ctrl+W/Alt+D del word · Ctrl+U/K kill
-Ring/Undo  Ctrl+Y yank · Alt+Y yank-pop · Ctrl+- undo · Ctrl+^ redo · Ctrl+] jump
-External   Ctrl+G $EDITOR · Ctrl+Shift+V raw paste · Alt+E expand paste
-History    Up, Down (vertical inside multi-line draft first) · Ctrl+R search
-View       PageUp/Down · Alt+PgUp/Dn fast · Ctrl+O full · Ctrl+Shift+O tools
-Thinking   Shift+Tab/Alt+T effort · Ctrl+T trace · Alt+P/M models · Alt+A hub
-Tools/UI   Alt+/ search · Alt+O link hints · Alt+L redraw · Alt+H hide ask · F5 retry
-Turn       Esc cancel · Esc Esc rewind · Ctrl+C clear/exit · Ctrl+D EOF · Ctrl+Z
-Commands   Up, Down choose · Tab complete · Enter run · Esc close
-Sessions   Up, Down choose · Tab folder/all · Ctrl+S pin · Del delete · Enter resume
-Settings   Up, Down choose · Left, Right, Enter, Space change · Esc close
-Approvals  Y, S allow · N, Esc deny · Up, Down, Enter choose · Page keys";
 
 #[cfg(test)]
 mod tests {

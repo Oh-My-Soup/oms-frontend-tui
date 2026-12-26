@@ -5,7 +5,7 @@ mod fuzzy;
 mod help;
 mod subcommands;
 
-pub(crate) use self::help::{HOTKEYS_TEXT, help_text};
+pub(crate) use self::help::help_text;
 pub use self::{
     catalog::BUILTIN_SLASH_COMMANDS,
     fuzzy::{
@@ -508,7 +508,10 @@ mod tests {
             ("/effort high ", vec!["/effort high save"]),
             ("/effort typo ", vec![]),
             ("/mode p", vec!["/mode plan"]),
-            ("/theme l", vec!["/theme light"]),
+            ("/theme al", vec!["/theme alabaster"]),
+            ("/theme light-cat", vec!["/theme light-catppuccin"]),
+            ("/reload ", vec!["/reload keep", "/reload tree"]),
+            ("/copy c", vec!["/copy code", "/copy cmd"]),
             ("/shape cl", vec!["/shape claude"]),
             ("/branch ", vec!["/branch new"]),
             ("/resume l", vec!["/resume last"]),

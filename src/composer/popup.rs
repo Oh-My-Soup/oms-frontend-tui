@@ -13,6 +13,7 @@ use crate::{
     slash::PopupEntry,
     text_layout::clip_to_cols,
     theme::{OmsTheme, SymbolPreset},
+    tsp::sanitize_single_line,
 };
 
 /// Render the `/` slash-command completion popup (`packages/coding-agent/src/ui/styles/composer/popup.ts`).
@@ -105,7 +106,7 @@ fn render_popup_entries(
         .unwrap_or(1);
     let widest_label = entries
         .iter()
-        .map(|entry| UnicodeWidthStr::width(entry.label.as_str()) + 2)
+        .map(|entry| UnicodeWidthStr::width(sanitize_single_line(&entry.label).as_str()) + 2)
         .max()
         .unwrap_or(16)
         .clamp(16, 26);
@@ -154,8 +155,10 @@ fn render_popup_entries(
         let glyph_w = UnicodeWidthStr::width(glyph);
         let glyph_pad = " ".repeat(widest_glyph.saturating_sub(glyph_w) + 1);
 
+        let clean_label = sanitize_single_line(&entry.label);
+        let clean_desc_raw = sanitize_single_line(&entry.description);
         let prefix_w = cursor_w + widest_glyph + 1;
-        let label_w = UnicodeWidthStr::width(entry.label.as_str());
+        let label_w = UnicodeWidthStr::width(clean_label.as_str());
         let label_spacing = " ".repeat(widest_label.saturating_sub(label_w).max(2));
         let desc_start = prefix_w + label_w + label_spacing.len();
 
@@ -163,7 +166,7 @@ fn render_popup_entries(
             .badge
             .as_deref()
             .filter(|_| row_width >= 48)
-            .map(|raw| clip_to_cols(raw, 22))
+            .map(|raw| clip_to_cols(&sanitize_single_line(raw), 22))
             .filter(|clipped| !clipped.is_empty());
         let badge_reserve = badge_str
             .as_deref()
@@ -171,7 +174,7 @@ fn render_popup_entries(
 
         let desc_room = row_width.saturating_sub(desc_start + badge_reserve + 1);
         let desc = if row_width > 40 && desc_room >= 8 {
-            clip_to_cols(&entry.description, desc_room)
+            clip_to_cols(&clean_desc_raw, desc_room)
         } else {
             String::new()
         };
@@ -183,8 +186,7 @@ fn render_popup_entries(
         if is_sel {
             spans.push(Span::styled(
                 format!(
-                    "{cursor_marker}{glyph}{glyph_pad}{}{label_spacing}{desc}{trailing_pad}",
-                    entry.label
+                    "{cursor_marker}{glyph}{glyph_pad}{clean_label}{label_spacing}{desc}{trailing_pad}"
                 ),
                 accent_style,
             ));
@@ -194,7 +196,7 @@ fn render_popup_entries(
         } else {
             spans.push(Span::styled(blank_marker.clone(), text_style));
             spans.push(Span::styled(format!("{glyph}{glyph_pad}"), muted_style));
-            spans.push(Span::styled(entry.label.clone(), text_style));
+            spans.push(Span::styled(clean_label, text_style));
             spans.push(Span::styled(
                 format!("{label_spacing}{desc}{trailing_pad}"),
                 muted_style,

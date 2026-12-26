@@ -9,7 +9,7 @@ use super::panel::{PanelContent, Row, inner_cols, row_color, style};
 use crate::{
     app::TuiAppState,
     overlay::{PendingChanges, SettingsPanel},
-    settings::{SettingKey, SettingRow},
+    settings::{SettingKey, SettingRow, SettingsTab},
     text_layout::{display_width, wrap_soft_words},
     theme::{OmsTheme, SymbolPreset},
 };
@@ -32,8 +32,9 @@ pub(super) fn render_settings_panel<'state>(
     let selected = panel.clamped_selected_index(visible.len());
     let label_cols = LABEL_COLS.min(inner_cols(width) / 2);
 
-    let mut body = Vec::with_capacity(visible.len() + 4);
-    let mut selected_rows = 0..1;
+    let mut body = Vec::with_capacity(visible.len() + 6);
+    body.push(tab_strip_row(theme, panel.active_tab()));
+    let mut selected_rows = 1..2;
     let mut group = None;
     for (index, row) in visible.iter().enumerate() {
         let is_new_group = group != Some(row.key.group());
@@ -57,21 +58,24 @@ pub(super) fn render_settings_panel<'state>(
             index == selected,
         ));
     }
-    if body.is_empty() {
-        body.push(Row::text(
-            "No setting matches the filter.",
-            style(theme, theme.muted),
-        ));
+    if visible.is_empty() {
+        let empty_message = if panel.filter().is_empty() {
+            "No settings in this tab."
+        } else {
+            "No setting matches the filter."
+        };
+        body.push(Row::text(empty_message, style(theme, theme.muted)));
     }
 
     let current = visible.get(selected).copied();
+    let count = match panel.active_tab() {
+        Some(tab) => format!("{} ({}/{})", tab.label(), visible.len(), rows.len()),
+        None if visible.len() == rows.len() => String::new(),
+        None => format!("{} of {}", visible.len(), rows.len()),
+    };
     PanelContent {
         title: "Settings",
-        count: if visible.len() == rows.len() {
-            String::new()
-        } else {
-            format!("{} of {}", visible.len(), rows.len())
-        },
+        count,
         filter: panel.filter(),
         body,
         selected: selected_rows,
@@ -81,10 +85,45 @@ pub(super) fn render_settings_panel<'state>(
             current.is_some_and(|row| pending.can_step(row)),
             panel.filter().is_empty(),
         ) {
-            (true, true) => "↑/↓ choose · ←/→, enter or space change · type to filter · esc close",
-            (true, false) => "↑/↓ choose · ←/→ or enter change · type to filter · esc close",
-            (false, _) => "↑/↓ choose · type to filter · esc close",
+            (true, true) => "↑/↓ choose · ←/→/enter/space change · tab pages · esc close",
+            (true, false) => "↑/↓ choose · ←/→ or enter change · tab pages · esc close",
+            (false, _) => "↑/↓ choose · tab pages · type to filter · esc close",
         },
+    }
+}
+
+fn tab_strip_row(theme: &OmsTheme, active: Option<SettingsTab>) -> Row {
+    let mut left = Vec::with_capacity(SettingsTab::ALL.len() * 2 + 2);
+    let all_style = if active.is_none() {
+        style(theme, theme.accent).add_modifier(Modifier::BOLD)
+    } else {
+        style(theme, theme.dim)
+    };
+    left.push(Span::styled(
+        if active.is_none() { "[All]" } else { "All" },
+        all_style,
+    ));
+    for tab in SettingsTab::ALL {
+        left.push(Span::styled(" ", style(theme, theme.dim)));
+        let is_active = active == Some(tab);
+        let tab_style = if is_active {
+            style(theme, theme.accent).add_modifier(Modifier::BOLD)
+        } else {
+            style(theme, theme.dim)
+        };
+        left.push(Span::styled(
+            if is_active {
+                format!("[{}]", tab.label())
+            } else {
+                tab.label().to_owned()
+            },
+            tab_style,
+        ));
+    }
+    Row {
+        left,
+        right: None,
+        is_selected: false,
     }
 }
 

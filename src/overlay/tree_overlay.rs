@@ -5,7 +5,10 @@ use oms_contracts::BranchId;
 use unicode_segmentation::UnicodeSegmentation;
 
 use super::{SelectionStep, filter::FilterInput};
-use crate::{slash::subsequence_score, tsp::sanitize_single_line};
+use crate::{
+    slash::subsequence_score,
+    tsp::{is_unicode_bidi_control, sanitize_single_line},
+};
 
 /// Maximum conversation tree nodes retained in the overlay (`CS-37`).
 pub const MAX_TREE_OVERLAY_NODES: usize = 2_000;
@@ -245,7 +248,7 @@ impl TreeOverlay {
     /// Append a character to the inline label editor.
     pub fn push_label_char(&mut self, ch: char) {
         if let Some((_, buf)) = &mut self.editing_label {
-            if !ch.is_control() && buf.len() < 80 {
+            if !ch.is_control() && !is_unicode_bidi_control(ch) && buf.len() < 80 {
                 buf.push(ch);
             }
         }

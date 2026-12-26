@@ -1,15 +1,27 @@
-//! Authentic `oh-my-soup` themes: the colors of the built-in ones (`dark.json`, `light.json`,
-//! `alabaster`, `amethyst`), and what themes consist of.
+//! Authentic `oh-my-soup` themes: all 103 built-in palettes (`dark`, `light`, `alabaster`,
+//! `amethyst`, and the full `defaults.json` catalog), `~/.oms/themes/*.json` custom theme
+//! loading, auto light/dark selection, and `SymbolPreset` tables.
 
+mod catalog;
 mod color;
 mod json;
+mod loader;
 mod symbols;
 
 use serde::{Deserialize, Serialize};
 
+pub(crate) use self::catalog::terminal_is_light_from_env;
 pub use self::{
+    catalog::{
+        AutoThemeSelector, BUILTIN_THEME_COUNT, BUILTIN_THEME_NAMES, ThemeAppearance,
+        builtin_theme_description, detect_light_background_from_colorfgbg, resolve_theme_alias,
+    },
     color::{RgbColor, xterm_256_to_rgb},
     json::ThemeError,
+    loader::{
+        MAX_THEME_JSON_BYTES, default_custom_themes_dir, list_available_themes,
+        load_custom_theme_from_dir, load_theme_by_name,
+    },
     symbols::{ASCII_SYMBOLS, BoxGlyphs, NERD_SYMBOLS, SymbolPreset, SymbolTable, UNICODE_SYMBOLS},
 };
 
@@ -174,18 +186,6 @@ pub struct OmsTheme {
     pub welcome_gradient_end: RgbColor,
     pub logo: SoupLogoPalette,
 }
-
-/// Names and descriptions of the built-in themes, in the order in which `/theme` cycles through
-/// them.
-pub(crate) const BUILTIN_THEMES: [(&str, &str); 4] = [
-    ("dark", "Default oh-my-soup dark palette (#18181e)"),
-    ("light", "Clean high-contrast daylight palette (#f8f8f8)"),
-    (
-        "alabaster",
-        "Warm chiseled alabaster paper palette (#fdfcfb)",
-    ),
-    ("amethyst", "Deep violet crystal cave palette (#140f18)"),
-];
 
 impl Default for OmsTheme {
     fn default() -> Self {
@@ -482,15 +482,30 @@ impl OmsTheme {
         }
     }
 
-    /// Look up a built-in theme by name (`dark`, `light`, `alabaster`, `amethyst`), returning `None` if unknown.
+    /// Look up any of the 103 built-in themes by name (case-insensitive, plus short aliases like
+    /// `"catppuccin"`, `"tokyo-night"`, `"gruvbox"`, `"dracula"`, `"nord"`, `"rose-pine"`,
+    /// `"kanagawa"`, `"solarized"`, `"one-dark"`), returning `None` if unknown.
     pub fn builtin(name: &str) -> Option<Self> {
-        match name.trim().to_ascii_lowercase().as_str() {
-            "dark" => Some(Self::dark()),
-            "light" => Some(Self::light()),
-            "alabaster" => Some(Self::alabaster()),
-            "amethyst" => Some(Self::amethyst()),
-            _ => None,
-        }
+        catalog::lookup_builtin_theme(name)
+    }
+
+    /// Return all 103 canonical built-in theme names.
+    pub const fn builtin_names() -> &'static [&'static str] {
+        &BUILTIN_THEME_NAMES
+    }
+
+    /// Total number of canonical built-in themes (103).
+    pub const fn builtin_count() -> usize {
+        BUILTIN_THEME_COUNT
+    }
+
+    /// Whether this theme has a light terminal background (perceived luminance >= 128).
+    pub const fn is_light(&self) -> bool {
+        // Integer approximation of Rec. 709 luminance: (2126*R + 7152*G + 722*B) / 10000 >= 128.
+        let weighted = (self.terminal_bg.0 as u32) * 2126
+            + (self.terminal_bg.1 as u32) * 7152
+            + (self.terminal_bg.2 as u32) * 722;
+        weighted >= 1_280_000
     }
 
     /// Resolve a built-in theme name, falling back to `"dark"` when unrecognized.

@@ -2,7 +2,7 @@
 //! confirmed.
 
 use super::{SelectionStep, filter::FilterInput};
-use crate::settings::{SettingKey, SettingRow};
+use crate::settings::{SettingKey, SettingRow, SettingsTab};
 
 /// A value that the user chose, before it is in effect.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -21,15 +21,57 @@ pub(crate) enum ValueStep {
     Cycle,
 }
 
-/// The open settings panel.
+/// The open 10-tab settings panel (`None` = unified All view; `Some(tab)` = single tab).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SettingsPanel {
     filter: FilterInput,
-    /// Position among the rows that match the filter.
+    /// Optional active tab among the 10 [`SettingsTab`]s (`None` shows all rows).
+    active_tab: Option<SettingsTab>,
+    /// Position among the rows that match the filter and active tab.
     selected: usize,
 }
 
 impl SettingsPanel {
+    /// Open the settings panel directly on one of the 10 tabs.
+    pub fn on_tab(tab: SettingsTab) -> Self {
+        Self {
+            filter: FilterInput::default(),
+            active_tab: Some(tab),
+            selected: 0,
+        }
+    }
+
+    /// Currently active tab filter (`None` means All tabs combined).
+    pub const fn active_tab(&self) -> Option<SettingsTab> {
+        self.active_tab
+    }
+
+    /// Switch directly to a specific tab (or `None` for All).
+    pub fn set_tab(&mut self, tab: Option<SettingsTab>) {
+        self.active_tab = tab;
+        self.selected = 0;
+    }
+
+    /// Cycle forward across `All -> Appearance -> Model -> ... -> Providers -> All`.
+    pub fn next_tab(&mut self) {
+        self.active_tab = match self.active_tab {
+            None => Some(SettingsTab::ALL[0]),
+            Some(SettingsTab::Providers) => None,
+            Some(tab) => Some(tab.next()),
+        };
+        self.selected = 0;
+    }
+
+    /// Cycle backward across `All <- Appearance <- ... <- Providers`.
+    pub fn prev_tab(&mut self) {
+        self.active_tab = match self.active_tab {
+            None => Some(SettingsTab::Providers),
+            Some(SettingsTab::Appearance) => None,
+            Some(tab) => Some(tab.prev()),
+        };
+        self.selected = 0;
+    }
+
     pub fn filter(&self) -> &FilterInput {
         &self.filter
     }
@@ -39,17 +81,26 @@ impl SettingsPanel {
         self.selected = 0;
     }
 
-    /// The rows among `rows` that match the filter. A row is also found by the values that it can
-    /// have, so it stays when its value changes.
+    /// The rows among `rows` that match the active tab and filter. A row is also found by the
+    /// values that it can have, so it stays when its value changes.
     pub fn visible<'row>(&self, rows: &'row [SettingRow]) -> Vec<&'row SettingRow> {
         rows.iter()
             .filter(|row| {
+                let tab_ok = self.active_tab.is_none_or(|tab| row.key.tab() == tab);
+                if !tab_ok {
+                    return false;
+                }
                 let fixed_value = (!row.is_editable()).then_some(row.value.as_str());
                 self.filter.matches(
-                    [row.key.label(), row.key.name(), row.key.group().label()]
-                        .into_iter()
-                        .chain(fixed_value)
-                        .chain(row.choices.iter().copied()),
+                    [
+                        row.key.label(),
+                        row.key.name(),
+                        row.key.group().label(),
+                        row.key.tab().label(),
+                    ]
+                    .into_iter()
+                    .chain(fixed_value)
+                    .chain(row.choices.iter().copied()),
                 )
             })
             .collect()

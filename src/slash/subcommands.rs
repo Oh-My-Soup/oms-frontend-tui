@@ -116,12 +116,29 @@ const FORUM: &[Subcommand] = &[
     Subcommand::new("karma", "Show the karma of an author, or of the best ones").takes(Optional),
 ];
 
+const RELOAD: &[Subcommand] = &[
+    Subcommand::new(
+        "keep",
+        "Reload config while keeping current transcript and context",
+    ),
+    Subcommand::new("tree", "Reload config and re-hydrate the conversation tree"),
+];
+
+const COPY: &[Subcommand] = &[
+    Subcommand::new("code", "Extract and copy a fenced code block"),
+    Subcommand::new("cmd", "Extract and copy a shell command"),
+    Subcommand::new("link", "Extract and copy a safe URL from the transcript"),
+    Subcommand::new("all", "Open the full copy extractor picker"),
+];
+
 /// The words that can follow the command with this name, if it takes such words.
 pub(super) fn of(command: &str) -> Option<&'static [Subcommand]> {
     match command {
         "/swarm" => Some(SWARM),
         "/irc" => Some(IRC),
         "/forum" => Some(FORUM),
+        "/reload" => Some(RELOAD),
+        "/copy" => Some(COPY),
         _ => None,
     }
 }

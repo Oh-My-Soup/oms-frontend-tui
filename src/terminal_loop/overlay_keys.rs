@@ -5,7 +5,13 @@
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-use super::keys::{KeyDispatchOutcome, is_altgr_text};
+use super::{
+    keys::{KeyDispatchOutcome, is_altgr_text},
+    rich_overlay_keys::{
+        dispatch_btw_key, dispatch_setup_wizard_key, dispatch_transcript_search_step,
+        is_btw_inject_key,
+    },
+};
 use crate::{
     actions::TuiAction,
     app::TuiAppState,
@@ -20,6 +26,7 @@ enum PanelKey {
     Accept,
     ChangeValue(ValueStep),
     TabAction,
+    PrevTabAction,
     PinAction,
     DeleteAction,
     LabelEditAction,
@@ -38,11 +45,18 @@ fn panel_key(overlay: &Overlay, key: KeyEvent) -> Option<PanelKey> {
     };
     let uses_tab_toggle = matches!(
         overlay,
-        Overlay::Sessions(_) | Overlay::ModelPicker(_) | Overlay::Tree(_)
+        Overlay::Sessions(_)
+            | Overlay::Settings(_)
+            | Overlay::ModelPicker(_)
+            | Overlay::Tree(_)
+            | Overlay::Context(_)
+            | Overlay::CopyExtractor(_)
     );
     let is_history = matches!(overlay, Overlay::HistorySearch(_));
+    let settings_backtab = matches!(overlay, Overlay::Settings(_));
     Some(match key.code {
         KeyCode::Esc => PanelKey::Close,
+        KeyCode::BackTab if settings_backtab => PanelKey::PrevTabAction,
         KeyCode::Up | KeyCode::BackTab => PanelKey::Select(SelectionStep::Previous),
         KeyCode::Tab if uses_tab_toggle => PanelKey::TabAction,
         KeyCode::Down | KeyCode::Tab => PanelKey::Select(SelectionStep::Next),
@@ -125,20 +139,44 @@ pub(super) fn effect_on_overlay(state: &TuiAppState, key: KeyEvent) -> PanelEffe
     let Some(overlay) = state.overlay().filter(|_| state.has_active_overlay()) else {
         return PanelEffect::Harmless;
     };
-    if matches!(overlay, Overlay::SecretPaste(_)) {
-        return match secret_paste_key(key) {
-            Some(SecretPasteKey::Confirm) => PanelEffect::Act,
-            Some(SecretPasteKey::Select(_)) => PanelEffect::Look,
-            Some(SecretPasteKey::Discard) | None => PanelEffect::Harmless,
-        };
-    }
-    if let Overlay::Sessions(picker) = overlay {
-        if picker.pending_delete().is_some() {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    match overlay {
+        Overlay::SecretPaste(_) => {
+            return match secret_paste_key(key) {
+                Some(SecretPasteKey::Confirm) => PanelEffect::Act,
+                Some(SecretPasteKey::Select(_)) => PanelEffect::Look,
+                Some(SecretPasteKey::Discard) | None => PanelEffect::Harmless,
+            };
+        }
+        Overlay::Sessions(picker) if picker.pending_delete().is_some() => {
             return match session_delete_confirm_key(key) {
                 DeleteConfirmKey::Confirm => PanelEffect::Act,
                 DeleteConfirmKey::Cancel => PanelEffect::Harmless,
             };
         }
+        Overlay::Btw(_) => {
+            if is_btw_inject_key(state, key) {
+                return PanelEffect::Act;
+            }
+            return match key.code {
+                KeyCode::Char('c' | 'C' | 'b' | 'B') if !ctrl && !alt => PanelEffect::Act,
+                KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown => {
+                    PanelEffect::Look
+                }
+                _ => PanelEffect::Harmless,
+            };
+        }
+        Overlay::SetupWizard(_) => {
+            return match key.code {
+                KeyCode::Left | KeyCode::Right | KeyCode::Backspace => PanelEffect::Act,
+                KeyCode::Char(' ') if !ctrl && !alt => PanelEffect::Act,
+                KeyCode::Enter if key.modifiers.is_empty() => PanelEffect::Act,
+                KeyCode::Up | KeyCode::Down => PanelEffect::Look,
+                _ => PanelEffect::Harmless,
+            };
+        }
+        _ => {}
     }
     let meaning = panel_key(overlay, key);
     match meaning {
@@ -152,6 +190,7 @@ pub(super) fn effect_on_overlay(state: &TuiAppState, key: KeyEvent) -> PanelEffe
         Some(
             PanelKey::Close
             | PanelKey::TabAction
+            | PanelKey::PrevTabAction
             | PanelKey::LabelEditAction
             | PanelKey::Type(_)
             | PanelKey::DeleteLast
@@ -175,6 +214,15 @@ pub(super) fn dispatch_overlay_key(
     if matches!(state.overlay(), Some(Overlay::SecretPaste(_))) {
         return Some(dispatch_secret_paste_key(state, key));
     }
+    if matches!(state.overlay(), Some(Overlay::Btw(_))) {
+        return Some(dispatch_btw_key(state, key));
+    }
+    if matches!(state.overlay(), Some(Overlay::SetupWizard(_))) {
+        return Some(dispatch_setup_wizard_key(state, key));
+    }
+    if let Some(outcome) = dispatch_transcript_search_step(state, key) {
+        return Some(outcome);
+    }
     if let Some(Overlay::Tree(tree)) = state.overlay() {
         if tree.editing_label().is_some() {
             return Some(dispatch_tree_label_key(state, key));
@@ -193,6 +241,7 @@ pub(super) fn dispatch_overlay_key(
         Some(PanelKey::Accept) => accept(state),
         Some(PanelKey::ChangeValue(step)) => change_setting(state, step),
         Some(PanelKey::TabAction) => handle_tab_action(state),
+        Some(PanelKey::PrevTabAction) => handle_prev_tab_action(state),
         Some(PanelKey::PinAction) => handle_pin_action(state),
         Some(PanelKey::DeleteAction) => handle_delete_action(state),
         Some(PanelKey::LabelEditAction) => {
@@ -349,7 +398,12 @@ fn move_overlay_selection(state: &mut TuiAppState, step: SelectionStep) {
         Some(Overlay::HistorySearch(history)) => history.move_selection(step),
         Some(Overlay::TranscriptSearch(search)) => search.move_selection(step),
         Some(Overlay::SecretPaste(prompt)) => prompt.move_selection(step),
-        None => {}
+        Some(Overlay::Hotkeys(hotkeys)) => hotkeys.move_selection(step),
+        Some(Overlay::Context(ctx)) => ctx.move_selection(step),
+        Some(Overlay::BranchGraph(graph)) => graph.move_selection(step),
+        Some(Overlay::CopyExtractor(extractor)) => extractor.move_selection(step),
+        Some(Overlay::LinkBrowser(browser)) => browser.move_selection(step),
+        Some(Overlay::Btw(_) | Overlay::SetupWizard(_)) | None => {}
     }
 }
 
@@ -358,13 +412,29 @@ fn handle_tab_action(state: &mut TuiAppState) -> KeyDispatchOutcome {
         Some(Overlay::Sessions(picker)) => {
             picker.toggle_scope();
         }
+        Some(Overlay::Settings(panel)) => {
+            panel.next_tab();
+        }
         Some(Overlay::ModelPicker(picker)) => {
             picker.toggle_persistent();
         }
         Some(Overlay::Tree(tree)) => {
             tree.cycle_mode();
         }
+        Some(Overlay::Context(ctx)) => {
+            ctx.toggle_tab();
+        }
+        Some(Overlay::CopyExtractor(extractor)) => {
+            extractor.cycle_kind_filter();
+        }
         _ => {}
+    }
+    KeyDispatchOutcome::None
+}
+
+fn handle_prev_tab_action(state: &mut TuiAppState) -> KeyDispatchOutcome {
+    if let Some(Overlay::Settings(panel)) = state.overlay_mut() {
+        panel.prev_tab();
     }
     KeyDispatchOutcome::None
 }
@@ -438,16 +508,33 @@ fn edit_filter(state: &mut TuiAppState, edit: impl FnOnce(&mut crate::overlay::F
         Some(Overlay::Rewind(rewind)) => rewind.edit_filter(edit),
         Some(Overlay::HistorySearch(history)) => history.edit_filter(edit),
         Some(Overlay::TranscriptSearch(search)) => search.edit_filter(edit),
-        Some(Overlay::SecretPaste(_)) | None => {}
+        Some(Overlay::Hotkeys(hotkeys)) => hotkeys.edit_filter(edit),
+        Some(Overlay::Context(ctx)) => ctx.edit_filter(edit),
+        Some(Overlay::BranchGraph(graph)) => graph.edit_filter(edit),
+        Some(Overlay::CopyExtractor(extractor)) => extractor.edit_filter(edit),
+        Some(Overlay::LinkBrowser(browser)) => browser.edit_filter(edit),
+        Some(Overlay::SecretPaste(_) | Overlay::Btw(_) | Overlay::SetupWizard(_)) | None => {}
     }
 }
 
 fn close(state: &mut TuiAppState) -> KeyDispatchOutcome {
+    if let Some(Overlay::Context(ctx)) = state.overlay_mut() {
+        if ctx.exit_drill() {
+            return KeyDispatchOutcome::None;
+        }
+    }
+    let restore_scroll = match state.overlay() {
+        Some(Overlay::TranscriptSearch(search)) => Some(search.saved_scroll_offset()),
+        _ => None,
+    };
     let has_no_session = match state.overlay() {
         Some(Overlay::Sessions(picker)) => picker.is_at_start(),
         _ => false,
     };
     state.close_overlay();
+    if let Some(saved) = restore_scroll {
+        state.scroll_offset = saved;
+    }
     if has_no_session {
         return KeyDispatchOutcome::RuntimeCommand("/new".to_owned());
     }
@@ -527,14 +614,54 @@ fn accept(state: &mut TuiAppState) -> KeyDispatchOutcome {
             KeyDispatchOutcome::None
         }
         Some(Overlay::TranscriptSearch(search)) => {
-            let hit_index = search.selected().map(|hit| hit.entry_index);
+            let hit_index = search
+                .active_match()
+                .map(|span| span.entry_index)
+                .or_else(|| search.selected().map(|hit| hit.entry_index));
             state.close_overlay();
             if let Some(idx) = hit_index {
                 state.scroll_to_transcript_entry(idx);
             }
             KeyDispatchOutcome::None
         }
-        Some(Overlay::SecretPaste(_)) | None => KeyDispatchOutcome::None,
+        Some(Overlay::Context(_)) => {
+            if let Some(Overlay::Context(ctx)) = state.overlay_mut() {
+                let _ = ctx.drill_selected();
+            }
+            KeyDispatchOutcome::None
+        }
+        Some(Overlay::BranchGraph(graph)) => {
+            let Some(row) = graph.selected() else {
+                return KeyDispatchOutcome::None;
+            };
+            let branch_id = row.node.branch_id;
+            state.close_overlay();
+            KeyDispatchOutcome::Action(TuiAction::SwitchBranch { branch_id })
+        }
+        Some(Overlay::CopyExtractor(extractor)) => {
+            let Some(item) = extractor.selected() else {
+                return KeyDispatchOutcome::None;
+            };
+            let content = item.content.clone();
+            state.close_overlay();
+            KeyDispatchOutcome::Copy(content)
+        }
+        Some(Overlay::LinkBrowser(browser)) => {
+            let Some(link) = browser.selected() else {
+                return KeyDispatchOutcome::None;
+            };
+            let url = link.url.clone();
+            let label = link.label.clone();
+            state.close_overlay();
+            KeyDispatchOutcome::Action(TuiAction::OpenLink { url, label })
+        }
+        Some(
+            Overlay::Hotkeys(_)
+            | Overlay::SecretPaste(_)
+            | Overlay::Btw(_)
+            | Overlay::SetupWizard(_),
+        )
+        | None => KeyDispatchOutcome::None,
     }
 }
 

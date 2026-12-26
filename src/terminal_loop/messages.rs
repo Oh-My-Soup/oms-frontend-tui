@@ -108,4 +108,20 @@ pub enum InteractiveRuntimeUpdate {
     Autocomplete(AutocompleteCatalog),
     /// Edited draft returned from an external `$VISUAL` / `$EDITOR` invocation (`Ctrl+G`).
     ExternalEditApplied(String),
+    /// A message from `Ctrl+Enter` or `Ctrl+Q` does not wait in the queue of the host any more.
+    QueuedMessageLeft {
+        id: u64,
+        outcome: QueuedMessageOutcome,
+    },
+}
+
+/// What has become of a queued message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QueuedMessageOutcome {
+    /// It is the prompt of the turn that starts now.
+    Started { text: String },
+    /// The user asked for it with [`TuiAction::DequeueToComposer`], and it will not run.
+    Returned { text: String },
+    /// It will not run, and the host has told the user why.
+    Dropped,
 }

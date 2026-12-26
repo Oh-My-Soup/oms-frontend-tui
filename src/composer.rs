@@ -13,7 +13,10 @@ mod secret_scan;
 mod shape;
 mod undo;
 mod view;
+mod vim;
+mod vim_motions;
 
+pub(crate) use self::view::render_composer_in_height_with_status;
 pub use self::{
     atom_doc::{
         AtomDocument, AtomKind, LARGE_PASTE_MAX_CHARS, LARGE_PASTE_MAX_LINES,
@@ -31,4 +34,8 @@ pub use self::{
     shape::ComposerShapeId,
     undo::{MAX_UNDO_DEPTH, MAX_UNDO_TOTAL_BYTES},
     view::{RenderedComposer, render_composer, render_composer_in_height},
+    vim::{
+        MAX_VIM_COMMAND_BYTES, MAX_VIM_COUNT, VimCommandAction, VimComposerState,
+        VimDispatchResult, VimMode, VimOperator,
+    },
 };

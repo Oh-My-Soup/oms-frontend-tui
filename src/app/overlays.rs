@@ -13,7 +13,6 @@ use crate::{
     },
     settings::{SettingKey, SettingRow, SettingsSnapshot},
     slash::listed_setting,
-    theme::OmsTheme,
 };
 
 impl TuiAppState {
@@ -109,9 +108,12 @@ impl TuiAppState {
         )));
     }
 
-    /// Open the `Alt+/` interactive transcript search overlay.
+    /// Open the `Alt+/` interactive transcript search overlay, recording current scroll offset.
     pub fn open_transcript_search(&mut self) {
-        let search = TranscriptSearchOverlay::from_transcript(&self.transcript);
+        let search = TranscriptSearchOverlay::from_transcript_with_scroll(
+            &self.transcript,
+            self.scroll_offset,
+        );
         self.show_overlay(Overlay::TranscriptSearch(search));
     }
 
@@ -138,7 +140,7 @@ impl TuiAppState {
         points
     }
 
-    fn show_overlay(&mut self, overlay: Overlay) {
+    pub(super) fn show_overlay(&mut self, overlay: Overlay) {
         self.mark_settings_problem_seen();
         self.enable_oh_my_soup();
         self.overlay = Some(overlay);
@@ -176,9 +178,20 @@ impl TuiAppState {
         &self.settings
     }
 
-    /// The rows of the settings panel, before its filter.
+    /// The rows of the settings panel, before its filter (expands to include all extended
+    /// interface-owned settings when viewing one of the 10 tabs).
     pub fn settings_rows(&self) -> Vec<SettingRow> {
+        if let Some(Overlay::Settings(panel)) = &self.overlay {
+            if let Some(tab) = panel.active_tab() {
+                return self.settings.rows_for_tab(&self.chrome, tab);
+            }
+        }
         self.settings.all_rows(&self.chrome)
+    }
+
+    /// All settings rows including every extended interface-owned setting (for `/settings <name>`).
+    pub(crate) fn settings_command_rows(&self) -> Vec<SettingRow> {
+        self.settings.all_rows_with_extended_sections(&self.chrome)
     }
 
     /// Take over the settings that are in effect now.
@@ -270,12 +283,9 @@ impl TuiAppState {
     pub(crate) fn apply_own_setting(&mut self, key: SettingKey, value: &str) -> bool {
         match key {
             SettingKey::Theme => {
-                let Some(theme) = OmsTheme::builtin(value) else {
-                    return false;
-                };
-                self.chrome.theme_name = theme.name;
-                self.chrome.custom_theme = None;
-                true
+                let custom_dir = self.chrome.custom_themes_dir.clone();
+                self.apply_theme_by_name(value, custom_dir.as_deref())
+                    .is_ok()
             }
             SettingKey::ComposerShape => {
                 let Some(shape) = ComposerShapeId::parse(value) else {
@@ -291,6 +301,41 @@ impl TuiAppState {
                 if self.chrome.expanded != (value == "on") {
                     self.toggle_expanded();
                 }
+                true
+            }
+            SettingKey::SymbolPreset => {
+                let Some(preset) = crate::theme::SymbolPreset::parse(value) else {
+                    return false;
+                };
+                self.chrome.symbol_preset = preset;
+                true
+            }
+            SettingKey::StatusPreset => {
+                let Some(preset) = crate::status_presets::StatusBarPreset::parse(value) else {
+                    return false;
+                };
+                self.chrome.status_bar_preset = preset;
+                true
+            }
+            SettingKey::ViewportMode => {
+                let Some(mode) = crate::terminal_caps::ViewportMode::parse(value) else {
+                    return false;
+                };
+                self.chrome.viewport_mode = mode;
+                true
+            }
+            SettingKey::VimMode => {
+                let Some(parsed) = key.parse_value(value) else {
+                    return false;
+                };
+                self.set_vim_mode(parsed == "on");
+                true
+            }
+            SettingKey::ReadGroupCollapse => {
+                let Some(parsed) = key.parse_value(value) else {
+                    return false;
+                };
+                self.chrome.collapse_read_groups = parsed == "on";
                 true
             }
             SettingKey::ApprovalMode

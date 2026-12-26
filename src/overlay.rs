@@ -4,30 +4,52 @@
 //! runtime can fill one that is open, but no update opens one. An approval prompt ALWAYS comes
 //! first: while it is shown, every overlay and `HostUiRequest` dialog is hidden and gets no keys.
 
+mod branch_graph;
+mod btw_panel;
+mod context_overlay;
+mod copy_extractor;
 mod filter;
 mod history_search;
 mod host_ui;
+mod hotkeys;
+mod link_browser;
 mod model_picker;
 mod rewind_overlay;
 mod secret_prompt;
 mod session_picker;
 mod settings_panel;
+mod setup_wizard;
 mod thinking_selector;
 mod transcript_search;
 mod tree_overlay;
 
 pub(crate) use self::settings_panel::{PendingChanges, ValueStep};
 pub use self::{
+    branch_graph::{BranchGraphNode, BranchGraphOverlay, BranchGraphRow, MAX_BRANCH_GRAPH_NODES},
+    btw_panel::{BtwPanelOverlay, BtwStatus, MAX_BTW_ANSWER_BYTES},
+    context_overlay::{
+        ContextBreakdownCategory, ContextOverlay, ContextOverlayTab, MAX_CONTEXT_CATEGORIES,
+        MAX_SUBAGENT_TREE_NODES, SubagentTreeNode,
+    },
+    copy_extractor::{CopyExtractKind, CopyExtractorOverlay, ExtractedCopyItem, MAX_COPY_ITEMS},
     filter::FilterInput,
     history_search::HistorySearchOverlay,
     host_ui::{HostUiDialogState, request_id_of},
+    hotkeys::HotkeysOverlay,
+    link_browser::{ExtractedLink, LinkBrowserOverlay, MAX_LINK_BROWSER_ITEMS},
     model_picker::{MAX_MODEL_PICKER_ENTRIES, ModelPicker, ModelPickerEntry},
     rewind_overlay::{MAX_REWIND_ENTRIES, RewindEntry, RewindOverlay},
     secret_prompt::{SecretPasteChoice, SecretPasteOverlay},
     session_picker::{SessionEntry, SessionPicker, SessionScope},
     settings_panel::{SettingChange, SettingsPanel},
+    setup_wizard::{
+        KeybindingProfile, SetupAuthMethod, SetupWizardResult, SetupWizardScene, SetupWizardState,
+    },
     thinking_selector::{THINKING_EFFORT_OPTIONS, ThinkingSelector},
-    transcript_search::{TranscriptSearchHit, TranscriptSearchOverlay},
+    transcript_search::{
+        MAX_TRANSCRIPT_SEARCH_MATCHES, TranscriptMatchSpan, TranscriptSearchHit,
+        TranscriptSearchOverlay,
+    },
     tree_overlay::{MAX_TREE_OVERLAY_NODES, TreeFilter, TreeNodeEntry, TreeNodeRole, TreeOverlay},
 };
 
@@ -43,6 +65,13 @@ pub enum Overlay {
     HistorySearch(HistorySearchOverlay),
     TranscriptSearch(TranscriptSearchOverlay),
     SecretPaste(SecretPasteOverlay),
+    Hotkeys(HotkeysOverlay),
+    Context(ContextOverlay),
+    BranchGraph(BranchGraphOverlay),
+    Btw(BtwPanelOverlay),
+    CopyExtractor(CopyExtractorOverlay),
+    LinkBrowser(LinkBrowserOverlay),
+    SetupWizard(SetupWizardState),
 }
 
 /// A step of the selection in a list.

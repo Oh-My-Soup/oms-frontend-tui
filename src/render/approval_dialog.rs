@@ -11,7 +11,7 @@ use crate::{
     app::{ApprovalModalSelection, ApprovalModalState, TuiAppState},
     text_layout::{clip_to_cols, display_width, wrap_plain_text},
     theme::OmsTheme,
-    tsp::{sanitize_approval_text, sanitize_terminal_text},
+    tsp::{sanitize_approval_single_line, sanitize_approval_text},
 };
 
 /// The keys that the dialog names, by the room that it has.
@@ -82,8 +82,8 @@ pub(super) fn render_dock_approval_dialog(
         &DRAFT_HINTS
     };
     let req = &modal.request;
-    let clean_tool = sanitize_terminal_text(&req.binding.tool_id);
-    let clean_id = sanitize_terminal_text(&req.approval_id);
+    let clean_tool = sanitize_approval_single_line(&req.binding.tool_id);
+    let clean_id = sanitize_approval_single_line(&req.approval_id);
     // Part of the title, because the text scrolls and the capabilities row is cut.
     let notice = wide_authority_notice(&req.requested_capabilities);
     let header_style = if notice.is_some() {
@@ -275,7 +275,7 @@ pub(super) fn render_dock_approval_dialog(
     } else {
         req.requested_capabilities
             .iter()
-            .map(|capability| sanitize_terminal_text(&format!("{capability:?}")))
+            .map(|capability| sanitize_approval_single_line(&format!("{capability:?}")))
             .collect::<Vec<_>>()
             .join(", ")
     };

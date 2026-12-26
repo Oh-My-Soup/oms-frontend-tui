@@ -4,7 +4,11 @@
 //! which describes the settings in a [`SettingsSnapshot`] and applies the changes.
 
 use crate::{
-    app::UiChromeConfig, composer::ComposerShapeId, theme::BUILTIN_THEMES,
+    app::UiChromeConfig,
+    composer::ComposerShapeId,
+    status_presets::StatusBarPreset,
+    terminal_caps::ViewportMode,
+    theme::{BUILTIN_THEME_NAMES, SymbolPreset, builtin_theme_description},
     tsp::sanitize_single_line,
 };
 
@@ -75,6 +79,121 @@ const fn choice(value: &'static str, description: &'static str) -> SettingChoice
     SettingChoice { value, description }
 }
 
+/// The 10 semantic tabs of the `/settings` overlay matching upstream `oh-my-soup` `pages.ts`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SettingsTab {
+    Appearance,
+    Model,
+    Interaction,
+    Context,
+    Memory,
+    Files,
+    Shell,
+    Tools,
+    Tasks,
+    Providers,
+}
+
+impl SettingsTab {
+    /// All 10 settings tabs in canonical order.
+    pub const ALL: [Self; 10] = [
+        Self::Appearance,
+        Self::Model,
+        Self::Interaction,
+        Self::Context,
+        Self::Memory,
+        Self::Files,
+        Self::Shell,
+        Self::Tools,
+        Self::Tasks,
+        Self::Providers,
+    ];
+
+    /// Short tab title shown in the `/settings` tab strip.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Appearance => "Appearance",
+            Self::Model => "Model",
+            Self::Interaction => "Interaction",
+            Self::Context => "Context",
+            Self::Memory => "Memory",
+            Self::Files => "Files",
+            Self::Shell => "Shell",
+            Self::Tools => "Tools",
+            Self::Tasks => "Tasks",
+            Self::Providers => "Providers",
+        }
+    }
+
+    /// Lead sentence describing the settings on this tab.
+    pub const fn lead(self) -> &'static str {
+        match self {
+            Self::Appearance => "Theme, composer, symbols, status bar and viewport rendering.",
+            Self::Model => "Thinking effort, default provider and default model.",
+            Self::Interaction => "Approvals, Vim modal input and keyboard behavior.",
+            Self::Context => "Transcript grouping and context window controls.",
+            Self::Memory => "What oms remembers across sessions and where it keeps it.",
+            Self::Files => "Restricted paths and file access boundaries.",
+            Self::Shell => "Shell command sandboxing and isolation.",
+            Self::Tools => "Built-in tool packs and denied tools.",
+            Self::Tasks => "Execution modes and task automation.",
+            Self::Providers => "Observer telemetry, config path and mesh endpoints.",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        let lower = raw.trim().to_ascii_lowercase();
+        Self::ALL
+            .into_iter()
+            .find(|tab| tab.label().eq_ignore_ascii_case(&lower))
+    }
+
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Appearance => Self::Model,
+            Self::Model => Self::Interaction,
+            Self::Interaction => Self::Context,
+            Self::Context => Self::Memory,
+            Self::Memory => Self::Files,
+            Self::Files => Self::Shell,
+            Self::Shell => Self::Tools,
+            Self::Tools => Self::Tasks,
+            Self::Tasks => Self::Providers,
+            Self::Providers => Self::Appearance,
+        }
+    }
+
+    pub const fn prev(self) -> Self {
+        match self {
+            Self::Appearance => Self::Providers,
+            Self::Model => Self::Appearance,
+            Self::Interaction => Self::Model,
+            Self::Context => Self::Interaction,
+            Self::Memory => Self::Context,
+            Self::Files => Self::Memory,
+            Self::Shell => Self::Files,
+            Self::Tools => Self::Shell,
+            Self::Tasks => Self::Tools,
+            Self::Providers => Self::Tasks,
+        }
+    }
+
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Appearance => 0,
+            Self::Model => 1,
+            Self::Interaction => 2,
+            Self::Context => 3,
+            Self::Memory => 4,
+            Self::Files => 5,
+            Self::Shell => 6,
+            Self::Tools => 7,
+            Self::Tasks => 8,
+            Self::Providers => 9,
+        }
+    }
+}
+
 /// Everything that the settings panel shows, in the order of its rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum SettingKey {
@@ -89,6 +208,11 @@ pub enum SettingKey {
     Theme,
     ComposerShape,
     ExpandedOutput,
+    SymbolPreset,
+    StatusPreset,
+    ViewportMode,
+    VimMode,
+    ReadGroupCollapse,
     DefaultProvider,
     DefaultModel,
     ConfigPath,
@@ -100,7 +224,7 @@ pub enum SettingKey {
 }
 
 impl SettingKey {
-    pub const ALL: [Self; 19] = [
+    pub const ALL: [Self; 24] = [
         Self::ApprovalMode,
         Self::ShellSandbox,
         Self::BrowserPublicSubresources,
@@ -112,6 +236,11 @@ impl SettingKey {
         Self::Theme,
         Self::ComposerShape,
         Self::ExpandedOutput,
+        Self::SymbolPreset,
+        Self::StatusPreset,
+        Self::ViewportMode,
+        Self::VimMode,
+        Self::ReadGroupCollapse,
         Self::DefaultProvider,
         Self::DefaultModel,
         Self::ConfigPath,
@@ -136,6 +265,11 @@ impl SettingKey {
             Self::Theme => "theme",
             Self::ComposerShape => "shape",
             Self::ExpandedOutput => "expanded",
+            Self::SymbolPreset => "symbols",
+            Self::StatusPreset => "status-preset",
+            Self::ViewportMode => "viewport",
+            Self::VimMode => "vim",
+            Self::ReadGroupCollapse => "collapse-reads",
             Self::DefaultProvider => "provider",
             Self::DefaultModel => "model",
             Self::ConfigPath => "config",
@@ -156,6 +290,11 @@ impl SettingKey {
             "browser-public-subresources" => Self::BrowserPublicSubresources,
             "thinking-effort" => Self::ThinkingEffort,
             "composer-shape" => Self::ComposerShape,
+            "symbol-preset" => Self::SymbolPreset,
+            "status-bar-preset" => Self::StatusPreset,
+            "viewport-mode" => Self::ViewportMode,
+            "vim-mode" => Self::VimMode,
+            "read-group-collapse" => Self::ReadGroupCollapse,
             "default-provider" => Self::DefaultProvider,
             "default-model" => Self::DefaultModel,
             _ => return Self::ALL.into_iter().find(|key| key.name() == name),
@@ -176,6 +315,11 @@ impl SettingKey {
             Self::Theme => "Theme",
             Self::ComposerShape => "Composer shape",
             Self::ExpandedOutput => "Expanded output",
+            Self::SymbolPreset => "Symbol preset",
+            Self::StatusPreset => "Status bar preset",
+            Self::ViewportMode => "Viewport mode",
+            Self::VimMode => "Vim modal editing",
+            Self::ReadGroupCollapse => "Collapse consecutive reads",
             Self::DefaultProvider => "Default provider",
             Self::DefaultModel => "Default model",
             Self::ConfigPath => "Config file",
@@ -197,7 +341,14 @@ impl SettingKey {
             | Self::ToolPack
             | Self::Memory
             | Self::Observer => SettingGroup::Agent,
-            Self::Theme | Self::ComposerShape | Self::ExpandedOutput => SettingGroup::Appearance,
+            Self::Theme
+            | Self::ComposerShape
+            | Self::ExpandedOutput
+            | Self::SymbolPreset
+            | Self::StatusPreset
+            | Self::ViewportMode
+            | Self::VimMode
+            | Self::ReadGroupCollapse => SettingGroup::Appearance,
             Self::DefaultProvider
             | Self::DefaultModel
             | Self::ConfigPath
@@ -206,6 +357,33 @@ impl SettingKey {
             | Self::MeshListen
             | Self::MeshControlPlane
             | Self::MeshNodeName => SettingGroup::ReadOnly,
+        }
+    }
+
+    /// Which of the 10 `/settings` tabs owns this setting.
+    pub const fn tab(self) -> SettingsTab {
+        match self {
+            Self::Theme
+            | Self::ComposerShape
+            | Self::ExpandedOutput
+            | Self::SymbolPreset
+            | Self::StatusPreset
+            | Self::ViewportMode => SettingsTab::Appearance,
+            Self::ThinkingEffort | Self::DefaultProvider | Self::DefaultModel => SettingsTab::Model,
+            Self::ApprovalMode | Self::VimMode => SettingsTab::Interaction,
+            Self::ReadGroupCollapse => SettingsTab::Context,
+            Self::Memory => SettingsTab::Memory,
+            Self::RestrictedPaths => SettingsTab::Files,
+            Self::ShellSandbox => SettingsTab::Shell,
+            Self::ToolPack | Self::DeniedTools | Self::BrowserPublicSubresources => {
+                SettingsTab::Tools
+            }
+            Self::ExecutionMode => SettingsTab::Tasks,
+            Self::Observer
+            | Self::ConfigPath
+            | Self::MeshListen
+            | Self::MeshControlPlane
+            | Self::MeshNodeName => SettingsTab::Providers,
         }
     }
 
@@ -222,11 +400,16 @@ impl SettingKey {
             Self::ToolPack => "Which built-in tools the agent has",
             Self::Memory => "Where the agent keeps what it should remember",
             Self::Observer => "Whether a record of the session goes to the observer",
-            Self::Theme => "Colors of the interface",
+            Self::Theme => "Colors of the interface (103 built-in palettes)",
             Self::ComposerShape => "Frame of the input box",
             Self::ExpandedOutput => {
                 "Whether reasoning and long tool output are shown in full (Ctrl+O)"
             }
+            Self::SymbolPreset => "Glyph set for borders, spinners, and icons",
+            Self::StatusPreset => "Which telemetry segments appear in the status bar",
+            Self::ViewportMode => "Fullscreen alternate screen or inline scrollback rendering",
+            Self::VimMode => "Enable Vim Normal/Insert/Visual/Command-line composer editing",
+            Self::ReadGroupCollapse => "Collapse 2+ consecutive read_file calls into one card",
             Self::DefaultProvider => "Switch with /provider, or set `default_provider` in the file",
             Self::DefaultModel => "Switch with /model, or set `default_model` in the file",
             Self::ConfigPath => "Edit the file, then run /reload",
@@ -291,9 +474,9 @@ impl SettingKey {
                 choice("observational", "Send redacted events to the observer"),
                 choice("off", "Send nothing"),
             ],
-            Self::Theme => BUILTIN_THEMES
+            Self::Theme => BUILTIN_THEME_NAMES
                 .into_iter()
-                .map(|(name, description)| choice(name, description))
+                .map(|name| choice(name, builtin_theme_description(name)))
                 .collect(),
             Self::ComposerShape => ComposerShapeId::ALL
                 .into_iter()
@@ -302,6 +485,29 @@ impl SettingKey {
             Self::ExpandedOutput => vec![
                 choice("off", "Show the start of long output"),
                 choice("on", "Show everything"),
+            ],
+            Self::SymbolPreset => SymbolPreset::ALL
+                .into_iter()
+                .map(|preset| choice(preset.as_str(), preset.description()))
+                .collect(),
+            Self::StatusPreset => StatusBarPreset::ALL
+                .into_iter()
+                .map(|preset| choice(preset.as_str(), preset.description()))
+                .collect(),
+            Self::ViewportMode => ViewportMode::ALL
+                .into_iter()
+                .map(|mode| choice(mode.as_str(), mode.description()))
+                .collect(),
+            Self::VimMode => vec![
+                choice("off", "Standard readline composer editing"),
+                choice("on", "Modal Vim Normal/Insert/Visual/Command-line editing"),
+            ],
+            Self::ReadGroupCollapse => vec![
+                choice(
+                    "on",
+                    "Collapse 2+ consecutive read_file calls into one card",
+                ),
+                choice("off", "Render every read_file call as its own card"),
             ],
             Self::DefaultProvider
             | Self::DefaultModel
@@ -323,6 +529,15 @@ impl SettingKey {
             .find(|value| value.eq_ignore_ascii_case(raw))
     }
 
+    /// Whether this setting is one of the 3 core interface-owned settings always shown in the
+    /// default unfiltered `All` view even when no host snapshot is attached.
+    pub const fn is_core_own_setting(self) -> bool {
+        matches!(
+            self,
+            Self::Theme | Self::ComposerShape | Self::ExpandedOutput
+        )
+    }
+
     /// The value that the interface itself has for this setting, or `None` if it belongs to the
     /// host.
     pub fn own_value(self, chrome: &UiChromeConfig) -> Option<&str> {
@@ -330,6 +545,15 @@ impl SettingKey {
             Self::Theme => Some(&chrome.theme_name),
             Self::ComposerShape => Some(chrome.composer_shape.as_str()),
             Self::ExpandedOutput => Some(if chrome.expanded { "on" } else { "off" }),
+            Self::SymbolPreset => Some(chrome.symbol_preset.as_str()),
+            Self::StatusPreset => Some(chrome.status_bar_preset.as_str()),
+            Self::ViewportMode => Some(chrome.viewport_mode.as_str()),
+            Self::VimMode => Some(if chrome.vim_mode { "on" } else { "off" }),
+            Self::ReadGroupCollapse => Some(if chrome.collapse_read_groups {
+                "on"
+            } else {
+                "off"
+            }),
             Self::ApprovalMode
             | Self::ShellSandbox
             | Self::BrowserPublicSubresources
@@ -405,17 +629,50 @@ pub struct SettingsSnapshot {
 }
 
 impl SettingsSnapshot {
-    /// The rows of the panel in their order: those of the host, and those of the interface with
-    /// their value in `chrome`.
+    /// The rows of the panel in their order for the default `All` view: those of the host, plus
+    /// the 3 core appearance settings of the interface (`Theme`, `ComposerShape`, `ExpandedOutput`)
+    /// with their live values from `chrome`.
     pub(crate) fn all_rows(&self, chrome: &UiChromeConfig) -> Vec<SettingRow> {
         SettingKey::ALL
             .into_iter()
             .filter_map(|key| {
+                if key.is_core_own_setting() {
+                    if let Some(value) = key.own_value(chrome) {
+                        return Some(SettingRow::editable(key, sanitize_single_line(value)));
+                    }
+                }
+                let host_row = self.rows.iter().find(|row| row.key == key).cloned()?;
                 if let Some(value) = key.own_value(chrome) {
-                    return Some(SettingRow::editable(key, value));
+                    return Some(SettingRow::editable(key, sanitize_single_line(value)));
+                }
+                Some(host_row)
+            })
+            .collect()
+    }
+
+    /// All rows including every extended interface-owned setting (`SymbolPreset`, `StatusPreset`,
+    /// `ViewportMode`, `VimMode`, `ReadGroupCollapse`) plus host rows — used by the 10-tab
+    /// `/settings` views and `/settings <name> <value>` commands.
+    pub(crate) fn all_rows_with_extended_sections(
+        &self,
+        chrome: &UiChromeConfig,
+    ) -> Vec<SettingRow> {
+        SettingKey::ALL
+            .into_iter()
+            .filter_map(|key| {
+                if let Some(value) = key.own_value(chrome) {
+                    return Some(SettingRow::editable(key, sanitize_single_line(value)));
                 }
                 self.rows.iter().find(|row| row.key == key).cloned()
             })
+            .collect()
+    }
+
+    /// Rows belonging to one of the 10 [`SettingsTab`] pages.
+    pub fn rows_for_tab(&self, chrome: &UiChromeConfig, tab: SettingsTab) -> Vec<SettingRow> {
+        self.all_rows_with_extended_sections(chrome)
+            .into_iter()
+            .filter(|row| row.key.tab() == tab)
             .collect()
     }
 

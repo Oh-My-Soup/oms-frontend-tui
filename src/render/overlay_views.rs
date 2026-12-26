@@ -420,14 +420,20 @@ pub(super) fn render_transcript_search<'state>(
             style(theme, theme.muted),
         ));
     }
+    let match_label = search.match_counter_label();
+    let count = if match_label.is_empty() {
+        format!("{}/{}", visible.len(), search.total())
+    } else {
+        format!("{match_label} · {}/{}", visible.len(), search.total())
+    };
     PanelContent {
         title: "Search Transcript (Alt+/)",
-        count: format!("{}/{}", visible.len(), search.total()),
+        count,
         filter: search.filter(),
         body,
         selected: selected..selected + 1,
         entry_rows: 1,
         details: Vec::new(),
-        hints: "↑/↓ choose · enter jump · esc close",
+        hints: "↑/↓ choose · ctrl+g/n next · ctrl+p prev · enter jump · esc restore",
     }
 }

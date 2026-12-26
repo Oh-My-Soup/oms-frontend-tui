@@ -4,7 +4,7 @@
 use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
 
 use super::{
-    atom_doc::{AtomDocument, AtomKind, MAX_ATOMS_PER_DOCUMENT},
+    atom_doc::{AtomDocument, AtomFragment, AtomKind, MAX_ATOMS_PER_DOCUMENT},
     attachments::{ComposerAttachment, MAX_COMPOSER_ATTACHMENTS},
     editor_motion::{
         CharJumpDirection, find_char_backward, find_char_forward, line_display_col, move_down_line,
@@ -884,6 +884,61 @@ impl ComposerEditor {
         if let Some(text) = self.history.pop() {
             self.set_text(text);
         }
+    }
+
+    /// Directly position the caret at `byte_pos`, snapped to a valid grapheme/atom boundary.
+    pub(crate) fn set_cursor_byte(&mut self, byte_pos: usize) {
+        let prev = self.cursor_byte();
+        let snapped = self.clamped_grapheme_boundary(byte_pos);
+        self.cursor_byte = self.doc.clamp_cursor(snapped, prev);
+        self.preferred_col = None;
+        self.kill_ring.break_chain();
+        self.pending_char_jump = None;
+    }
+
+    /// Put `text` on lines of its own in front of the draft. What the user types meanwhile, its
+    /// chips and the place of the cursor in it stay.
+    pub(crate) fn insert_before_draft(&mut self, text: &str) {
+        let mut inserted = sanitize_terminal_text(text);
+        if !self.is_empty() {
+            inserted.push('\n');
+        }
+        let cursor = self.cursor_byte();
+        self.record_undo();
+        self.doc.replace_plain_range(0, 0, &inserted);
+        self.cursor_byte = cursor.saturating_add(inserted.len());
+        self.after_mutation(true);
+    }
+
+    /// Insert `fragment` with its chips at the cursor.
+    pub(crate) fn insert_fragment(&mut self, fragment: &AtomFragment) {
+        self.record_undo();
+        let idx = self.cursor_byte();
+        let (_, new_cursor) = self.doc.replace_range_with_fragment(idx, idx, fragment);
+        self.cursor_byte = new_cursor;
+        self.after_mutation(true);
+    }
+
+    /// Copy `[start..end]` with its chips.
+    pub(crate) fn copy_byte_range(&self, start: usize, end: usize) -> AtomFragment {
+        self.doc.fragment(start, end)
+    }
+
+    /// Delete `[start..end]` and return what was removed with its chips, recording an undo snapshot.
+    pub(crate) fn delete_byte_range(&mut self, start: usize, end: usize) -> AtomFragment {
+        let len = self.doc.text().len();
+        let clamped_start = self.clamped_grapheme_boundary(start.min(len));
+        let clamped_end = self.clamped_grapheme_boundary(end.min(len));
+        if clamped_start >= clamped_end {
+            return AtomFragment::default();
+        }
+        self.record_undo();
+        let (snapped_start, _, removed) =
+            self.doc
+                .replace_range_extract_fragment(clamped_start, clamped_end, "");
+        self.cursor_byte = self.clamped_grapheme_boundary(snapped_start);
+        self.after_mutation(true);
+        removed
     }
 
     fn push_history_entry(&mut self, entry: String) {

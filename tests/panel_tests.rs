@@ -90,6 +90,31 @@ impl Harness {
     }
 }
 
+/// The answers come as notices, so a panel would stay empty.
+#[tokio::test]
+async fn commands_of_the_runtime_reach_it_and_open_no_panel() {
+    let mut harness = Harness::new(4);
+    for command in [
+        "/btw why?",
+        "/branch graph",
+        "/retry",
+        "/modelpreset use fast",
+        "/shake",
+        "/notes add keep the API stable",
+        "/worktree",
+        "/forget-approvals",
+        "/ttsr",
+        "/restart",
+    ] {
+        harness.run(command).await;
+        assert_eq!(
+            harness.requests(),
+            [WorkerRequest::Command(command.to_owned())]
+        );
+        assert_eq!(harness.session.state.overlay(), None, "{command}");
+    }
+}
+
 fn snapshot(approval: &str, memory: &str, applied_change: u64) -> SettingsSnapshot {
     SettingsSnapshot {
         rows: vec![

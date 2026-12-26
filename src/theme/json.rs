@@ -6,8 +6,9 @@ use serde_json::Value;
 use thiserror::Error;
 
 use super::{OmsTheme, RgbColor, SoupLogoPalette, SymbolPreset, xterm_256_to_rgb};
+use crate::tsp::sanitize_single_line;
 
-/// Errors returned when parsing a custom `oh-my-soup` theme JSON document.
+/// Errors returned when loading or parsing a custom `oh-my-soup` theme JSON document.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum ThemeError {
     #[error("invalid theme JSON: {0}")]
@@ -16,35 +17,40 @@ pub enum ThemeError {
     MissingField(String),
     #[error("invalid color token `{key}` value `{value}`")]
     InvalidColor { key: String, value: String },
+    #[error("theme `{0}` not found")]
+    NotFound(String),
+    #[error("invalid theme name `{0}`")]
+    InvalidName(String),
+    #[error("theme file exceeds {max_bytes} byte limit")]
+    FileTooLarge { max_bytes: usize },
+    #[error("theme I/O error: {0}")]
+    Io(String),
 }
 
 impl OmsTheme {
     /// Parse an upstream `oh-my-soup` theme JSON file (`dark.json`, `light.json`, or custom user theme).
     pub fn from_json_str(raw: &str) -> Result<Self, ThemeError> {
-        let root: Value =
-            serde_json::from_str(raw).map_err(|error| ThemeError::Json(error.to_string()))?;
+        let root: Value = serde_json::from_str(raw)
+            .map_err(|error| ThemeError::Json(sanitize_single_line(&error.to_string())))?;
+        Self::from_json_value(&root)
+    }
+
+    /// Parse an upstream `oh-my-soup` theme from a deserialized JSON [`Value`].
+    pub fn from_json_value(root: &Value) -> Result<Self, ThemeError> {
         let obj = root
             .as_object()
             .ok_or_else(|| ThemeError::Json("root value must be a JSON object".to_owned()))?;
 
-        let name = obj
+        let raw_name = obj
             .get("name")
             .and_then(Value::as_str)
-            .ok_or_else(|| ThemeError::MissingField("name".to_owned()))?
-            .to_owned();
-
-        let mut vars: BTreeMap<String, RgbColor> = BTreeMap::new();
-        if let Some(vars_obj) = obj.get("vars").and_then(Value::as_object) {
-            for (key, value) in vars_obj {
-                let rgb = resolve_raw_color(
-                    key,
-                    value,
-                    &BTreeMap::new(),
-                    RgbColor::new(0xd4, 0xd4, 0xd4),
-                )?;
-                vars.insert(key.clone(), rgb);
-            }
+            .ok_or_else(|| ThemeError::MissingField("name".to_owned()))?;
+        let name = sanitize_single_line(raw_name);
+        if name.is_empty() {
+            return Err(ThemeError::InvalidName(String::new()));
         }
+
+        let vars = resolve_vars_map(obj.get("vars").and_then(Value::as_object))?;
 
         let base = Self::dark();
         let term_obj = obj.get("terminal").and_then(Value::as_object);
@@ -171,6 +177,82 @@ impl OmsTheme {
     }
 }
 
+/// Maximum allowed chained variable indirection depth in theme `vars` (`CS-37`).
+const MAX_THEME_VAR_DEPTH: usize = 64;
+
+fn resolve_vars_map(
+    vars_obj: Option<&serde_json::Map<String, Value>>,
+) -> Result<BTreeMap<String, RgbColor>, ThemeError> {
+    let Some(raw_vars) = vars_obj else {
+        return Ok(BTreeMap::new());
+    };
+    let mut resolved = BTreeMap::new();
+    let fallback = RgbColor::new(0xd4, 0xd4, 0xd4);
+    for key in raw_vars.keys() {
+        let rgb = resolve_var_chain(key, raw_vars, &mut resolved, fallback)?;
+        resolved.insert(key.clone(), rgb);
+    }
+    Ok(resolved)
+}
+
+fn resolve_var_chain(
+    start_key: &str,
+    raw_vars: &serde_json::Map<String, Value>,
+    resolved: &mut BTreeMap<String, RgbColor>,
+    fallback: RgbColor,
+) -> Result<RgbColor, ThemeError> {
+    let mut visiting: Vec<&str> = Vec::new();
+    let mut current = start_key;
+
+    let final_rgb = loop {
+        if let Some(&cached) = resolved.get(current) {
+            break cached;
+        }
+        if visiting.contains(&current) {
+            return Err(ThemeError::InvalidColor {
+                key: sanitize_single_line(current),
+                value: "circular var reference".to_owned(),
+            });
+        }
+        if visiting.len() >= MAX_THEME_VAR_DEPTH {
+            return Err(ThemeError::InvalidColor {
+                key: sanitize_single_line(current),
+                value: format!("var reference depth exceeds {MAX_THEME_VAR_DEPTH}"),
+            });
+        }
+        let Some(val) = raw_vars.get(current) else {
+            return Err(ThemeError::InvalidColor {
+                key: sanitize_single_line(current),
+                value: "missing var reference".to_owned(),
+            });
+        };
+        visiting.push(current);
+
+        match val {
+            Value::String(text) => {
+                let trimmed = text.trim();
+                if trimmed.is_empty() {
+                    break fallback;
+                }
+                if let Some((next_key, _)) = raw_vars.get_key_value(trimmed) {
+                    current = next_key.as_str();
+                } else {
+                    break RgbColor::from_hex(trimmed).ok_or_else(|| ThemeError::InvalidColor {
+                        key: sanitize_single_line(current),
+                        value: sanitize_single_line(text),
+                    })?;
+                }
+            }
+            other => break resolve_raw_color(current, other, resolved, fallback)?,
+        }
+    };
+
+    for seen in visiting {
+        resolved.insert(seen.to_owned(), final_rgb);
+    }
+    Ok(final_rgb)
+}
+
 fn resolve_raw_color(
     key: &str,
     val: &Value,
@@ -187,8 +269,8 @@ fn resolve_raw_color(
                 return Ok(var_rgb);
             }
             RgbColor::from_hex(trimmed).ok_or_else(|| ThemeError::InvalidColor {
-                key: key.to_owned(),
-                value: text.clone(),
+                key: sanitize_single_line(key),
+                value: sanitize_single_line(text),
             })
         }
         Value::Number(number) => {
@@ -196,14 +278,14 @@ fn resolve_raw_color(
                 .as_u64()
                 .and_then(|wide| u8::try_from(wide).ok())
                 .ok_or_else(|| ThemeError::InvalidColor {
-                    key: key.to_owned(),
-                    value: number.to_string(),
+                    key: sanitize_single_line(key),
+                    value: sanitize_single_line(&number.to_string()),
                 })?;
             Ok(xterm_256_to_rgb(idx))
         }
         other => Err(ThemeError::InvalidColor {
-            key: key.to_owned(),
-            value: other.to_string(),
+            key: sanitize_single_line(key),
+            value: sanitize_single_line(&other.to_string()),
         }),
     }
 }

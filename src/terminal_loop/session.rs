@@ -25,7 +25,7 @@ use super::{
         EditorSignalShield, ExternalEditorActiveGuard, ExternalEditorTracker,
         run_external_editor_with_shield,
     },
-    guard::{TerminalGuard, env_lacks_true_color},
+    guard::{TerminalGuard, create_terminal_for_viewport, env_lacks_true_color},
     host_ui_keys::{HostUiKey, HostUiKeyKind, host_ui_key},
     input_pump::pump_terminal_input,
     keys::{KeyDispatchOutcome, dispatch_terminal_key_inner},
@@ -37,12 +37,15 @@ use crate::{
     app::{NoticeLevel, TuiAppState, UiChromeConfig},
     approval::{ApprovalChannelError, TrustedApprovalDriver, UntrustedFrontendUiHandle},
     composer::{ComposerEditor, PendingSecretPaste, scan_pasted_secrets},
+    keybindings::KeyActionId,
     overlay::{HostUiDialogState, Overlay, SettingChange},
     render::{
         RenderedHyperlink, reduce_to_256_colors, render_oh_my_soup_frame_with_metrics,
         write_osc8_hyperlinks,
     },
     settings::SettingKey,
+    steering::SteeringQueue,
+    terminal_caps::ViewportMode,
     theme::{OmsTheme, ThinkingEffort},
     tsp::sanitize_terminal_text,
 };
@@ -106,6 +109,7 @@ pub struct InteractiveTuiSession {
 /// What a key can change before it turns out that its request cannot be delivered.
 struct BeforeKey {
     composer: ComposerEditor,
+    steering_queue: SteeringQueue,
     transcript_len: usize,
     scroll_offset: usize,
     overlay: Option<Overlay>,
@@ -342,6 +346,7 @@ impl InteractiveTuiSession {
         let may_submit = ctrl
             || alt
             || awaiting_session_delete
+            || matches!(self.state.overlay(), Some(Overlay::Btw(_)))
             || matches!(
                 key.code,
                 KeyCode::Enter
@@ -349,9 +354,34 @@ impl InteractiveTuiSession {
                     | KeyCode::Esc
                     | KeyCode::Delete
                     | KeyCode::F(2 | 5)
-            );
+            )
+            || self
+                .state
+                .keybindings
+                .matches(KeyActionId::TuiInputSubmit, key)
+            || self
+                .state
+                .keybindings
+                .matches(KeyActionId::AppThinkingCycle, key)
+            || self
+                .state
+                .keybindings
+                .matches(KeyActionId::AppInterrupt, key)
+            || self
+                .state
+                .keybindings
+                .matches(KeyActionId::AppMessageSteer, key)
+            || self
+                .state
+                .keybindings
+                .matches(KeyActionId::AppMessageFollowUp, key)
+            || self
+                .state
+                .keybindings
+                .matches(KeyActionId::AppMessageDequeue, key);
         let before = may_submit.then(|| BeforeKey {
             composer: self.state.composer.clone(),
+            steering_queue: self.state.steering_queue.clone(),
             transcript_len: self.state.transcript.len(),
             scroll_offset: self.state.scroll_offset,
             overlay: self.state.overlay().cloned(),
@@ -586,6 +616,7 @@ impl InteractiveTuiSession {
     fn undo_key(&mut self, before: Option<BeforeKey>) {
         if let Some(before) = before {
             self.state.composer = before.composer;
+            self.state.steering_queue = before.steering_queue;
             self.state.truncate_transcript(before.transcript_len);
             self.state.scroll_offset = before.scroll_offset;
             self.state.restore_overlay(before.overlay);
@@ -622,22 +653,38 @@ impl InteractiveTuiSession {
         );
     }
 
+    /// Enable or disable direct OSC 8 hyperlink writes according to probed terminal capabilities.
+    pub fn configure_terminal_hyperlinks(
+        &mut self,
+        caps: &crate::terminal_caps::TerminalCapabilities,
+    ) {
+        self.terminal_hyperlinks = caps
+            .osc8_hyperlinks
+            .then_some(write_osc8_hyperlinks_to_stdout);
+    }
+
+    /// Whether direct OSC 8 hyperlink emission is currently enabled on this session.
+    pub const fn terminal_hyperlinks_enabled(&self) -> bool {
+        self.terminal_hyperlinks.is_some()
+    }
+
     /// Run the interactive terminal session on the host TTY until `/quit` or `Ctrl+C`,
     /// restoring raw mode and alternate screen automatically via [`TerminalGuard`], and suspending
     /// terminal ownership cleanly during `Ctrl+G` external `$EDITOR` invocations.
     pub async fn run_terminal(&mut self) -> Result<(), InteractiveSessionError> {
-        self.run_terminal_from(TerminalGuard::enter).await
+        self.run_terminal_from(TerminalGuard::enter_with_mode).await
     }
 
     /// [`Self::run_terminal`] on the terminal that `enter` takes over, at the start and after each
     /// external editor.
     pub(super) async fn run_terminal_from(
         &mut self,
-        enter: fn() -> io::Result<TerminalGuard>,
+        enter: fn(ViewportMode) -> io::Result<TerminalGuard>,
     ) -> Result<(), InteractiveSessionError> {
+        let caps = crate::terminal_caps::TerminalCapabilities::probe_from_env();
         self.reduced_colors = env_lacks_true_color();
         self.terminal_clipboard = Some(clipboard::write_to_terminal);
-        self.terminal_hyperlinks = Some(write_osc8_hyperlinks_to_stdout);
+        self.configure_terminal_hyperlinks(&caps);
         let prev_lifecycle = std::mem::replace(&mut self.owns_terminal_lifecycle, true);
         let result = self.alternate_with_editor(enter).await;
         self.external_editor_tracker.clear_now();
@@ -649,20 +696,22 @@ impl InteractiveTuiSession {
     /// early with an error, so the caller resets what it has set for this time.
     async fn alternate_with_editor(
         &mut self,
-        enter: fn() -> io::Result<TerminalGuard>,
+        enter: fn(ViewportMode) -> io::Result<TerminalGuard>,
     ) -> Result<(), InteractiveSessionError> {
         let mut editor_guard: Option<ExternalEditorActiveGuard> = None;
         let mut signal_shield: Option<EditorSignalShield> = None;
 
         loop {
-            let mut guard = enter()?;
+            let viewport_mode = self.state.chrome.viewport_mode;
+            let mut guard = enter(viewport_mode)?;
             // Raw mode is restored: drop the editor guard to start the post-exit grace window
             // and release the signal shield.
             drop(editor_guard.take());
             let _ = signal_shield.take();
             let backend = CrosstermBackend::new(io::stdout());
-            let mut terminal: Terminal<CrosstermBackend<Stdout>> = Terminal::new(backend)?;
-            terminal.clear()?;
+            let terminal_rows = crossterm::terminal::size().map_or(24, |(_, rows)| rows);
+            let mut terminal: Terminal<CrosstermBackend<Stdout>> =
+                create_terminal_for_viewport(backend, viewport_mode, terminal_rows)?;
 
             let next_step = loop {
                 match self.event_loop(&mut terminal).await {

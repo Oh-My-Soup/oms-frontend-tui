@@ -5,7 +5,41 @@
 
 use oms_contracts::{BranchId, HostUiResponse, SessionId};
 
-use crate::{composer::ComposerAttachment, theme::ThinkingEffort};
+use crate::{composer::ComposerAttachment, overlay::SetupWizardResult, theme::ThinkingEffort};
+
+/// Mode argument parsed from `/reload [keep|tree]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ReloadMode {
+    /// Full config and extension reload (`/reload`).
+    #[default]
+    Full,
+    /// Reload config while keeping the current transcript and context (`/reload keep`).
+    Keep,
+    /// Reload config and re-hydrate the conversation branch tree (`/reload tree`).
+    Tree,
+}
+
+impl ReloadMode {
+    /// Parse an optional `/reload` argument (`""`, `"keep"`, `"tree"`).
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "full" => Ok(Self::Full),
+            "keep" => Ok(Self::Keep),
+            "tree" => Ok(Self::Tree),
+            other => Err(format!(
+                "Unknown `/reload` mode `{other}`. Expected `keep` or `tree`."
+            )),
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::Keep => "keep",
+            Self::Tree => "tree",
+        }
+    }
+}
 
 /// Tool output visibility state cycled by `Ctrl+Shift+O`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -101,6 +135,39 @@ pub enum TuiAction {
         detected_kind: String,
         allow_paste: bool,
     },
+    /// Steering message (`Ctrl+Enter`), which runs once the active turn has ended. `id` names it in
+    /// the [`SteeringQueue`](crate::SteeringQueue).
+    ///
+    /// The host answers with an [`InteractiveRuntimeUpdate::QueuedMessageLeft`] as soon as the
+    /// message does not wait any more. The same holds for [`Self::EnqueueFollowUp`].
+    ///
+    /// [`InteractiveRuntimeUpdate::QueuedMessageLeft`]: crate::InteractiveRuntimeUpdate::QueuedMessageLeft
+    SubmitSteering { id: u64, text: String },
+    /// Follow-up message (`Ctrl+Q`), which runs once the active turn has ended.
+    EnqueueFollowUp { id: u64, text: String },
+    /// The user wants the queued message with this `id` back in the composer (`Alt+Up`). The host
+    /// gives it back only if it still waits, so it never both runs and comes back.
+    DequeueToComposer { id: u64 },
+    /// Structured `/reload [keep|tree]` configuration reload action.
+    ReloadConfig { mode: ReloadMode },
+    /// Opened the visual branch graph picker (`Alt+B`).
+    OpenBranchGraph,
+    /// User chose a branch in the visual branch graph picker.
+    SwitchBranch { branch_id: BranchId },
+    /// Opened the `/open` interactive link browser overlay.
+    OpenLinkBrowser,
+    /// User activated a safe link from `/open`.
+    OpenLink { url: String, label: String },
+    /// Opened the interactive `/context` token breakdown + subagent tree overlay.
+    OpenContextInspector,
+    /// User injected a `/btw` side-panel answer as a steering prompt into the main session.
+    BtwInject { text: String },
+    /// User branched a `/btw` side-panel Q&A into the main conversation.
+    BtwBranch { question: String, answer: String },
+    /// User toggled Vim modal composer editing (`Alt+V` or `/settings vim`).
+    ToggleVimMode { enabled: bool },
+    /// User completed the 6-scene interactive first-run setup wizard.
+    CompleteSetup(SetupWizardResult),
 }
 
 /// Classification of a submitted composer draft.

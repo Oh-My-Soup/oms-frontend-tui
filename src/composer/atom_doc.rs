@@ -91,19 +91,39 @@ impl AtomFragment {
 
     /// Concatenate `self` followed by `other`, shifting `other`'s atom spans by `self.text.len()`.
     pub(crate) fn concat(&self, other: &Self) -> Self {
-        let offset = self.text.len();
-        let mut text = String::with_capacity(offset.saturating_add(other.text.len()));
-        text.push_str(&self.text);
-        text.push_str(&other.text);
-        let mut atoms = Vec::with_capacity(self.atoms.len().saturating_add(other.atoms.len()));
-        atoms.extend(self.atoms.iter().cloned());
-        for atom in &other.atoms {
-            let mut shifted = atom.clone();
-            shifted.byte_start = shifted.byte_start.saturating_add(offset);
-            shifted.byte_end = shifted.byte_end.saturating_add(offset);
-            atoms.push(shifted);
+        let mut joined = self.clone();
+        joined.append(other);
+        joined
+    }
+
+    /// Add a copy of `other` at the end.
+    pub(crate) fn append(&mut self, other: &Self) {
+        let offset = isize::try_from(self.text.len()).unwrap_or(isize::MAX);
+        self.text.push_str(&other.text);
+        self.atoms
+            .extend(other.atoms.iter().map(|atom| atom.shifted(offset)));
+    }
+
+    /// This fragment `times` times, with `separator` between the copies.
+    pub(crate) fn repeated(&self, times: usize, separator: &str) -> Self {
+        let mut repeated = Self::default();
+        for index in 0..times {
+            if index > 0 {
+                repeated.text.push_str(separator);
+            }
+            repeated.append(self);
         }
-        Self { text, atoms }
+        repeated
+    }
+
+    /// This fragment without the line breaks at both ends. No chip begins or ends with one.
+    pub(crate) fn without_outer_newlines(&self) -> Self {
+        let body = self.text.trim_start_matches('\n');
+        let cut = isize::try_from(self.text.len() - body.len()).unwrap_or(0);
+        Self {
+            text: body.trim_end_matches('\n').to_owned(),
+            atoms: self.atoms.iter().map(|atom| atom.shifted(-cut)).collect(),
+        }
     }
 }
 
@@ -313,6 +333,24 @@ impl AtomDocument {
         Some(atom.byte_start.saturating_add(new_len))
     }
 
+    /// Copy the range `[from..to]`, snapped outward over intersected atoms, together with its atoms.
+    pub(crate) fn fragment(&self, from: usize, to: usize) -> AtomFragment {
+        let (start, end) = self.snap_range(from, to);
+        let neg_start = isize::try_from(start)
+            .ok()
+            .and_then(isize::checked_neg)
+            .unwrap_or(0);
+        AtomFragment {
+            text: self.text.get(start..end).unwrap_or("").to_owned(),
+            atoms: self
+                .atoms
+                .iter()
+                .filter(|atom| atom.byte_start < end && atom.byte_end > start)
+                .map(|atom| atom.shifted(neg_start))
+                .collect(),
+        }
+    }
+
     /// Replace range `[from..to]` (snapping outward over intersected atoms) with plain text `insert`.
     /// Returns `(snapped_start, new_cursor_end, removed_text)`.
     pub fn replace_plain_range(
@@ -340,12 +378,7 @@ impl AtomDocument {
         } else {
             self.snap_range(from, to)
         };
-        let removed_text = self.text.get(start..end).unwrap_or("").to_owned();
-        let neg_start = isize::try_from(start)
-            .ok()
-            .and_then(isize::checked_neg)
-            .unwrap_or(0);
-        let mut removed_atoms = Vec::new();
+        let removed = self.fragment(start, end);
         let mut kept_atoms = Vec::with_capacity(self.atoms.len());
         let removed_len = end.saturating_sub(start);
         let inserted_len = insert.len();
@@ -362,20 +395,11 @@ impl AtomDocument {
                     .saturating_sub(removed_len)
                     .saturating_add(inserted_len);
                 kept_atoms.push(atom);
-            } else {
-                removed_atoms.push(atom.shifted(neg_start));
             }
         }
         self.text.replace_range(start..end, insert);
         self.atoms = kept_atoms;
-        (
-            start,
-            start.saturating_add(inserted_len),
-            AtomFragment {
-                text: removed_text,
-                atoms: removed_atoms,
-            },
-        )
+        (start, start.saturating_add(inserted_len), removed)
     }
 
     /// Replace range `[from..to]` (snapping outward over intersected atoms) with `fragment`,
