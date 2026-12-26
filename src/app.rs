@@ -596,6 +596,12 @@ impl TuiAppState {
         self.scroll_offset = 0;
     }
 
+    /// Restore a previously saved scroll offset, clearing any pending or overridden search jump.
+    pub(crate) fn restore_scroll_offset(&mut self, offset: usize) {
+        self.scroll_bounds.clear_jump();
+        self.scroll_offset = offset;
+    }
+
     /// Scroll the transcript so the entry at `entry_index` starts at the top of the viewport
     /// on the next layout pass.
     pub fn scroll_to_transcript_entry(&mut self, entry_index: usize) {

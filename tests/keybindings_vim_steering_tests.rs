@@ -4,10 +4,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::{
-    fs,
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::time::Duration;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use oms_contracts::{
@@ -16,14 +13,16 @@ use oms_contracts::{
     ResourceHandleId, RunId, SessionId, SpeculationClass, TurnId,
 };
 use oms_frontend_tui::{
-    ApprovalChoice, ApprovalIndicator, CustomWidgetSlot, DockSlotKind, JobLineEntry, JobStatus,
-    KeyActionId, KeyChord, KeyDispatchOutcome, KeybindingLoadError, KeybindingMap, KeybindingScope,
-    MAX_STEERING_QUEUE_ITEMS, Overlay, QueuedMessageOutcome, StatusAttachment, StatusBarInput,
-    StatusBarPreset, StatusSegmentId, StatusSegmentMetadata, StatusSegmentRegistry, SteeringKind,
-    SteeringQueue, SubagentHudEntry, SubagentStatus, ThinkingEffort, TodoStatus, TranscriptEntry,
-    TuiAction, TuiAppState, VimMode, VimOperator, buffer_to_string, dispatch_terminal_key,
+    ApprovalChoice, ApprovalIndicator, CustomWidgetSlot, DockSlotKind, InteractiveTuiSession,
+    JobLineEntry, JobStatus, KeyActionId, KeyChord, KeyDispatchOutcome, KeybindingLoadError,
+    KeybindingMap, KeybindingScope, MAX_STEERING_QUEUE_ITEMS, Overlay, QueuedMessageOutcome,
+    StatusAttachment, StatusBarInput, StatusBarPreset, StatusSegmentId, StatusSegmentMetadata,
+    StatusSegmentRegistry, SteeringKind, SteeringQueue, SubagentHudEntry, SubagentStatus,
+    ThinkingEffort, TodoStatus, TranscriptEntry, TrustedTuiApprovalChannel, TuiAction, TuiAppState,
+    UiChromeConfig, VimMode, VimOperator, WorkerRequest, buffer_to_string, dispatch_terminal_key,
     render_oh_my_soup_to_test_buffer, render_status_bar_with_preset,
 };
+use tokio::sync::mpsc;
 
 fn press(code: KeyCode) -> KeyEvent {
     KeyEvent::new(code, KeyModifiers::NONE)
@@ -45,15 +44,6 @@ fn type_keys(state: &mut TuiAppState, keys: &str) {
 
 fn screen(state: &TuiAppState, width: u16, height: u16) -> String {
     buffer_to_string(&render_oh_my_soup_to_test_buffer(state, width, height))
-}
-
-fn unique_temp_dir(label: &str) -> std::path::PathBuf {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |dur| dur.as_nanos());
-    let dir = std::env::temp_dir().join(format!("oms-tui-{label}-{}-{nanos}", std::process::id()));
-    fs::create_dir_all(&dir).expect("create temp test dir");
-    dir
 }
 
 fn sample_approval(id: &str) -> ApprovalRequest {
@@ -170,29 +160,50 @@ app.transcript.search: "ctrl+f"
 }
 
 #[test]
-fn keybindings_directory_loader_reads_yml_and_json_and_rejects_oversized_files() {
-    let dir = unique_temp_dir("kb");
-    // Missing file gracefully returns defaults
-    let default_map = KeybindingMap::load_from_dir(&dir).expect("missing file yields defaults");
-    assert_eq!(default_map, KeybindingMap::defaults());
+fn keybindings_yaml_loader_parses_yaml_and_json_returns_diagnostics_and_rejects_oversized_input() {
+    // Empty document gracefully yields defaults with zero warnings
+    let mut state = TuiAppState::oh_my_soup();
+    let empty_report = state
+        .load_keybindings_yaml("")
+        .expect("empty input yields defaults");
+    assert!(!empty_report.has_warnings());
+    assert_eq!(state.keybindings, KeybindingMap::defaults());
 
-    // Legacy JSON file loads cleanly
-    fs::write(dir.join("keybindings.json"), r#"{"app.retry": "f9"}"#).expect("write legacy json");
-    let json_map = KeybindingMap::load_from_dir(&dir).expect("load legacy json");
-    assert!(json_map.matches(KeyActionId::AppRetry, press(KeyCode::F(9))));
+    // Legacy JSON document parses cleanly with zero ambient file I/O
+    let json_report = state
+        .load_keybindings_yaml(r#"{"app.retry": "f9"}"#)
+        .expect("load legacy json");
+    assert!(!json_report.has_warnings());
+    assert!(
+        state
+            .keybindings
+            .matches(KeyActionId::AppRetry, press(KeyCode::F(9)))
+    );
 
-    // `keybindings.yml` takes priority over legacy `.json`
-    fs::write(dir.join("keybindings.yml"), "app.retry: f8\n").expect("write yml");
-    let yml_map = KeybindingMap::load_from_dir(&dir).expect("load yml");
-    assert!(yml_map.matches(KeyActionId::AppRetry, press(KeyCode::F(8))));
+    // Structured diagnostics report both unknown actions and same-scope conflicts
+    let diag_yaml = "app.retry: ctrl+t\napp.thinking.toggle: ctrl+t\nunknown.action: alt+x\n";
+    let report = state
+        .load_keybindings_yaml(diag_yaml)
+        .expect("load yaml with diagnostics");
+    assert!(report.has_warnings());
+    assert_eq!(report.unknown_actions, vec!["unknown.action".to_owned()]);
+    assert_eq!(report.conflicts.len(), 1);
+    assert_eq!(report.warning_messages().len(), 2);
 
-    // Oversized file fails closed
+    // Syntax error fails closed and leaves previous active keybindings intact
+    let prev = state.keybindings.clone();
+    assert!(matches!(
+        state.load_keybindings_yaml("not a valid line without colon\n"),
+        Err(KeybindingLoadError::Syntax { line: 1, .. })
+    ));
+    assert_eq!(state.keybindings, prev);
+
+    // Oversized input fails closed
     let huge = "a".repeat(oms_frontend_tui::MAX_KEYBINDINGS_FILE_BYTES + 16);
     assert_eq!(
         KeybindingMap::from_yaml_str(&huge),
         Err(KeybindingLoadError::FileTooLarge)
     );
-    fs::remove_dir_all(&dir).expect("clean up temp test dir");
 }
 
 // ============================================================================
@@ -282,10 +293,10 @@ fn vim_insert_append_open_line_visual_change_and_command_line_modes_work() {
     state.composer.set_text("hello world");
     type_keys(&mut state, "0");
 
-    // `cw` deletes "hello " and switches to Insert mode
+    // `cw` deletes "hello" (preserving the trailing space, like Vim `ce`) and switches to Insert
     type_keys(&mut state, "cw");
     assert_eq!(state.vim.mode(), VimMode::Insert);
-    type_keys(&mut state, "hi ");
+    type_keys(&mut state, "hi");
     dispatch_terminal_key(&mut state, press(KeyCode::Esc));
     assert_eq!(state.vim.mode(), VimMode::Normal);
     assert_eq!(state.composer.text(), "hi world");
@@ -387,45 +398,67 @@ fn a_queued_message_ends_up_in_exactly_one_place() {
     assert_eq!(state.transcript.len(), 1);
 }
 
-#[test]
-fn steering_and_followup_queues_render_above_composer_and_dequeue_with_alt_up() {
-    let mut state = TuiAppState::oh_my_soup();
+#[tokio::test]
+async fn steering_and_followup_queues_render_above_composer_and_dequeue_with_alt_up() {
+    let (_approval_tx, approval_driver, _ui_handle) =
+        TrustedTuiApprovalChannel::new_isolated(8, Duration::from_secs(2));
+    let (_update_tx, update_rx) = mpsc::channel(16);
+    let (prompt_tx, _prompt_rx) = mpsc::channel(16);
+    let (worker_tx, mut worker_rx) = mpsc::channel(16);
+    let mut session = InteractiveTuiSession::new(
+        UiChromeConfig::default(),
+        approval_driver,
+        update_rx,
+        prompt_tx,
+    )
+    .with_worker_request_tx(worker_tx);
+    session.state.enable_oh_my_soup();
     // Simulate active turn in flight
-    state.apply_event(&EngineEvent::TurnStarted {
+    session.state.apply_event(&EngineEvent::TurnStarted {
         session_id: SessionId::initial(),
         run_id: RunId::new(1),
         turn_id: TurnId::new(1),
     });
 
-    // `Ctrl+Q` queues follow-up when a turn is active and composer is non-empty
-    state.composer.set_text("write docs after turn finishes");
+    // `Ctrl+Q` queues follow-up when a worker is connected, a turn is active, and draft is a prompt
+    session
+        .state
+        .composer
+        .set_text("write docs after turn finishes");
+    assert!(!session.handle_key_event(ctrl('q')).await.unwrap());
     assert_eq!(
-        dispatch_terminal_key(&mut state, ctrl('q')),
-        KeyDispatchOutcome::Action(TuiAction::EnqueueFollowUp {
+        worker_rx.try_recv().unwrap(),
+        WorkerRequest::Action(TuiAction::EnqueueFollowUp {
             id: 1,
-            text: "write docs after turn finishes".to_owned()
+            text: "write docs after turn finishes".to_owned(),
         })
     );
-    assert!(state.composer.is_empty());
-    assert_eq!(state.steering_queue.follow_up_count(), 1);
+    assert!(session.state.composer.is_empty());
+    assert_eq!(session.state.steering_queue.follow_up_count(), 1);
 
-    // `Ctrl+Enter` queues a steering message
-    state.composer.set_text("stop and focus on parser.rs");
+    // `Ctrl+Enter` queues a steering message when a worker is connected
+    session
+        .state
+        .composer
+        .set_text("stop and focus on parser.rs");
+    assert!(
+        !session
+            .handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL))
+            .await
+            .unwrap()
+    );
     assert_eq!(
-        dispatch_terminal_key(
-            &mut state,
-            KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL)
-        ),
-        KeyDispatchOutcome::Action(TuiAction::SubmitSteering {
+        worker_rx.try_recv().unwrap(),
+        WorkerRequest::Action(TuiAction::SubmitSteering {
             id: 2,
-            text: "stop and focus on parser.rs".to_owned()
+            text: "stop and focus on parser.rs".to_owned(),
         })
     );
-    assert_eq!(state.steering_queue.steer_count(), 1);
-    assert_eq!(state.steering_queue.len(), 2);
+    assert_eq!(session.state.steering_queue.steer_count(), 1);
+    assert_eq!(session.state.steering_queue.len(), 2);
 
     // Pending queue widget renders visibly above the composer
-    let snap = screen(&state, 96, 28);
+    let snap = screen(&session.state, 96, 28);
     assert!(snap.contains("Steering after this turn · 1"), "{snap}");
     assert!(snap.contains("stop and focus on parser.rs"), "{snap}");
     assert!(snap.contains("After yield · 1"), "{snap}");
@@ -434,13 +467,19 @@ fn steering_and_followup_queues_render_above_composer_and_dequeue_with_alt_up() 
 
     // `Alt+Up` asks the host for the newest one. It can have started already, so until the answer
     // neither the queue nor the draft changes.
-    state.composer.set_text("half a thought");
-    assert_eq!(
-        dispatch_terminal_key(&mut state, KeyEvent::new(KeyCode::Up, KeyModifiers::ALT)),
-        KeyDispatchOutcome::Action(TuiAction::DequeueToComposer { id: 2 })
+    session.state.composer.set_text("half a thought");
+    assert!(
+        !session
+            .handle_key_event(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT))
+            .await
+            .unwrap()
     );
-    assert_eq!(state.composer.text(), "half a thought");
-    assert_eq!(state.steering_queue.len(), 2);
+    assert_eq!(
+        worker_rx.try_recv().unwrap(),
+        WorkerRequest::Action(TuiAction::DequeueToComposer { id: 2 })
+    );
+    assert_eq!(session.state.composer.text(), "half a thought");
+    assert_eq!(session.state.steering_queue.len(), 2);
 
     // Queue respects bounded capacity and prioritizes Steer over FollowUp when popping ready
     let mut bounded = SteeringQueue::new();

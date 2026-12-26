@@ -40,4 +40,7 @@ pub use self::{
     snapshot::{buffer_to_string, render_oh_my_soup_to_test_buffer, render_to_test_buffer},
     tool_card::COLLAPSED_TOOL_BODY_LIMIT,
 };
-pub(crate) use self::{markdown_inline::EntryHyperlink, palette::reduce_to_256_colors};
+pub(crate) use self::{
+    markdown_inline::{EntryHyperlink, parse_markdown_link},
+    palette::reduce_to_256_colors,
+};

@@ -13,30 +13,36 @@ use super::{
     kill_ring::{KillDirection, KillRing},
     undo::{UndoSnapshot, UndoStack},
 };
-use crate::{
-    overlay::SelectionStep,
-    slash::{PopupEntry, is_complete_without, slash_popup_entries},
-    tsp::sanitize_terminal_text,
-};
+use crate::tsp::sanitize_terminal_text;
 
 /// Maximum prompt history entries retained in memory (`CS-37`).
 const MAX_HISTORY_ENTRIES: usize = 512;
+
+/// Tracks whether edits are being coalesced into a single undo snapshot (e.g. one Vim Insert visit).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum UndoGroupState {
+    #[default]
+    Inactive,
+    Pending,
+    Recorded,
+}
 
 /// Multi-line cursor-aware composer editor state with readline editing, undo/redo,
 /// kill ring, atomic chips, attachments, prompt history, and live completion popups.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ComposerEditor {
-    doc: AtomDocument,
-    cursor_byte: usize,
+    pub(super) doc: AtomDocument,
+    pub(super) cursor_byte: usize,
     preferred_col: Option<usize>,
     history: Vec<String>,
     history_index: Option<usize>,
     saved_draft: Option<(AtomDocument, usize)>,
     /// The popup entry that a key has chosen.
-    popup_selected: Option<usize>,
-    popup_dismissed: bool,
+    pub(super) popup_selected: Option<usize>,
+    pub(super) popup_dismissed: bool,
     kill_ring: KillRing,
-    undo_stack: UndoStack,
+    pub(super) undo_stack: UndoStack,
+    undo_group: UndoGroupState,
     pending_char_jump: Option<CharJumpDirection>,
     raw_paste_armed: bool,
     attachments: Vec<ComposerAttachment>,
@@ -193,6 +199,7 @@ impl ComposerEditor {
 
     /// Replace the entire draft text and move the cursor to the end.
     pub fn set_text(&mut self, next: impl Into<String>) {
+        self.end_undo_group();
         self.record_undo();
         self.doc.set_plain_text(next.into());
         self.cursor_byte = self.doc.text().len();
@@ -496,6 +503,7 @@ impl ComposerEditor {
 
     /// Undo the most recent composer mutation (`Ctrl+-`). Returns `true` if a snapshot was restored.
     pub fn undo(&mut self) -> bool {
+        self.end_undo_group();
         let current = self.snapshot();
         let Some(prev) = self.undo_stack.undo(current) else {
             return false;
@@ -539,6 +547,7 @@ impl ComposerEditor {
 
     /// Redo the most recently undone composer mutation (`Ctrl+^`). Returns `true` if restored.
     pub fn redo(&mut self) -> bool {
+        self.end_undo_group();
         let current = self.snapshot();
         let Some(next) = self.undo_stack.redo(current) else {
             return false;
@@ -750,6 +759,7 @@ impl ComposerEditor {
     /// Consume and clear the current draft, expanding collapsed paste chips and recording
     /// non-empty text in bounded prompt history.
     pub fn take_submission(&mut self) -> String {
+        self.end_undo_group();
         let submitted = self.doc.expand_for_submission();
         if !submitted.trim().is_empty() {
             self.push_history_entry(submitted.clone());
@@ -759,126 +769,6 @@ impl ComposerEditor {
         submitted
     }
 
-    /// Dismiss the active completion popup (`Esc`).
-    pub fn dismiss_popup(&mut self) {
-        self.popup_dismissed = true;
-    }
-
-    /// Whether the popup was explicitly dismissed via `Esc`.
-    pub const fn is_popup_dismissed(&self) -> bool {
-        self.popup_dismissed
-    }
-
-    /// Compute all live-filtered `/` popup entries for the current draft.
-    pub fn matching_popup_items(&self) -> Vec<PopupEntry> {
-        let text = self.doc.text();
-        if self.popup_dismissed || !text.starts_with('/') || text.contains('\n') {
-            return Vec::new();
-        }
-        slash_popup_entries(text)
-    }
-
-    /// Whether the `/` slash-command completion popup is currently visible.
-    pub fn is_slash_popup_open(&self) -> bool {
-        !self.matching_popup_items().is_empty()
-    }
-
-    /// The entry that the popup highlights. `items` are the entries for the draft.
-    ///
-    /// The first one is highlighted without a key only if the draft needs it. If the draft is a
-    /// complete command, `Enter` runs just that.
-    pub(crate) fn highlighted(&self, items: &[PopupEntry]) -> Option<usize> {
-        let last = items.len().checked_sub(1)?;
-        match self.popup_selected {
-            Some(selected) => Some(selected.min(last)),
-            None => (!is_complete_without(self.doc.text(), items)).then_some(0),
-        }
-    }
-
-    /// Move the highlight in the popup (`Up` and `Down`) across `items`.
-    pub(crate) fn popup_step_items(
-        &mut self,
-        items: &[PopupEntry],
-        step: SelectionStep,
-        current: Option<&str>,
-    ) {
-        if items.is_empty() {
-            return;
-        }
-        let next = if let Some(selected) = self.highlighted(items) {
-            step.apply(selected, items.len())
-        } else {
-            let edge = if step == SelectionStep::Previous {
-                SelectionStep::Last
-            } else {
-                SelectionStep::First
-            };
-            current
-                .and_then(|value| {
-                    items
-                        .iter()
-                        .position(|item| item.label.split(' ').next_back() == Some(value))
-                })
-                .unwrap_or_else(|| edge.apply(0, items.len()))
-        };
-        self.popup_selected = Some(next);
-    }
-
-    /// Move the highlight in the `/` popup (`Up` and `Down`). If there is none yet, a list of
-    /// values starts at `current`, the value that is set now.
-    pub fn popup_step(&mut self, step: SelectionStep, current: Option<&str>) {
-        let items = self.matching_popup_items();
-        self.popup_step_items(&items, step, current);
-    }
-
-    /// Autocomplete the highlighted `/` popup entry into the editor (`Tab`).
-    pub fn popup_tab_complete(&mut self) -> bool {
-        let items = self.matching_popup_items();
-        let Some(entry) = self.highlighted(&items).and_then(|index| items.get(index)) else {
-            return false;
-        };
-        self.complete_draft(entry);
-        true
-    }
-
-    /// Accept the `/` popup on `Enter`:
-    /// - If something has to follow the highlighted entry (`/theme` or `/shape` without an
-    ///   argument), expands into `"/theme "` / `"/shape "` and returns `None` so the sub-option
-    ///   picker opens.
-    /// - Otherwise clears the composer and returns the command of the highlighted entry, or the
-    ///   draft if no entry is highlighted.
-    pub fn popup_enter_accept(&mut self) -> Option<String> {
-        let items = self.matching_popup_items();
-        self.popup_enter_accept_items(&items)
-    }
-
-    pub(crate) fn popup_enter_accept_items(&mut self, items: &[PopupEntry]) -> Option<String> {
-        if items.is_empty() {
-            return None;
-        }
-        let entry = self.highlighted(items).and_then(|index| items.get(index));
-        if let Some(entry) = entry.filter(|entry| entry.opens_sub_options) {
-            self.complete_draft(entry);
-            return None;
-        }
-        // `Tab` leaves room for an argument that can be left out.
-        let cmd = entry
-            .map_or(self.doc.text(), |entry| entry.completion.as_str())
-            .trim_end()
-            .to_owned();
-        self.push_history_entry(cmd.clone());
-        self.clear();
-        self.undo_stack.clear();
-        Some(cmd)
-    }
-
-    pub(crate) fn complete_draft(&mut self, entry: &PopupEntry) {
-        self.record_undo();
-        self.doc.set_plain_text(entry.completion.clone());
-        self.cursor_byte = self.doc.text().len();
-        self.after_mutation(true);
-    }
-
     /// Make the text that was submitted last the draft again, because it was refused.
     pub(crate) fn take_back_submission(&mut self) {
         if let Some(text) = self.history.pop() {
@@ -886,10 +776,22 @@ impl ComposerEditor {
         }
     }
 
-    /// Directly position the caret at `byte_pos`, snapped to a valid grapheme/atom boundary.
+    /// Group subsequent edits into a single undo step (e.g. one Vim Insert-mode visit).
+    pub(crate) fn begin_undo_group(&mut self) {
+        self.undo_group = UndoGroupState::Pending;
+    }
+
+    /// End any active undo group so future mutations record their own undo snapshots.
+    pub(crate) fn end_undo_group(&mut self) {
+        self.undo_group = UndoGroupState::Inactive;
+    }
+
+    /// Directly position the caret at `byte_pos`, snapping to a grapheme boundary first and
+    /// letting [`AtomDocument::clamp_cursor`] step cleanly across any intersected atomic chip in
+    /// the direction of travel.
     pub(crate) fn set_cursor_byte(&mut self, byte_pos: usize) {
         let prev = self.cursor_byte();
-        let snapped = self.clamped_grapheme_boundary(byte_pos);
+        let snapped = self.grapheme_boundary(byte_pos);
         self.cursor_byte = self.doc.clamp_cursor(snapped, prev);
         self.preferred_col = None;
         self.kill_ring.break_chain();
@@ -927,8 +829,8 @@ impl ComposerEditor {
     /// Delete `[start..end]` and return what was removed with its chips, recording an undo snapshot.
     pub(crate) fn delete_byte_range(&mut self, start: usize, end: usize) -> AtomFragment {
         let len = self.doc.text().len();
-        let clamped_start = self.clamped_grapheme_boundary(start.min(len));
-        let clamped_end = self.clamped_grapheme_boundary(end.min(len));
+        let clamped_start = self.grapheme_boundary(start.min(len));
+        let clamped_end = self.grapheme_boundary(end.min(len));
         if clamped_start >= clamped_end {
             return AtomFragment::default();
         }
@@ -941,7 +843,7 @@ impl ComposerEditor {
         removed
     }
 
-    fn push_history_entry(&mut self, entry: String) {
+    pub(super) fn push_history_entry(&mut self, entry: String) {
         if self.history.len() >= MAX_HISTORY_ENTRIES {
             self.history.remove(0);
         }
@@ -956,12 +858,17 @@ impl ComposerEditor {
         }
     }
 
-    fn record_undo(&mut self) {
+    pub(super) fn record_undo(&mut self) {
+        match self.undo_group {
+            UndoGroupState::Recorded => return,
+            UndoGroupState::Pending => self.undo_group = UndoGroupState::Recorded,
+            UndoGroupState::Inactive => {}
+        }
         let snap = self.snapshot();
         self.undo_stack.record(snap);
     }
 
-    fn after_mutation(&mut self, break_kill_chain: bool) {
+    pub(super) fn after_mutation(&mut self, break_kill_chain: bool) {
         self.preferred_col = None;
         self.popup_selected = None;
         self.popup_dismissed = false;
@@ -977,8 +884,10 @@ impl ComposerEditor {
         self.saved_draft = None;
     }
 
-    /// The last border between two grapheme clusters that is not behind `idx`.
-    fn clamped_grapheme_boundary(&self, idx: usize) -> usize {
+    /// The last grapheme cluster boundary at or before `idx`, without snapping out of atomic chips
+    /// so directional callers (`set_cursor_byte`, `delete_byte_range`) can let [`AtomDocument`]
+    /// handle chip traversal and range expansion accurately.
+    fn grapheme_boundary(&self, idx: usize) -> usize {
         let text = self.doc.text();
         let mut clamped = idx.min(text.len());
         while clamped > 0 && !text.is_char_boundary(clamped) {
@@ -986,10 +895,15 @@ impl ComposerEditor {
         }
         // Looks only at the text around the position, which can be far into a large paste.
         let mut cursor = GraphemeCursor::new(clamped, text.len(), true);
-        let grapheme_pos = match cursor.is_boundary(text, 0) {
+        match cursor.is_boundary(text, 0) {
             Ok(true) => clamped,
             _ => cursor.prev_boundary(text, 0).ok().flatten().unwrap_or(0),
-        };
+        }
+    }
+
+    /// The last border between two grapheme clusters that is not behind `idx`, outside any chip.
+    fn clamped_grapheme_boundary(&self, idx: usize) -> usize {
+        let grapheme_pos = self.grapheme_boundary(idx);
         self.doc.clamp_cursor(grapheme_pos, grapheme_pos)
     }
 }

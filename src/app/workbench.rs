@@ -5,7 +5,7 @@ use std::path::Path;
 
 use super::TuiAppState;
 use crate::{
-    keybindings::{KeyActionId, KeybindingLoadError, KeybindingMap},
+    keybindings::{KeyActionId, KeybindingLoadError, KeybindingLoadReport, KeybindingMap},
     overlay::{
         BranchGraphNode, BranchGraphOverlay, BtwPanelOverlay, ContextBreakdownCategory,
         ContextOverlay, CopyExtractKind, CopyExtractorOverlay, HotkeysOverlay, LinkBrowserOverlay,
@@ -20,28 +20,40 @@ use crate::{
 };
 
 impl TuiAppState {
-    /// Load user keybindings from a YAML/JSON string into this state's [`KeybindingMap`].
-    pub fn load_keybindings_yaml(&mut self, raw: &str) -> Result<(), KeybindingLoadError> {
-        self.keybindings = KeybindingMap::from_yaml_str(raw)?;
-        Ok(())
-    }
-
-    /// Load user keybindings from a config directory (`keybindings.yml` / `.yaml` / `.json`).
-    pub fn load_keybindings_dir(&mut self, dir: &Path) -> Result<(), KeybindingLoadError> {
-        self.keybindings = KeybindingMap::load_from_dir(dir)?;
-        Ok(())
+    /// Parse and apply user keybindings from a YAML/JSON string read by the host (zero ambient
+    /// file I/O per `CS-19`).
+    ///
+    /// Returns structured diagnostics ([`KeybindingLoadReport`]: unrecognized action names and
+    /// same-scope chord conflicts) on success, or [`KeybindingLoadError`] on syntax errors,
+    /// invalid chords, or safety-limit violations while leaving existing keybindings untouched.
+    pub fn load_keybindings_yaml(
+        &mut self,
+        raw: &str,
+    ) -> Result<KeybindingLoadReport, KeybindingLoadError> {
+        let map = KeybindingMap::from_yaml_str(raw)?;
+        let report = map.load_report();
+        self.keybindings = map;
+        Ok(report)
     }
 
     /// Enable or disable Vim modal composer editing, keeping `chrome.vim_mode` in sync.
     pub fn set_vim_mode(&mut self, enabled: bool) {
         self.chrome.vim_mode = enabled;
         self.vim.set_enabled(enabled);
+        self.composer.end_undo_group();
+        if enabled {
+            self.vim.clamp_editor_for_normal(&mut self.composer);
+        }
     }
 
     /// Toggle Vim modal composer editing and return the new enabled state.
     pub fn toggle_vim_mode(&mut self) -> bool {
         let next = self.vim.toggle_enabled();
         self.chrome.vim_mode = next;
+        self.composer.end_undo_group();
+        if next {
+            self.vim.clamp_editor_for_normal(&mut self.composer);
+        }
         next
     }
 
@@ -156,9 +168,11 @@ impl TuiAppState {
         self.show_overlay(Overlay::LinkBrowser(overlay));
     }
 
-    /// Open the 6-scene interactive first-run setup wizard.
+    /// Open the 6-scene interactive setup wizard initialized from current active settings.
     pub fn open_setup_wizard(&mut self) {
-        self.show_overlay(Overlay::SetupWizard(SetupWizardState::new()));
+        let wizard =
+            SetupWizardState::from_active(&self.chrome, &self.settings, self.vim.is_enabled());
+        self.show_overlay(Overlay::SetupWizard(wizard));
     }
 
     /// Apply the look and the keys of a completed [`SetupWizardResult`]. The status bar keeps the

@@ -61,7 +61,7 @@ pub(super) fn render_panel(
         Some(Overlay::SecretPaste(prompt)) => {
             return render_secret_paste_prompt(theme, prompt, width, max_height);
         }
-        Some(Overlay::Hotkeys(hotkeys)) => render_hotkeys_overlay(theme, hotkeys),
+        Some(Overlay::Hotkeys(hotkeys)) => render_hotkeys_overlay(theme, hotkeys, width),
         Some(Overlay::Context(ctx)) => render_context_overlay(theme, ctx, width),
         Some(Overlay::BranchGraph(graph)) => render_branch_graph_overlay(theme, state, graph),
         Some(Overlay::Btw(btw)) => {

@@ -7,7 +7,9 @@
 use std::fmt;
 
 use crate::{
+    app::UiChromeConfig,
     keybindings::KeybindingScope,
+    settings::{SettingKey, SettingsSnapshot},
     theme::{SymbolPreset, ThinkingEffort},
     tsp::sanitize_single_line,
 };
@@ -212,7 +214,7 @@ const EFFORTS: [ThinkingEffort; 7] = [
 
 const TOOL_PACKS: [&str; 4] = ["standard", "safe", "full", "none"];
 
-const OPTIONAL_MODULES: [&str; 4] = ["memory", "browser", "mcp", "mesh"];
+const OPTIONAL_MODULES: [&str; 4] = ["mnemopi", "browser", "mcp", "mesh"];
 
 const FEATURED_THEMES: [&str; 12] = [
     "dark",
@@ -229,20 +231,38 @@ const FEATURED_THEMES: [&str; 12] = [
     "dark-one",
 ];
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct InitialSetupSnapshot {
+    provider: String,
+    auth_idx: usize,
+    model_id: String,
+    effort_idx: usize,
+    tool_pack: String,
+    module_flags: [bool; 4],
+    theme_name: String,
+    symbol_idx: usize,
+    vim_enabled: bool,
+}
+
 /// Stateful 6-scene first-run interactive setup wizard.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SetupWizardState {
     scene: SetupWizardScene,
     provider_idx: usize,
+    provider: String,
+    auth_env_var: String,
     auth_idx: usize,
     model_idx: usize,
     model_id: String,
     effort_idx: usize,
     tool_pack_idx: usize,
+    tool_pack: String,
     module_flags: [bool; 4],
     theme_idx: usize,
+    theme_name: String,
     symbol_idx: usize,
     vim_enabled: bool,
+    initial: InitialSetupSnapshot,
     focused_row: usize,
     completed: bool,
 }
@@ -254,28 +274,226 @@ impl Default for SetupWizardState {
 }
 
 impl SetupWizardState {
-    /// Start a fresh 6-scene setup wizard at Scene 1 (`Welcome`).
+    /// Start a fresh 6-scene setup wizard at Scene 1 (`Welcome`) using built-in defaults.
     pub fn new() -> Self {
+        let provider = PROVIDERS[0].id.to_owned();
+        let auth_env_var = PROVIDERS[0].auth_env_var.to_owned();
+        let model_id = PROVIDERS[0]
+            .models
+            .first()
+            .copied()
+            .unwrap_or("claude-sonnet-4-5")
+            .to_owned();
+        let tool_pack = TOOL_PACKS[0].to_owned();
+        let theme_name = FEATURED_THEMES[0].to_owned();
+        let effort_idx = 4; // High
+        let symbol_idx = 0; // Unicode
+        let auth_idx = 0;
+        let module_flags = [false; 4];
+        let vim_enabled = false;
+        let initial = InitialSetupSnapshot {
+            provider: provider.clone(),
+            auth_idx,
+            model_id: model_id.clone(),
+            effort_idx,
+            tool_pack: tool_pack.clone(),
+            module_flags,
+            theme_name: theme_name.clone(),
+            symbol_idx,
+            vim_enabled,
+        };
         Self {
             scene: SetupWizardScene::Welcome,
             provider_idx: 0,
-            auth_idx: 0,
+            provider,
+            auth_env_var,
+            auth_idx,
             model_idx: 0,
-            model_id: PROVIDERS[0]
-                .models
-                .first()
-                .copied()
-                .unwrap_or("claude-sonnet-4-5")
-                .to_owned(),
-            effort_idx: 4,    // High
-            tool_pack_idx: 0, // standard
-            module_flags: [true, false, true, false],
-            theme_idx: 0,  // dark
-            symbol_idx: 0, // unicode
-            vim_enabled: false,
+            model_id,
+            effort_idx,
+            tool_pack_idx: 0,
+            tool_pack,
+            module_flags,
+            theme_idx: 0,
+            theme_name,
+            symbol_idx,
+            vim_enabled,
+            initial,
             focused_row: 0,
             completed: false,
         }
+    }
+
+    /// Start the 6-scene setup wizard pre-populated with the user's current active settings so
+    /// stepping through scenes with `Enter` never clobbers theme, symbols, Vim mode, provider,
+    /// model, thinking effort, or tool pack.
+    pub fn from_active(
+        chrome: &UiChromeConfig,
+        settings: &SettingsSnapshot,
+        vim_enabled: bool,
+    ) -> Self {
+        let setting_val = |key: SettingKey| -> Option<&str> {
+            settings
+                .rows
+                .iter()
+                .find(|row| row.key == key)
+                .map(|row| row.value.trim())
+                .filter(|val| !val.is_empty())
+        };
+
+        let raw_provider = setting_val(SettingKey::DefaultProvider)
+            .map(sanitize_single_line)
+            .filter(|val| !val.is_empty());
+        let (provider_idx, provider, auth_env_var, auth_idx) = match raw_provider {
+            Some(ref active) => {
+                if let Some(pos) = PROVIDERS
+                    .iter()
+                    .position(|preset| preset.id.eq_ignore_ascii_case(active))
+                {
+                    #[expect(
+                        clippy::indexing_slicing,
+                        reason = "pos came from PROVIDERS.iter().position()"
+                    )]
+                    let preset = &PROVIDERS[pos];
+                    let auth = if preset.id == "ollama" { 2 } else { 0 };
+                    (
+                        pos,
+                        preset.id.to_owned(),
+                        preset.auth_env_var.to_owned(),
+                        auth,
+                    )
+                } else {
+                    (0, active.clone(), env_var_for_provider(active), 0)
+                }
+            }
+            None => (
+                0,
+                PROVIDERS[0].id.to_owned(),
+                PROVIDERS[0].auth_env_var.to_owned(),
+                0,
+            ),
+        };
+
+        let preset_models = PROVIDERS
+            .get(provider_idx)
+            .map_or(&[][..], |preset| preset.models);
+        let raw_model = setting_val(SettingKey::DefaultModel)
+            .map(sanitize_single_line)
+            .filter(|val| !val.is_empty());
+        let (model_idx, model_id) = match raw_model {
+            Some(active) => {
+                let idx = preset_models
+                    .iter()
+                    .position(|&candidate| candidate.eq_ignore_ascii_case(&active))
+                    .unwrap_or(0);
+                (idx, active)
+            }
+            None => (
+                0,
+                preset_models
+                    .first()
+                    .copied()
+                    .unwrap_or("claude-sonnet-4-5")
+                    .to_owned(),
+            ),
+        };
+
+        let active_effort = setting_val(SettingKey::ThinkingEffort)
+            .and_then(ThinkingEffort::parse)
+            .unwrap_or(chrome.thinking_effort);
+        let effort_idx = EFFORTS
+            .iter()
+            .position(|&effort| effort == active_effort)
+            .unwrap_or(4);
+
+        let raw_pack = setting_val(SettingKey::ToolPack)
+            .map(sanitize_single_line)
+            .filter(|val| !val.is_empty());
+        let (tool_pack_idx, tool_pack) = match raw_pack {
+            Some(active) => {
+                if let Some(pos) = TOOL_PACKS
+                    .iter()
+                    .position(|&pack| pack.eq_ignore_ascii_case(&active))
+                {
+                    #[expect(
+                        clippy::indexing_slicing,
+                        reason = "pos came from TOOL_PACKS.iter().position()"
+                    )]
+                    (pos, TOOL_PACKS[pos].to_owned())
+                } else {
+                    (0, active)
+                }
+            }
+            None => (0, TOOL_PACKS[0].to_owned()),
+        };
+
+        let raw_theme = sanitize_single_line(&chrome.theme_name);
+        let (theme_idx, theme_name) = if raw_theme.is_empty() {
+            (0, FEATURED_THEMES[0].to_owned())
+        } else if let Some(pos) = FEATURED_THEMES
+            .iter()
+            .position(|&name| name.eq_ignore_ascii_case(&raw_theme))
+        {
+            #[expect(
+                clippy::indexing_slicing,
+                reason = "pos came from FEATURED_THEMES.iter().position()"
+            )]
+            (pos, FEATURED_THEMES[pos].to_owned())
+        } else {
+            (0, raw_theme)
+        };
+
+        let symbol_idx = SymbolPreset::ALL
+            .iter()
+            .position(|&preset| preset == chrome.symbol_preset)
+            .unwrap_or(0);
+        let effective_vim = vim_enabled || chrome.vim_mode;
+        let module_flags = [false; 4];
+
+        let initial = InitialSetupSnapshot {
+            provider: provider.clone(),
+            auth_idx,
+            model_id: model_id.clone(),
+            effort_idx,
+            tool_pack: tool_pack.clone(),
+            module_flags,
+            theme_name: theme_name.clone(),
+            symbol_idx,
+            vim_enabled: effective_vim,
+        };
+        Self {
+            scene: SetupWizardScene::Welcome,
+            provider_idx,
+            provider,
+            auth_env_var,
+            auth_idx,
+            model_idx,
+            model_id,
+            effort_idx,
+            tool_pack_idx,
+            tool_pack,
+            module_flags,
+            theme_idx,
+            theme_name,
+            symbol_idx,
+            vim_enabled: effective_vim,
+            initial,
+            focused_row: 0,
+            completed: false,
+        }
+    }
+
+    /// Whether the user has modified at least one setting compared to the initial active values.
+    pub fn has_changes(&self) -> bool {
+        self.provider != self.initial.provider
+            || self.auth_idx != self.initial.auth_idx
+            || self.model_id != self.initial.model_id
+            || self.effort_idx != self.initial.effort_idx
+            || self.tool_pack != self.initial.tool_pack
+            || self.module_flags != self.initial.module_flags
+            || self.theme_name != self.initial.theme_name
+            || self.symbol_idx != self.initial.symbol_idx
+            || self.vim_enabled != self.initial.vim_enabled
     }
 
     pub const fn scene(&self) -> SetupWizardScene {
@@ -352,13 +570,14 @@ impl SetupWizardState {
                 0 => {
                     self.provider_idx = step_index(self.provider_idx, PROVIDERS.len(), forward);
                     self.model_idx = 0;
-                    if let Some(default_model) = PROVIDERS
-                        .get(self.provider_idx)
-                        .and_then(|preset| preset.models.first())
-                    {
-                        (*default_model).clone_into(&mut self.model_id);
+                    if let Some(preset) = PROVIDERS.get(self.provider_idx) {
+                        preset.id.clone_into(&mut self.provider);
+                        preset.auth_env_var.clone_into(&mut self.auth_env_var);
+                        if let Some(default_model) = preset.models.first() {
+                            (*default_model).clone_into(&mut self.model_id);
+                        }
                     }
-                    if self.selected_provider() == "ollama" {
+                    if self.provider == "ollama" {
                         self.auth_idx = 2; // LocalEndpoint
                     }
                 }
@@ -386,6 +605,9 @@ impl SetupWizardState {
             SetupWizardScene::ModulesTools => match self.focused_row {
                 0 => {
                     self.tool_pack_idx = step_index(self.tool_pack_idx, TOOL_PACKS.len(), forward);
+                    if let Some(&next_pack) = TOOL_PACKS.get(self.tool_pack_idx) {
+                        next_pack.clone_into(&mut self.tool_pack);
+                    }
                 }
                 row => {
                     let mod_idx = row.saturating_sub(1);
@@ -397,6 +619,9 @@ impl SetupWizardState {
             SetupWizardScene::ThemeKeybindings => match self.focused_row {
                 0 => {
                     self.theme_idx = step_index(self.theme_idx, FEATURED_THEMES.len(), forward);
+                    if let Some(&next_theme) = FEATURED_THEMES.get(self.theme_idx) {
+                        next_theme.clone_into(&mut self.theme_name);
+                    }
                 }
                 1 => {
                     self.symbol_idx = step_index(self.symbol_idx, SymbolPreset::ALL.len(), forward);
@@ -422,16 +647,12 @@ impl SetupWizardState {
         }
     }
 
-    pub fn selected_provider(&self) -> &'static str {
-        PROVIDERS
-            .get(self.provider_idx)
-            .map_or("anthropic", |entry| entry.id)
+    pub fn selected_provider(&self) -> &str {
+        &self.provider
     }
 
-    pub fn selected_auth_env_var(&self) -> &'static str {
-        PROVIDERS
-            .get(self.provider_idx)
-            .map_or("ANTHROPIC_API_KEY", |entry| entry.auth_env_var)
+    pub fn selected_auth_env_var(&self) -> &str {
+        &self.auth_env_var
     }
 
     pub fn selected_auth_method(&self) -> SetupAuthMethod {
@@ -452,11 +673,8 @@ impl SetupWizardState {
             .unwrap_or(ThinkingEffort::High)
     }
 
-    pub fn selected_tool_pack(&self) -> &'static str {
-        TOOL_PACKS
-            .get(self.tool_pack_idx)
-            .copied()
-            .unwrap_or("standard")
+    pub fn selected_tool_pack(&self) -> &str {
+        &self.tool_pack
     }
 
     pub fn enabled_modules(&self) -> Vec<String> {
@@ -468,11 +686,8 @@ impl SetupWizardState {
             .collect()
     }
 
-    pub fn selected_theme_name(&self) -> &'static str {
-        FEATURED_THEMES
-            .get(self.theme_idx)
-            .copied()
-            .unwrap_or("dark")
+    pub fn selected_theme_name(&self) -> &str {
+        &self.theme_name
     }
 
     pub fn selected_symbol_preset(&self) -> SymbolPreset {
@@ -614,6 +829,24 @@ impl SetupWizardState {
             SetupWizardScene::ThemeKeybindings => 3,
             SetupWizardScene::Confirm => 4,
         }
+    }
+}
+
+fn env_var_for_provider(provider: &str) -> String {
+    let upper: String = provider
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() {
+                ch.to_ascii_uppercase()
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if upper.is_empty() {
+        "OMS_API_KEY".to_owned()
+    } else {
+        format!("{upper}_API_KEY")
     }
 }
 

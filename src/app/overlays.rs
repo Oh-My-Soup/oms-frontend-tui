@@ -36,13 +36,20 @@ impl TuiAppState {
     }
 
     /// Whether the open panel asks to confirm something that cannot be taken back: to insert a
-    /// pasted secret, or to delete a session.
+    /// pasted secret, to delete a session, or to apply changes on the setup wizard confirm scene.
     pub(crate) fn overlay_asks_to_confirm(&self) -> bool {
         match &self.overlay {
             Some(Overlay::SecretPaste(_)) => true,
             Some(Overlay::Sessions(picker)) => picker.pending_delete().is_some(),
+            Some(Overlay::SetupWizard(wizard)) => wizard.can_finish(),
             _ => false,
         }
+    }
+
+    /// Record a new distinct confirmation prompt within the currently open overlay so the answer
+    /// guard enforces a fresh settle window (e.g. entering Setup Wizard Scene 6 `Confirm`).
+    pub(crate) fn bump_overlay_question(&mut self) {
+        self.overlays_opened = self.overlays_opened.saturating_add(1);
     }
 
     /// Ask whether to delete the selected session. Each time is a question of its own, because it
@@ -110,6 +117,7 @@ impl TuiAppState {
 
     /// Open the `Alt+/` interactive transcript search overlay, recording current scroll offset.
     pub fn open_transcript_search(&mut self) {
+        self.clamp_scroll_to_last_layout();
         let search = TranscriptSearchOverlay::from_transcript_with_scroll(
             &self.transcript,
             self.scroll_offset,

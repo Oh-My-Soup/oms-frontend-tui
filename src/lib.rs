@@ -88,8 +88,8 @@ pub use dock_hud::{
 };
 pub use keybindings::{
     HotkeyDisplayRow, KeyActionId, KeyChord, KeyChordParseError, KeybindingConflict,
-    KeybindingLoadError, KeybindingMap, KeybindingScope, MAX_KEYBINDING_ENTRIES,
-    MAX_KEYBINDINGS_FILE_BYTES,
+    KeybindingLoadError, KeybindingLoadReport, KeybindingMap, KeybindingScope,
+    MAX_KEYBINDING_ENTRIES, MAX_KEYBINDINGS_FILE_BYTES,
 };
 pub use notifications::{
     MAX_NOTIFICATION_TEXT_BYTES, MAX_OSC99_ID_LEN, NotificationUrgency, TerminalNotification,
@@ -100,7 +100,7 @@ pub use overlay::{
     BranchGraphNode, BranchGraphOverlay, BranchGraphRow, BtwPanelOverlay, BtwStatus,
     ContextBreakdownCategory, ContextOverlay, ContextOverlayTab, CopyExtractKind,
     CopyExtractorOverlay, ExtractedCopyItem, ExtractedLink, FilterInput, HistorySearchOverlay,
-    HostUiDialogState, HotkeysOverlay, KeybindingProfile, LinkBrowserOverlay,
+    HostUiDialogState, HotkeyOverlayRow, HotkeysOverlay, KeybindingProfile, LinkBrowserOverlay,
     MAX_BRANCH_GRAPH_NODES, MAX_BTW_ANSWER_BYTES, MAX_CONTEXT_CATEGORIES, MAX_COPY_ITEMS,
     MAX_LINK_BROWSER_ITEMS, MAX_MODEL_PICKER_ENTRIES, MAX_REWIND_ENTRIES, MAX_SUBAGENT_TREE_NODES,
     MAX_TRANSCRIPT_SEARCH_MATCHES, MAX_TREE_OVERLAY_NODES, ModelPicker, ModelPickerEntry, Overlay,

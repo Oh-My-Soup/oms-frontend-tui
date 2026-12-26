@@ -8,7 +8,7 @@
 
 use std::{
     fs,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -16,15 +16,17 @@ use oms_contracts::{
     EffectLifecycleState, EngineEvent, HostUiRequest, LogicalCallId, RunId, SessionId, TurnId,
 };
 use oms_frontend_tui::{
-    ApprovalIndicator, ComposerShapeId, CustomWidgetSlot, KeyActionId, KeyChord,
-    KeyDispatchOutcome, KeybindingLoadError, KeybindingMap, KeybindingScope,
-    MAX_CUSTOM_WIDGET_LINES, MAX_STEERING_QUEUE_ITEMS, OmsTheme, Overlay, SettingKey, SettingsTab,
-    SetupWizardScene, StatusAttachment, StatusBarInput, StatusBarPreset, StatusSegmentId,
-    StatusSegmentMetadata, StatusSegmentRegistry, SteeringKind, ThemeError, ThinkingEffort,
-    ToolExecutionView, ToolLineKind, ToolOutputVisibility, ToolPresenterRegistry, TranscriptEntry,
-    TuiAction, TuiAppState, buffer_to_string, dispatch_terminal_key, load_custom_theme_from_dir,
-    render_oh_my_soup_to_test_buffer, render_status_bar_with_preset,
+    ApprovalIndicator, ComposerShapeId, CustomWidgetSlot, InteractiveTuiSession, KeyActionId,
+    KeyChord, KeyDispatchOutcome, KeybindingMap, KeybindingScope, MAX_CUSTOM_WIDGET_LINES,
+    MAX_STEERING_QUEUE_ITEMS, OmsTheme, Overlay, SettingKey, SettingsTab, SetupWizardScene,
+    StatusAttachment, StatusBarInput, StatusBarPreset, StatusSegmentId, StatusSegmentMetadata,
+    StatusSegmentRegistry, SteeringKind, ThemeError, ThinkingEffort, ToolExecutionView,
+    ToolLineKind, ToolOutputVisibility, ToolPresenterRegistry, TranscriptEntry,
+    TrustedTuiApprovalChannel, TuiAction, TuiAppState, UiChromeConfig, buffer_to_string,
+    dispatch_terminal_key, load_custom_theme_from_dir, render_oh_my_soup_to_test_buffer,
+    render_status_bar_with_preset,
 };
+use tokio::sync::mpsc;
 use unicode_width::UnicodeWidthStr;
 
 fn press(code: KeyCode) -> KeyEvent {
@@ -295,7 +297,7 @@ fn vim_normal_ctrl_r_redoes_through_terminal_dispatch_and_gg_g_clear_operator_co
     state.composer.set_text("line1\nline2\nline3\nline4");
 
     // Delete word (`dw`), undo (`u`), then `Ctrl+R` through `dispatch_terminal_key` must redo
-    // rather than opening HistorySearch!
+    // rather than opening HistorySearch! (`dw` on the last word of a line preserves `\n`.)
     type_keys(&mut state, "ggdwu");
     assert_eq!(state.composer.text(), "line1\nline2\nline3\nline4");
     assert_eq!(
@@ -306,7 +308,7 @@ fn vim_normal_ctrl_r_redoes_through_terminal_dispatch_and_gg_g_clear_operator_co
         state.overlay().is_none(),
         "Ctrl+R in Vim Normal mode must not open HistorySearch"
     );
-    assert_eq!(state.composer.text(), "line2\nline3\nline4");
+    assert_eq!(state.composer.text(), "\nline2\nline3\nline4");
 
     // In Insert mode, `Ctrl+R` still opens HistorySearch.
     type_keys(&mut state, "i");
@@ -380,10 +382,22 @@ fn ctrl_q_exits_cleanly_while_any_overlay_or_host_ui_dialog_is_open() {
 // Steering queue full / rejected input preserves composer draft
 // ============================================================================
 
-#[test]
-fn steering_and_followup_dispatch_preserve_draft_when_queue_is_full_or_rejects_text() {
-    let mut state = TuiAppState::oh_my_soup();
-    state.apply_event(&EngineEvent::TurnStarted {
+#[tokio::test]
+async fn steering_and_followup_dispatch_preserve_draft_when_queue_is_full_or_rejects_text() {
+    let (_approval_tx, approval_driver, _ui_handle) =
+        TrustedTuiApprovalChannel::new_isolated(8, Duration::from_secs(2));
+    let (_update_tx, update_rx) = mpsc::channel(16);
+    let (prompt_tx, _prompt_rx) = mpsc::channel(16);
+    let (worker_tx, mut worker_rx) = mpsc::channel(16);
+    let mut session = InteractiveTuiSession::new(
+        UiChromeConfig::default(),
+        approval_driver,
+        update_rx,
+        prompt_tx,
+    )
+    .with_worker_request_tx(worker_tx);
+    session.state.enable_oh_my_soup();
+    session.state.apply_event(&EngineEvent::TurnStarted {
         session_id: SessionId::initial(),
         run_id: RunId::new(1),
         turn_id: TurnId::new(1),
@@ -391,40 +405,48 @@ fn steering_and_followup_dispatch_preserve_draft_when_queue_is_full_or_rejects_t
 
     for idx in 0..MAX_STEERING_QUEUE_ITEMS {
         assert!(
-            state
+            session
+                .state
                 .enqueue_steering(SteeringKind::FollowUp, format!("queued {idx}"))
                 .is_some()
         );
     }
 
     // Queue full: `Ctrl+Enter` (Steer) and `Ctrl+Q` (FollowUp) MUST keep the draft intact!
-    state.composer.set_text("precious unsent steering draft");
-    assert_eq!(
-        dispatch_terminal_key(
-            &mut state,
-            KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL)
-        ),
-        KeyDispatchOutcome::None
+    session
+        .state
+        .composer
+        .set_text("precious unsent steering draft");
+    assert!(
+        !session
+            .handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL))
+            .await
+            .unwrap()
     );
-    assert_eq!(state.composer.text(), "precious unsent steering draft");
+    assert_eq!(
+        session.state.composer.text(),
+        "precious unsent steering draft"
+    );
+    assert!(worker_rx.try_recv().is_err());
 
+    assert!(!session.handle_key_event(ctrl('q')).await.unwrap());
     assert_eq!(
-        dispatch_terminal_key(&mut state, ctrl('q')),
-        KeyDispatchOutcome::None
+        session.state.composer.text(),
+        "precious unsent steering draft"
     );
-    assert_eq!(state.composer.text(), "precious unsent steering draft");
+    assert!(worker_rx.try_recv().is_err());
 
     // Whitespace-only draft rejected by queue also stays intact instead of being silently cleared.
-    state.steering_queue.clear();
-    state.composer.set_text("   ");
-    assert_eq!(
-        dispatch_terminal_key(
-            &mut state,
-            KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL)
-        ),
-        KeyDispatchOutcome::None
+    session.state.steering_queue.clear();
+    session.state.composer.set_text("   ");
+    assert!(
+        !session
+            .handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL))
+            .await
+            .unwrap()
     );
-    assert_eq!(state.composer.text(), "   ");
+    assert_eq!(session.state.composer.text(), "   ");
+    assert!(worker_rx.try_recv().is_err());
 }
 
 // ============================================================================
@@ -576,7 +598,7 @@ fn custom_hud_slots_and_tool_presenters_sanitize_escapes_and_render_presenter_fi
     assert!(stored.lines.iter().all(|line| !line.contains('\x1b')));
 
     // `ToolPresenterRegistry::present` sanitizes output, details, progress, artifacts, summary,
-    // and shell/fetch badges.
+    // and shell/fetch badges using realistic structured tool detail fields.
     let reg = ToolPresenterRegistry::with_builtins();
     let theme = OmsTheme::dark();
     let shell_tool = ToolExecutionView {
@@ -591,8 +613,9 @@ fn custom_hud_slots_and_tool_presenters_sanitize_escapes_and_render_presenter_fi
                 .to_owned(),
         ],
         details_lines: vec![
-            "command: cargo \x1b[31mtest\x1b[0m".to_owned(),
+            "cwd: /work/\x1b[31mrepo\x1b[0m".to_owned(),
             "exit_code: 0\x1b]52;c;ZXZpbA==\x07".to_owned(),
+            "sandbox: workspace".to_owned(),
         ],
         artifacts: vec!["report\x1b[31m.txt".to_owned()],
         is_error: false,
@@ -649,7 +672,7 @@ fn custom_hud_slots_and_tool_presenters_sanitize_escapes_and_render_presenter_fi
     let snap = buffer_to_string(&buf);
     assert!(!snap.contains('\x1b'), "escape leaked into screen:\n{snap}");
     assert!(
-        snap.contains("cargo test"),
+        snap.contains("/work/repo"),
         "missing presenter subtitle:\n{snap}"
     );
     assert!(snap.contains("exit 0"), "missing presenter badge:\n{snap}");
@@ -735,7 +758,8 @@ fn theme_and_keybinding_loaders_reject_drive_prefixes_symlinks_and_deep_var_chai
         "expected bounded depth error, got {res:?}"
     );
 
-    // 3. Symlinks and directories fail closed on Unix for both theme and keybinding loaders.
+    // 3. Symlinks and directories fail closed on Unix for custom theme loader (keybinding loading
+    //    accepts host-read text via `from_yaml_str` with zero ambient file I/O per `CS-19`).
     #[cfg(unix)]
     {
         use std::os::unix::fs::symlink;
@@ -748,19 +772,6 @@ fn theme_and_keybinding_loaders_reject_drive_prefixes_symlinks_and_deep_var_chai
             load_custom_theme_from_dir(&dir, "linked"),
             Err(ThemeError::Io(_))
         ));
-
-        let target_kb = dir.join("real-kb.yml");
-        fs::write(&target_kb, "app.retry: f9\n").expect("write real kb");
-        let link_kb = dir.join("keybindings.yml");
-        symlink(&target_kb, &link_kb).expect("create kb symlink");
-        assert!(matches!(
-            KeybindingMap::load_from_path(&link_kb),
-            Err(KeybindingLoadError::Io(_))
-        ));
-        assert!(matches!(
-            KeybindingMap::load_from_dir(&dir),
-            Err(KeybindingLoadError::Io(_))
-        ));
     }
 
     // Directories are also rejected fail-closed.
@@ -769,10 +780,6 @@ fn theme_and_keybinding_loaders_reject_drive_prefixes_symlinks_and_deep_var_chai
     assert!(matches!(
         load_custom_theme_from_dir(&dir, "dir_theme"),
         Err(ThemeError::Io(_))
-    ));
-    assert!(matches!(
-        KeybindingMap::load_from_path(&sub_dir),
-        Err(KeybindingLoadError::Io(_))
     ));
 
     fs::remove_dir_all(&dir).expect("clean up sec temp dir");

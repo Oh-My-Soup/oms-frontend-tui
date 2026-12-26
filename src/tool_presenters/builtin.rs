@@ -482,14 +482,107 @@ pub(super) fn pick_icon(spec: &PresenterSpec, theme: &OmsTheme) -> &'static str 
     }
 }
 
+/// Look up the first non-empty top-level detail value matching any key in `keys` (evaluated in
+/// `keys` priority order). Ignores indented nested fields so e.g. `entries[0].path` never shadows
+/// top-level `pattern` or `path`.
 pub(super) fn detail_value<'a>(tool: &'a ToolExecutionView, keys: &[&str]) -> Option<&'a str> {
+    for key in keys {
+        for line in &tool.details_lines {
+            if line.starts_with(char::is_whitespace) {
+                continue;
+            }
+            if let Some((lhs, rhs)) = line.split_once(':') {
+                if lhs.trim().eq_ignore_ascii_case(key) {
+                    let val = rhs.trim();
+                    if !val.is_empty() {
+                        return Some(val);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Parse a non-negative integer from a top-level structured detail field.
+pub(super) fn detail_usize(tool: &ToolExecutionView, keys: &[&str]) -> Option<usize> {
+    detail_value(tool, keys)?.parse::<usize>().ok()
+}
+
+/// Extract structured `(added_lines, removed_lines)` totals from top-level fields or by summing
+/// per-file entries inside the top-level `diff_previews:` section. Returns `None` when the tool
+/// did not report structured diff line counts.
+pub(super) fn detail_diff_counts(tool: &ToolExecutionView) -> Option<(usize, usize)> {
+    let top_added = detail_usize(tool, &["added_lines"]);
+    let top_removed = detail_usize(tool, &["removed_lines"]);
+    if top_added.is_some() || top_removed.is_some() {
+        return Some((top_added.unwrap_or(0), top_removed.unwrap_or(0)));
+    }
+
+    let mut in_diff_previews = false;
+    let mut found_any = false;
+    let mut total_added = 0usize;
+    let mut total_removed = 0usize;
+
     for line in &tool.details_lines {
-        if let Some((lhs, rhs)) = line.split_once(':') {
-            let trimmed_key = lhs.trim();
-            if keys.iter().any(|key| trimmed_key.eq_ignore_ascii_case(key)) {
-                let val = rhs.trim().trim_matches('"');
-                if !val.is_empty() {
-                    return Some(val);
+        if !line.starts_with(char::is_whitespace) {
+            in_diff_previews = line
+                .split_once(':')
+                .is_some_and(|(lhs, rhs)| lhs.trim() == "diff_previews" && rhs.trim().is_empty());
+            continue;
+        }
+        if !in_diff_previews {
+            continue;
+        }
+        // Direct fields of `diff_previews[i]` are indented by 4 spaces in `format_details_within`.
+        if let Some(rest) = line.strip_prefix("    ") {
+            if rest.starts_with(char::is_whitespace) {
+                continue;
+            }
+            if let Some((lhs, rhs)) = rest.split_once(':') {
+                let key = lhs.trim();
+                if key == "added_lines" {
+                    if let Ok(n) = rhs.trim().parse::<usize>() {
+                        total_added = total_added.saturating_add(n);
+                        found_any = true;
+                    }
+                } else if key == "removed_lines" {
+                    if let Ok(n) = rhs.trim().parse::<usize>() {
+                        total_removed = total_removed.saturating_add(n);
+                        found_any = true;
+                    }
+                }
+            }
+        }
+    }
+
+    found_any.then_some((total_added, total_removed))
+}
+
+/// Extract the first edited file path from top-level `files:` or `diff_previews:` arrays when an
+/// edit tool omits a top-level `path` key.
+pub(super) fn first_edit_target_path(tool: &ToolExecutionView) -> Option<&str> {
+    let mut in_section = false;
+    for line in &tool.details_lines {
+        if !line.starts_with(char::is_whitespace) {
+            in_section = line.split_once(':').is_some_and(|(lhs, rhs)| {
+                matches!(lhs.trim(), "files" | "diff_previews") && rhs.trim().is_empty()
+            });
+            continue;
+        }
+        if !in_section {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("    ") {
+            if rest.starts_with(char::is_whitespace) {
+                continue;
+            }
+            if let Some((lhs, rhs)) = rest.split_once(':') {
+                if lhs.trim() == "path" {
+                    let val = rhs.trim();
+                    if !val.is_empty() {
+                        return Some(val);
+                    }
                 }
             }
         }
@@ -550,26 +643,6 @@ fn classify_output_line(line: &str, default_kind: ToolLineKind) -> ToolLineKind 
     } else {
         default_kind
     }
-}
-
-pub(super) fn count_diff_stats(lines: &[PresentedToolLine]) -> (usize, usize) {
-    let mut added = 0usize;
-    let mut removed = 0usize;
-    for line in lines {
-        match line.kind {
-            ToolLineKind::Added => added = added.saturating_add(1),
-            ToolLineKind::Removed => removed = removed.saturating_add(1),
-            _ => {}
-        }
-    }
-    (added, removed)
-}
-
-pub(super) fn count_output_lines(tool: &ToolExecutionView) -> usize {
-    tool.output_text
-        .iter()
-        .map(|chunk| chunk.split('\n').count())
-        .sum()
 }
 
 pub(super) fn build_standard_card(

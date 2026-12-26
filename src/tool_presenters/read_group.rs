@@ -153,18 +153,10 @@ fn is_collapsible_completed_read(entry: &TranscriptEntry) -> bool {
 }
 
 fn extract_read_path(tool: &ToolExecutionView) -> String {
-    for line in &tool.details_lines {
-        if let Some((lhs, rhs)) = line.split_once(':') {
-            let key = lhs.trim();
-            if key.eq_ignore_ascii_case("path")
-                || key.eq_ignore_ascii_case("file_path")
-                || key.eq_ignore_ascii_case("file")
-            {
-                let cleaned = sanitize_single_line(rhs.trim().trim_matches('"'));
-                if !cleaned.is_empty() {
-                    return cleaned;
-                }
-            }
+    if let Some(val) = super::builtin::detail_value(tool, &["path", "file_path", "file"]) {
+        let cleaned = sanitize_single_line(val);
+        if !cleaned.is_empty() {
+            return cleaned;
         }
     }
     if let Some(summary) = tool.terminal_summary.as_deref() {

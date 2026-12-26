@@ -423,7 +423,7 @@ fn find_closing_paren(text: &str) -> Option<usize> {
     None
 }
 
-fn parse_markdown_link(rest: &str) -> Option<(&str, &str, usize)> {
+pub(crate) fn parse_markdown_link(rest: &str) -> Option<(&str, &str, usize)> {
     let after_open = rest.strip_prefix('[')?;
     let close_bracket = after_open.find("](")?;
     let label = after_open.get(..close_bracket)?;

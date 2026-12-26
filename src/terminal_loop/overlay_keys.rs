@@ -167,7 +167,14 @@ pub(super) fn effect_on_overlay(state: &TuiAppState, key: KeyEvent) -> PanelEffe
                 _ => PanelEffect::Harmless,
             };
         }
-        Overlay::SetupWizard(_) => {
+        Overlay::SetupWizard(wizard) => {
+            if wizard.can_finish() {
+                return match key.code {
+                    KeyCode::Enter if key.modifiers.is_empty() => PanelEffect::Act,
+                    KeyCode::Up | KeyCode::Down => PanelEffect::Look,
+                    _ => PanelEffect::Harmless,
+                };
+            }
             return match key.code {
                 KeyCode::Left | KeyCode::Right | KeyCode::Backspace => PanelEffect::Act,
                 KeyCode::Char(' ') if !ctrl && !alt => PanelEffect::Act,
@@ -533,7 +540,7 @@ fn close(state: &mut TuiAppState) -> KeyDispatchOutcome {
     };
     state.close_overlay();
     if let Some(saved) = restore_scroll {
-        state.scroll_offset = saved;
+        state.restore_scroll_offset(saved);
     }
     if has_no_session {
         return KeyDispatchOutcome::RuntimeCommand("/new".to_owned());
@@ -615,9 +622,9 @@ fn accept(state: &mut TuiAppState) -> KeyDispatchOutcome {
         }
         Some(Overlay::TranscriptSearch(search)) => {
             let hit_index = search
-                .active_match()
-                .map(|span| span.entry_index)
-                .or_else(|| search.selected().map(|hit| hit.entry_index));
+                .selected()
+                .map(|hit| hit.entry_index)
+                .or_else(|| search.active_match().map(|span| span.entry_index));
             state.close_overlay();
             if let Some(idx) = hit_index {
                 state.scroll_to_transcript_entry(idx);

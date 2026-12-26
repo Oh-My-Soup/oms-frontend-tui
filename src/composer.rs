@@ -15,6 +15,8 @@ mod undo;
 mod view;
 mod vim;
 mod vim_motions;
+mod vim_objects;
+mod vim_ops;
 
 pub(crate) use self::view::render_composer_in_height_with_status;
 pub use self::{

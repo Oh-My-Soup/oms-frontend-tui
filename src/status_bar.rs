@@ -3,15 +3,15 @@
 
 use std::path::is_separator;
 
-use ratatui::{
-    style::{Modifier, Style},
-    text::Span,
-};
+use ratatui::{style::Style, text::Span};
 use unicode_width::UnicodeWidthStr;
 
 use crate::{
     settings::ApprovalIndicator,
-    text_layout::{clip_to_cols, display_width},
+    status_presets::{
+        StatusBarPreset, StatusSegmentMetadata, StatusSegmentRegistry,
+        render_status_bar_with_preset,
+    },
     theme::{OmsTheme, RgbColor, SymbolTable, ThinkingEffort},
     tsp::sanitize_terminal_text,
 };
@@ -158,90 +158,27 @@ pub fn format_workspace_cwd(
 }
 
 /// Render the status bar & embedded context gauge for `attachment` within `max_width` columns.
+///
+/// Delegates to [`render_status_bar_with_preset`] using [`StatusBarPreset::Default`] so every
+/// preset shares one unified priority and truncation pipeline.
 pub fn render_status_bar(
     theme: &OmsTheme,
     input: &StatusBarInput<'_>,
     attachment: StatusAttachment,
     max_width: usize,
 ) -> RenderedStatus {
-    if max_width == 0 {
-        return RenderedStatus {
-            spans: Vec::new(),
-            width: 0,
-        };
-    }
-
-    let sym = theme.symbols();
-    let bg = theme.status_line_bg.to_ratatui();
-    let term_bg = theme.terminal_bg.to_ratatui();
-
-    if attachment == StatusAttachment::TopRuleChip {
-        return render_top_rule_chip(theme, input, max_width);
-    }
-
-    let mut spans: Vec<Span<'static>> = Vec::new();
-    let mut used_width = 0usize;
-
-    // Optional flush-left soft cap on `band` shape (`sep.powerlineCapLeft`, e.g. Nerd ``).
-    if attachment == StatusAttachment::TopBand && !sym.powerline_cap_left.is_empty() {
-        let cap_w = UnicodeWidthStr::width(sym.powerline_cap_left);
-        if cap_w < max_width {
-            spans.push(Span::styled(
-                sym.powerline_cap_left.to_owned(),
-                Style::default().fg(bg).bg(term_bg),
-            ));
-            used_width += cap_w;
-        }
-    }
-
-    let triangle = sym.powerline_left;
-    let triangle_w = UnicodeWidthStr::width(triangle);
-
-    // Reserve minimum room for the embedded gauge when `attachment` carries one.
-    let has_gauge = matches!(
+    render_status_bar_with_preset(
+        theme,
+        input,
         attachment,
-        StatusAttachment::TopBorder | StatusAttachment::TopBand | StatusAttachment::BottomFull
-    );
-    let min_gauge = if has_gauge && input.context_window_tokens > 0 {
-        let win_lbl = format_context_window(input.context_window_tokens);
-        (win_lbl.len() + 6).min(max_width / 3)
-    } else {
-        0
-    };
-    let left_budget = max_width.saturating_sub(used_width + triangle_w + min_gauge);
-
-    let (left_spans, left_w) = build_left_group_spans(theme, input, left_budget);
-    spans.extend(left_spans);
-    used_width += left_w;
-
-    if left_w > 0 && used_width + triangle_w <= max_width {
-        spans.push(Span::styled(
-            triangle.to_owned(),
-            Style::default().fg(bg).bg(term_bg),
-        ));
-        used_width += triangle_w;
-    }
-
-    if has_gauge && used_width < max_width {
-        let gauge_width = max_width - used_width;
-        let gauge_spans = render_context_gauge_spans(
-            theme,
-            input.context_used_tokens,
-            input.context_window_tokens,
-            input.unused_gauge_color,
-            gauge_width,
-        );
-        spans.extend(gauge_spans);
-        used_width += gauge_width;
-    }
-
-    RenderedStatus {
-        spans,
-        width: used_width,
-    }
+        max_width,
+        StatusBarPreset::Default,
+        &StatusSegmentRegistry::default(),
+        &StatusSegmentMetadata::default(),
+    )
 }
 
-fn render_top_rule_chip(
+pub(crate) fn render_top_rule_chip(
     theme: &OmsTheme,
     input: &StatusBarInput<'_>,
     max_width: usize,
@@ -277,163 +214,6 @@ fn render_top_rule_chip(
         )],
         width: w,
     }
-}
-
-fn build_left_group_spans(
-    theme: &OmsTheme,
-    input: &StatusBarInput<'_>,
-    budget: usize,
-) -> (Vec<Span<'static>>, usize) {
-    if budget < 4 {
-        return (Vec::new(), 0);
-    }
-
-    let sym = theme.symbols();
-    let bg = theme.status_line_bg.to_ratatui();
-    let sep_str = format!(" {} ", sym.powerline_thin_left);
-    let sep_w = UnicodeWidthStr::width(sep_str.as_str());
-    let sep_style = Style::default()
-        .fg(theme.status_line_sep.to_ratatui())
-        .bg(bg);
-    let pad_style = Style::default().fg(theme.text.to_ratatui()).bg(bg);
-
-    // 1. Brand / active spinner / approval piece
-    let (brand_spans, brand_w): (Vec<Span<'static>>, usize) = if input.awaiting_approval {
-        let elapsed = format!(" {}s", input.elapsed_secs);
-        let w = 1 + UnicodeWidthStr::width(elapsed.as_str());
-        (
-            vec![
-                Span::styled(
-                    "?".to_owned(),
-                    Style::default()
-                        .fg(theme.warning.to_ratatui())
-                        .bg(bg)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(elapsed, pad_style),
-            ],
-            w,
-        )
-    } else if input.turn_running {
-        let spin = sym.spinner_at(input.now_ms);
-        let elapsed = format!(" {}s", input.elapsed_secs);
-        let w = UnicodeWidthStr::width(spin) + UnicodeWidthStr::width(elapsed.as_str());
-        (
-            vec![
-                Span::styled(
-                    spin.to_owned(),
-                    Style::default().fg(theme.accent.to_ratatui()).bg(bg),
-                ),
-                Span::styled(elapsed, pad_style),
-            ],
-            w,
-        )
-    } else {
-        let w = UnicodeWidthStr::width(sym.oms);
-        (vec![Span::styled(sym.oms.to_owned(), pad_style)], w)
-    };
-
-    // 2. How permission requests are answered, unless it is the default
-    let badge = input.approval.label().map(|label| {
-        let color = if input.approval.is_unattended() {
-            theme.error
-        } else {
-            theme.warning
-        };
-        let style = Style::default()
-            .fg(theme.terminal_bg.to_ratatui())
-            .bg(color.to_ratatui())
-            .add_modifier(Modifier::BOLD);
-        (format!(" {label} "), style)
-    });
-
-    // 3. Effort pie + model piece
-    let pie = sym.effort_pie(input.thinking_effort);
-    let clean_model = sanitize_terminal_text(input.model_label).replace(['\n', '\t'], " ");
-    let model_full = format!("{pie} {}", clean_model.trim());
-    let model_w = display_width(&model_full);
-    let model_style = Style::default()
-        .fg(theme.status_line_model.to_ratatui())
-        .bg(bg);
-
-    // 4. Workspace + optional git piece
-    let (cwd_icon, short_cwd) = format_workspace_cwd(input.cwd_display, input.home_dir, sym);
-    let cwd_text = format!("{cwd_icon} {short_cwd}");
-    let cwd_w = display_width(&cwd_text);
-    let cwd_style = Style::default()
-        .fg(theme.status_line_path.to_ratatui())
-        .bg(bg);
-
-    let git_piece = input
-        .git_branch
-        .map(|name| sanitize_terminal_text(name).replace(['\n', '\t'], " "))
-        .map(|name| name.trim().to_owned())
-        .filter(|name| !name.is_empty())
-        .map(|branch| {
-            let txt = format!(" {} {branch}", sym.git);
-            let w = display_width(&txt);
-            let color = if input.git_dirty {
-                theme.status_line_git_dirty
-            } else {
-                theme.status_line_git_clean
-            };
-            (txt, w, Style::default().fg(color.to_ratatui()).bg(bg))
-        });
-
-    // Assemble pieces that fit within `budget` (outer leading/trailing spaces take 2 cols).
-    let mut out = Vec::new();
-    let mut total = 2 + brand_w;
-    if let Some((text, style)) = &badge {
-        // Nobody may overlook the badge, so everything else has to give way to it.
-        if total + 1 + display_width(text) > budget {
-            let clipped = clip_to_cols(text, budget);
-            let clipped_w = display_width(&clipped);
-            return (vec![Span::styled(clipped, *style)], clipped_w);
-        }
-    }
-    if total > budget {
-        return (Vec::new(), 0);
-    }
-
-    out.push(Span::styled(" ".to_owned(), pad_style));
-    out.extend(brand_spans);
-    if let Some((text, style)) = badge {
-        total += 1 + display_width(&text);
-        out.push(Span::styled(" ".to_owned(), pad_style));
-        out.push(Span::styled(text, style));
-    }
-
-    if total + sep_w + model_w <= budget {
-        out.push(Span::styled(sep_str.clone(), sep_style));
-        out.push(Span::styled(model_full, model_style));
-        total += sep_w + model_w;
-
-        if total + sep_w + cwd_w <= budget {
-            out.push(Span::styled(sep_str, sep_style));
-            out.push(Span::styled(cwd_text, cwd_style));
-            total += sep_w + cwd_w;
-
-            if let Some((git_txt, gw, git_style)) = git_piece {
-                if total + gw <= budget {
-                    out.push(Span::styled(git_txt, git_style));
-                    total += gw;
-                }
-            }
-        }
-    } else if total + sep_w + 6 <= budget {
-        // Truncate model label to fit narrow width
-        let avail = budget - total - sep_w;
-        let truncated = clip_to_cols(&model_full, avail);
-        let tw = display_width(&truncated);
-        if tw > 0 {
-            out.push(Span::styled(sep_str, sep_style));
-            out.push(Span::styled(truncated, model_style));
-            total += sep_w + tw;
-        }
-    }
-
-    out.push(Span::styled(" ".to_owned(), pad_style));
-    (out, total)
 }
 
 /// Render the embedded context gauge (`──────╎─────┃───────131K─`) of exact `width` cells (`top.ts`).

@@ -193,8 +193,12 @@ pub(super) fn dispatch_terminal_key_inner(
 
     // 4. Mid-turn steering (`AppMessageSteer`), follow-up queue (`AppMessageFollowUp`),
     //    and dequeue-to-composer (`AppMessageDequeue`).
-    if let Some(outcome) = dispatch_steering_key(state, key) {
-        return outcome;
+    //    Only active when a runtime worker is connected; without a worker (`oms tui` in
+    //    `oms-engine`), `Ctrl+Enter` submits normally and `Ctrl+Q` exits as before.
+    if delegate_runtime_slash {
+        if let Some(outcome) = dispatch_steering_key(state, key, delegate_runtime_slash) {
+            return outcome;
+        }
     }
 
     // 4b. Armed `Ctrl+]` character jump consumes the next printable char (or `Esc` cancels it).
@@ -350,7 +354,16 @@ fn dispatch_composer_key_with_altgr(
         state.composer.insert_newline();
         return KeyDispatchOutcome::None;
     }
-    if state.keybindings.matches(KeyActionId::TuiInputSubmit, key) {
+    if state.keybindings.matches(KeyActionId::TuiInputSubmit, key)
+        || (!delegate_runtime_slash
+            && key.code == KeyCode::Enter
+            && ctrl
+            && !alt
+            && !shift
+            && !state
+                .keybindings
+                .has_other_override_matching(KeyActionId::TuiInputSubmit, key))
+    {
         return submit_composer(state, delegate_runtime_slash);
     }
     if state.keybindings.matches(KeyActionId::AppInterrupt, key) {

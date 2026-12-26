@@ -179,21 +179,20 @@ fn push_bounded(items: &mut Vec<ExtractedCopyItem>, item: ExtractedCopyItem) {
 
 fn extract_shell_command(tool: &crate::app::ToolExecutionView) -> Option<String> {
     for line in &tool.details_lines {
+        if line.starts_with(char::is_whitespace) {
+            continue;
+        }
         if let Some((lhs, rhs)) = line.split_once(':') {
             let key = lhs.trim();
             if key.eq_ignore_ascii_case("command") || key.eq_ignore_ascii_case("cmd") {
-                let cmd = rhs.trim().trim_matches('"');
+                let cmd = rhs.trim();
                 if !cmd.is_empty() {
                     return Some(cmd.to_owned());
                 }
             }
         }
     }
-    tool.terminal_summary
-        .as_deref()
-        .map(str::trim)
-        .filter(|val| !val.is_empty() && *val != "completed" && *val != "failed")
-        .map(str::to_owned)
+    None
 }
 
 fn extract_fenced_blocks(text: &str, entry_index: usize, out: &mut Vec<ExtractedCopyItem>) {
