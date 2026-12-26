@@ -707,11 +707,8 @@ impl InteractiveTuiSession {
                 Ok(FrameLoopExit::Quit) => break Ok(()),
                 Ok(FrameLoopExit::OpenExternalEditor(draft)) => {
                     if self.state.chrome.viewport_mode == ViewportMode::Inline {
-                        #[expect(
-                            clippy::let_underscore_must_use,
-                            reason = "best-effort inline viewport clear before launching external editor"
-                        )]
-                        let _ = terminal.clear();
+                        // Best-effort inline viewport clear before launching external editor.
+                        drop(terminal.clear());
                     }
                     let _editor_guard = self.external_editor_tracker.enter();
                     match suspend_and_edit(draft) {

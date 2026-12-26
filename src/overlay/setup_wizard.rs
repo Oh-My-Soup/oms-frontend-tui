@@ -335,15 +335,11 @@ impl SetupWizardState {
         let raw_provider = active_setting_value(settings, SettingKey::DefaultProvider);
         let (provider_idx, provider, auth_env_var, auth_idx) = match raw_provider {
             Some(ref active) => {
-                if let Some(pos) = PROVIDERS
+                if let Some((pos, preset)) = PROVIDERS
                     .iter()
-                    .position(|preset| preset.id.eq_ignore_ascii_case(active))
+                    .enumerate()
+                    .find(|(_, preset)| preset.id.eq_ignore_ascii_case(active))
                 {
-                    #[expect(
-                        clippy::indexing_slicing,
-                        reason = "pos came from PROVIDERS.iter().position()"
-                    )]
-                    let preset = &PROVIDERS[pos];
                     let auth = if preset.id == "ollama" { 2 } else { 0 };
                     (
                         pos,
@@ -397,15 +393,13 @@ impl SetupWizardState {
         let raw_pack = active_setting_value(settings, SettingKey::ToolPack);
         let (tool_pack_idx, tool_pack) = match raw_pack {
             Some(active) => {
-                if let Some(pos) = TOOL_PACKS
+                if let Some((pos, pack)) = TOOL_PACKS
                     .iter()
-                    .position(|&pack| pack.eq_ignore_ascii_case(&active))
+                    .copied()
+                    .enumerate()
+                    .find(|(_, pack)| pack.eq_ignore_ascii_case(&active))
                 {
-                    #[expect(
-                        clippy::indexing_slicing,
-                        reason = "pos came from TOOL_PACKS.iter().position()"
-                    )]
-                    (pos, TOOL_PACKS[pos].to_owned())
+                    (pos, pack.to_owned())
                 } else {
                     (0, active)
                 }
@@ -416,15 +410,13 @@ impl SetupWizardState {
         let raw_theme = sanitize_single_line(&chrome.theme_name);
         let (theme_idx, theme_name) = if raw_theme.is_empty() {
             (0, FEATURED_THEMES[0].to_owned())
-        } else if let Some(pos) = FEATURED_THEMES
+        } else if let Some((pos, name)) = FEATURED_THEMES
             .iter()
-            .position(|&name| name.eq_ignore_ascii_case(&raw_theme))
+            .copied()
+            .enumerate()
+            .find(|(_, name)| name.eq_ignore_ascii_case(&raw_theme))
         {
-            #[expect(
-                clippy::indexing_slicing,
-                reason = "pos came from FEATURED_THEMES.iter().position()"
-            )]
-            (pos, FEATURED_THEMES[pos].to_owned())
+            (pos, name.to_owned())
         } else {
             (0, raw_theme)
         };

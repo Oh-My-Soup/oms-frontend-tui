@@ -119,33 +119,24 @@ impl InteractiveTuiSession {
                     Err(err) => break Err(err),
                 }
             };
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "best-effort; guard.restore() shows the cursor again and reports its result"
-            )]
-            let _ = terminal.show_cursor();
+            // Best-effort; guard.restore() shows the cursor again and reports its result.
+            drop(terminal.show_cursor());
 
             match next_step {
                 Ok(None) => {
                     if viewport_mode == ViewportMode::Inline {
                         let bottom_row = terminal.get_frame().area().bottom().saturating_sub(1);
                         let mut stdout = io::stdout();
-                        #[expect(
-                            clippy::let_underscore_must_use,
-                            reason = "best-effort cursor placement before restoring terminal modes"
-                        )]
-                        let _ = move_cursor_below_inline_viewport(&mut stdout, bottom_row);
+                        // Best-effort cursor placement before restoring terminal modes.
+                        drop(move_cursor_below_inline_viewport(&mut stdout, bottom_row));
                     }
                     guard.restore()?;
                     break Ok(());
                 }
                 Ok(Some((draft, mut shield))) => {
                     if viewport_mode == ViewportMode::Inline {
-                        #[expect(
-                            clippy::let_underscore_must_use,
-                            reason = "best-effort inline viewport clear before launching external editor"
-                        )]
-                        let _ = terminal.clear();
+                        // Best-effort inline viewport clear before launching external editor.
+                        drop(terminal.clear());
                     }
                     editor_guard = Some(self.external_editor_tracker.enter());
                     guard.restore()?;
@@ -170,17 +161,11 @@ impl InteractiveTuiSession {
                     if viewport_mode == ViewportMode::Inline {
                         let bottom_row = terminal.get_frame().area().bottom().saturating_sub(1);
                         let mut stdout = io::stdout();
-                        #[expect(
-                            clippy::let_underscore_must_use,
-                            reason = "best-effort cursor placement before returning primary error"
-                        )]
-                        let _ = move_cursor_below_inline_viewport(&mut stdout, bottom_row);
+                        // Best-effort cursor placement before returning primary error.
+                        drop(move_cursor_below_inline_viewport(&mut stdout, bottom_row));
                     }
-                    #[expect(
-                        clippy::let_underscore_must_use,
-                        reason = "return the primary loop error after attempting terminal restore"
-                    )]
-                    let _ = guard.restore();
+                    // Return the primary loop error after attempting terminal restore.
+                    drop(guard.restore());
                     break Err(err);
                 }
             }
