@@ -6,11 +6,16 @@ mod atom_doc;
 mod attachments;
 mod editor;
 mod editor_motion;
+mod ghost_prediction;
 mod input_mode;
 mod kill_ring;
+mod magic_keywords;
 mod popup;
+mod prose_mask;
 mod secret_scan;
 mod shape;
+mod spelling;
+mod spelling_dict;
 mod undo;
 mod view;
 mod vim;
@@ -27,13 +32,26 @@ pub use self::{
     attachments::{AttachmentKind, ComposerAttachment, MAX_COMPOSER_ATTACHMENTS, format_byte_size},
     editor::ComposerEditor,
     editor_motion::CharJumpDirection,
+    ghost_prediction::{
+        ActiveGhostSuggestion, GhostPredictionState, GhostSourceKind, MAX_GHOST_TEXT_BYTES,
+        MAX_PREDICTION_ALTERNATIVES, MAX_WORD_COMPLETION_CANDIDATES, render_ghost_span,
+    },
     input_mode::{ComposerInputMode, composer_border_color},
     kill_ring::{KillDirection, KillRing, MAX_KILL_RING_ENTRIES, MAX_KILL_RING_TOTAL_BYTES},
+    magic_keywords::{
+        BUILTIN_MAGIC_KEYWORD_WORDS, MAGIC_KEYWORD_PERIOD_MS, MAX_MAGIC_KEYWORD_MATCHES,
+        MAX_MAGIC_KEYWORDS, MagicKeywordHighlighter, MagicKeywordMatch, MagicKeywordSpec,
+    },
     popup::{render_completion_popup, render_slash_popup},
     secret_scan::{
         PastedSecretMatch, PendingSecretPaste, redact_detected_secrets, scan_pasted_secrets,
     },
     shape::ComposerShapeId,
+    spelling::{
+        BUILTIN_SPELLING_DICTIONARY, DictionarySpellingProvider, MAX_DICTIONARY_WORDS,
+        MAX_EDIT_DISTANCE, MAX_SPELLING_WORD_BYTES, MAX_TYPO_SPANS, SpellingSuggestion,
+        SpellingSuggestionPort, TypoSpan, damerau_levenshtein,
+    },
     undo::{MAX_UNDO_DEPTH, MAX_UNDO_TOTAL_BYTES},
     view::{RenderedComposer, render_composer, render_composer_in_height},
     vim::{

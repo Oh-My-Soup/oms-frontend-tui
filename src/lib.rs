@@ -30,8 +30,12 @@ pub mod actions;
 pub mod app;
 pub mod approval;
 pub mod autocomplete;
+#[cfg(any(feature = "tui-inline-images", feature = "tui-tsp-live"))]
+mod base64_codec;
 pub mod composer;
 pub mod dock_hud;
+#[cfg(feature = "tui-inline-images")]
+pub mod images;
 pub mod keybindings;
 pub mod notifications;
 pub mod overlay;
@@ -71,20 +75,37 @@ pub use autocomplete::{
     try_inline_emoji_replace,
 };
 pub use composer::{
-    AtomDocument, AtomKind, AttachmentKind, CharJumpDirection, ComposerAttachment, ComposerEditor,
-    ComposerInputMode, ComposerShapeId, KillDirection, KillRing, LARGE_PASTE_MAX_CHARS,
-    LARGE_PASTE_MAX_LINES, MAX_ATOMS_PER_DOCUMENT, MAX_COMPOSER_ATTACHMENTS, MAX_KILL_RING_ENTRIES,
-    MAX_KILL_RING_TOTAL_BYTES, MAX_UNDO_DEPTH, MAX_UNDO_TOTAL_BYTES, MAX_VIM_COMMAND_BYTES,
-    MAX_VIM_COUNT, PastedSecretMatch, PendingSecretPaste, PositionedAtom, RenderedComposer,
-    VimCommandAction, VimComposerState, VimDispatchResult, VimMode, VimOperator,
-    composer_border_color, format_byte_size, redact_detected_secrets, render_completion_popup,
-    render_composer, render_composer_in_height, render_slash_popup, scan_pasted_secrets,
+    ActiveGhostSuggestion, AtomDocument, AtomKind, AttachmentKind, BUILTIN_MAGIC_KEYWORD_WORDS,
+    BUILTIN_SPELLING_DICTIONARY, CharJumpDirection, ComposerAttachment, ComposerEditor,
+    ComposerInputMode, ComposerShapeId, DictionarySpellingProvider, GhostPredictionState,
+    GhostSourceKind, KillDirection, KillRing, LARGE_PASTE_MAX_CHARS, LARGE_PASTE_MAX_LINES,
+    MAGIC_KEYWORD_PERIOD_MS, MAX_ATOMS_PER_DOCUMENT, MAX_COMPOSER_ATTACHMENTS,
+    MAX_DICTIONARY_WORDS, MAX_EDIT_DISTANCE, MAX_GHOST_TEXT_BYTES, MAX_KILL_RING_ENTRIES,
+    MAX_KILL_RING_TOTAL_BYTES, MAX_MAGIC_KEYWORD_MATCHES, MAX_MAGIC_KEYWORDS,
+    MAX_PREDICTION_ALTERNATIVES, MAX_SPELLING_WORD_BYTES, MAX_TYPO_SPANS, MAX_UNDO_DEPTH,
+    MAX_UNDO_TOTAL_BYTES, MAX_VIM_COMMAND_BYTES, MAX_VIM_COUNT, MAX_WORD_COMPLETION_CANDIDATES,
+    MagicKeywordHighlighter, MagicKeywordMatch, MagicKeywordSpec, PastedSecretMatch,
+    PendingSecretPaste, PositionedAtom, RenderedComposer, SpellingSuggestion,
+    SpellingSuggestionPort, TypoSpan, VimCommandAction, VimComposerState, VimDispatchResult,
+    VimMode, VimOperator, composer_border_color, damerau_levenshtein, format_byte_size,
+    redact_detected_secrets, render_completion_popup, render_composer, render_composer_in_height,
+    render_ghost_span, render_slash_popup, scan_pasted_secrets,
 };
 pub use dock_hud::{
     CustomWidgetSlot, DockHud, DockSlotKind, JobLineEntry, JobLines, JobStatus,
     MAX_CUSTOM_WIDGET_LINES, MAX_CUSTOM_WIDGET_SLOTS, MAX_JOB_HUD_LINES, MAX_SUBAGENT_HUD_ITEMS,
     MAX_TANGENT_HUD_ITEMS, MAX_TODO_HUD_ITEMS, SubagentHud, SubagentHudEntry, SubagentStatus,
     TangentEntry, TangentsHud, TodoHud, TodoHudItem, TodoStatus,
+};
+#[cfg(feature = "tui-inline-images")]
+pub use images::{
+    CellPixelSize, DEFAULT_CELL_PIXEL_SIZE, DEFAULT_KITTY_CHUNK_BYTES, EncodedInlineImage,
+    FittedImageBox, ImageFitBounds, InlineImageEncoder, InlineImageError, InlineImageLimits,
+    InlineImageProtocol, InlineImageRequest, InlineImageSource, InlineImageViewport, KITTY_MAX_ID,
+    KITTY_PLACEHOLDER_CHAR, MAX_IMAGE_DIMENSION_PX, MAX_IMAGE_FILENAME_BYTES,
+    MAX_IMAGE_OUTPUT_BYTES, MAX_IMAGE_PAYLOAD_BYTES, MAX_IMAGE_TOTAL_PIXELS, RESERVED_IMAGE_ROW,
+    anchored_rise, encode_kitty_delete, encode_kitty_place, encode_kitty_placeholder_rows,
+    row_holds_image, sanitize_image_filename, sanitize_image_id_label,
 };
 pub use keybindings::{
     HotkeyDisplayRow, KeyActionId, KeyChord, KeyChordParseError, KeybindingConflict,
@@ -111,11 +132,14 @@ pub use overlay::{
     TreeFilter, TreeNodeEntry, TreeNodeRole, TreeOverlay, request_id_of,
 };
 pub use render::{
-    COLLAPSED_TOOL_BODY_LIMIT, CodeLanguage, FrameLayoutMetrics, LexerState, MAX_LATEX_MATH_DEPTH,
-    RenderedHyperlink, SyntaxTokenKind, buffer_to_string, encode_osc8_hyperlink, format_age,
-    format_latex_math, render_frame, render_oh_my_soup_frame, render_oh_my_soup_frame_with_metrics,
-    render_oh_my_soup_to_test_buffer, render_to_test_buffer, strip_osc8_hyperlinks,
-    tokenize_code_line, write_osc8_hyperlinks,
+    COLLAPSED_TOOL_BODY_LIMIT, CodeLanguage, DEFAULT_RENDER_FPS, DEFAULT_SPINNER_INTERVAL_MS,
+    FrameLayoutMetrics, LexerState, MAX_LATEX_MATH_DEPTH, MAX_PREPAINT_OVERLAYS, MAX_RENDER_FPS,
+    MAX_SPINNER_INTERVAL_MS, MIN_RENDER_FPS, MIN_SPINNER_INTERVAL_MS, MotionMode, PrepaintArgv,
+    PrepaintMode, REDUCED_SPINNER_INTERVAL_MS, RenderOptionsError, RenderedHyperlink,
+    SPINNER_INTERVAL_STATIC_MS, SyntaxTokenKind, TuiRenderOptions, buffer_to_string,
+    encode_osc8_hyperlink, format_age, format_latex_math, render_frame, render_oh_my_soup_frame,
+    render_oh_my_soup_frame_with_metrics, render_oh_my_soup_to_test_buffer, render_to_test_buffer,
+    scan_prepaint_argv, strip_osc8_hyperlinks, tokenize_code_line, write_osc8_hyperlinks,
 };
 pub use settings::{
     ApprovalIndicator, SettingChoice, SettingGroup, SettingKey, SettingRow, SettingsSnapshot,
@@ -159,6 +183,15 @@ pub use tool_presenters::{
     ToolLineKind, ToolPresenterCategory, ToolPresenterFn, ToolPresenterRegistry,
     TranscriptGroupItem, builtin_presenter_count, collapse_consecutive_reads,
 };
+#[cfg(feature = "tui-tsp-live")]
+pub use tsp::live::{
+    HelloHandshakeState, MAX_HELLO_CAPABILITY_ITEMS, MAX_LIVE_APC_BODY_BYTES, MAX_LIVE_BLOB_BYTES,
+    MAX_LIVE_BLOB_CHUNK_BYTES, MAX_LIVE_FRAME_BYTES, MAX_LIVE_IN_FLIGHT_BLOBS, MAX_LIVE_PATCH_OPS,
+    MAX_LIVE_STORED_BLOBS, MAX_LIVE_TREE_DEPTH, MAX_LIVE_TREE_NODES, MAX_NEGOTIATED_CREDITS,
+    TspBlobChunk, TspBlobEntry, TspBlobTransfer, TspHelloCapabilities, TspHelloHandshake,
+    TspLiveBackend, TspLiveError, TspLiveInputEvent, TspLiveLimits, TspNode, TspPatchBatch,
+    TspPatchOp, TspPatchReconciler, enforce_r16_non_approval_boundary,
+};
 pub use tsp::{
     CreditGate, SurfaceRegion, TSP_APC_PREFIX, TSP_DEFAULT_APC_LIMIT, TSP_DEFAULT_CREDITS,
     TSP_ST_SUFFIX, TSP_VERSION, TspCodec, TspError, TspFrame, TspFrameDecoder, TspVerb,
@@ -166,7 +199,10 @@ pub use tsp::{
     sanitize_json_value, sanitize_terminal_text,
 };
 pub use welcome::{
-    INTRO_MS, LOCKUP_GAP, SOUP_LOGO_GRID, SOUP_LOGO_ROWS, SOUP_LOGO_WIDTH, ShineConfig,
-    VERSION_ROW, WELCOME_TIPS, WORDMARK, WORDMARK_WIDTH, WelcomeCardSpec, intro_shine_at,
-    rainbow_new_badge_spans, render_soup_bowl_lines, render_welcome_card,
+    DEFAULT_UPDATE_COMMAND, FeatureAwareTipsFilter, INTRO_MS, LOCKUP_GAP, MAX_UPDATE_COMMAND_BYTES,
+    MAX_UPDATE_SUMMARY_BYTES, MAX_UPDATE_VERSION_BYTES, SOUP_LOGO_GRID, SOUP_LOGO_ROWS,
+    SOUP_LOGO_WIDTH, ShineConfig, TAGGED_WELCOME_TIPS, TaggedWelcomeTip, UpdateNoticeBanner,
+    VERSION_ROW, WELCOME_TIPS, WORDMARK, WORDMARK_WIDTH, WelcomeCardSpec, WelcomeTipFeature,
+    intro_shine_at, rainbow_new_badge_spans, render_soup_bowl_lines, render_welcome_card,
+    render_welcome_card_with_filter,
 };

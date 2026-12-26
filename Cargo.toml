@@ -7,6 +7,11 @@ license = "MIT"
 repository = "https://github.com/Oh-My-Soup/oms-frontend-tui"
 description = "Interactive terminal interface for OMS"
 
+[features]
+default = []
+tui-inline-images = []
+tui-tsp-live = []
+
 [dependencies]
 async-trait = "0.1"
 crossterm = "0.28"
