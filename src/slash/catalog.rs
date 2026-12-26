@@ -78,7 +78,7 @@ pub const BUILTIN_SLASH_COMMANDS: &[SlashCommandSpec] = &[
         "/theme",
         Display,
         ["🎨", "[T]"],
-        "Switch color theme (103 built-in palettes or custom JSON)",
+        "Switch color theme (103 built-in palettes)",
     )
     .takes(Required),
     SlashCommandSpec::local(
@@ -128,7 +128,13 @@ pub const BUILTIN_SLASH_COMMANDS: &[SlashCommandSpec] = &[
         "/rewind",
         Session,
         ["⏪", "[<]"],
-        "Rewind conversation to an earlier prompt and restore attachments",
+        "Put the text of an earlier prompt back into the composer",
+    ),
+    SlashCommandSpec::runtime(
+        "/retry",
+        Agent,
+        ["🔁", "[r]"],
+        "Run the last turn again, or its prompt as a new turn",
     ),
     SlashCommandSpec::runtime(
         "/effort",
@@ -160,6 +166,14 @@ pub const BUILTIN_SLASH_COMMANDS: &[SlashCommandSpec] = &[
         "Toggle structured planning mode",
     ),
     SlashCommandSpec::runtime(
+        "/modelpreset",
+        Agent,
+        ["📌", "[p]"],
+        "List or use model presets, or change them with `set` and `rm`",
+    )
+    .with_aliases(&["/preset"])
+    .takes(Optional),
+    SlashCommandSpec::runtime(
         "/goal",
         Agent,
         ["🎯", "[G]"],
@@ -185,6 +199,19 @@ pub const BUILTIN_SLASH_COMMANDS: &[SlashCommandSpec] = &[
         ["🗜", "[C]"],
         "Compact conversation context window",
     ),
+    SlashCommandSpec::runtime(
+        "/shake",
+        Context,
+        ["🥤", "[s]"],
+        "Compact the context, starting with old tool output",
+    ),
+    SlashCommandSpec::runtime(
+        "/notes",
+        Context,
+        ["📝", "[n]"],
+        "List, `add`, `rm` or `clear` notes that go along with every request",
+    )
+    .takes(Optional),
     SlashCommandSpec::runtime(
         "/usage",
         Context,
@@ -239,6 +266,13 @@ pub const BUILTIN_SLASH_COMMANDS: &[SlashCommandSpec] = &[
         ["🛠", "[#]"],
         "Inspect active tools and capabilities",
     ),
+    SlashCommandSpec::runtime(
+        "/worktree",
+        Workspace,
+        ["🌲", "[w]"],
+        "List the managed git worktrees",
+    )
+    .with_aliases(&["/wt"]),
     // In front of `/export`, which writes a file: `/ex` and `/exp` find both.
     SlashCommandSpec::local(
         "/expand",
@@ -260,6 +294,13 @@ pub const BUILTIN_SLASH_COMMANDS: &[SlashCommandSpec] = &[
         "Show approvals, sandbox and the rules for tools",
     )
     .with_aliases(&["/permissions"]),
+    SlashCommandSpec::runtime(
+        "/forget-approvals",
+        System,
+        ["🙈", "[a]"],
+        "Ask again for what you have allowed for this session",
+    ),
+    SlashCommandSpec::runtime("/ttsr", System, ["🧷", "[t]"], "List the loaded TTSR rules"),
     SlashCommandSpec::runtime(
         "/status",
         System,
@@ -285,6 +326,12 @@ pub const BUILTIN_SLASH_COMMANDS: &[SlashCommandSpec] = &[
         "Reload configuration (/reload [keep|tree])",
     )
     .takes(Optional),
+    SlashCommandSpec::runtime(
+        "/restart",
+        System,
+        ["♻", "[z]"],
+        "Start the runtime of this session again",
+    ),
     SlashCommandSpec::local(
         "/copy",
         Display,

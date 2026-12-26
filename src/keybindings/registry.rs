@@ -203,7 +203,7 @@ impl KeyActionId {
             Self::AppToolsExpand => "Toggle expanded tool & thinking output",
             Self::AppToolsToggleVisibility => "Cycle tool card visibility (collapsed/full/hidden)",
             Self::AppEditorExternal => "Open draft in external $VISUAL/$EDITOR",
-            Self::AppMessageSteer => "Send immediate mid-turn steering message",
+            Self::AppMessageSteer => "Steer, once the turn has ended",
             Self::AppMessageFollowUp => "Queue follow-up message after current turn",
             Self::AppMessageDequeue => "Dequeue latest queued message back into composer",
             Self::AppRetry => "Retry last turn",

@@ -118,7 +118,7 @@ pub(super) fn render_hotkeys_overlay<'state>(
         selected: selected..selected + 1,
         entry_rows: 1,
         details,
-        hints: "↑/↓ browse · type to filter · edit keybindings.yml · esc close",
+        hints: "↑/↓ browse · type to filter · esc close",
     }
 }
 

@@ -5,7 +5,7 @@ use std::path::Path;
 
 use super::TuiAppState;
 use crate::{
-    keybindings::{KeybindingLoadError, KeybindingMap},
+    keybindings::{KeyActionId, KeybindingLoadError, KeybindingMap},
     overlay::{
         BranchGraphNode, BranchGraphOverlay, BtwPanelOverlay, ContextBreakdownCategory,
         ContextOverlay, CopyExtractKind, CopyExtractorOverlay, HotkeysOverlay, LinkBrowserOverlay,
@@ -13,7 +13,8 @@ use crate::{
     },
     settings::SettingsTab,
     status_presets::StatusSegmentMetadata,
-    steering::{QueuedTurnMessage, SteeringKind},
+    steering::SteeringKind,
+    terminal_loop::QueuedMessageOutcome,
     theme::{AutoThemeSelector, OmsTheme, ThemeError, load_custom_theme_from_dir},
     tsp::sanitize_single_line,
 };
@@ -49,16 +50,24 @@ impl TuiAppState {
         self.steering_queue.enqueue(kind, text, self.chrome.now_ms)
     }
 
-    /// Pop the most recently queued steering/follow-up message back into the composer (`Alt+Up`).
-    pub fn dequeue_steering_to_composer(&mut self) -> Option<QueuedTurnMessage> {
-        let item = self.steering_queue.dequeue_latest_for_edit()?;
-        self.composer.set_text(item.text.clone());
-        Some(item)
+    /// Show what has become of a queued message: it becomes part of the transcript, or goes back
+    /// into the composer in front of what the user has typed since.
+    pub fn queued_message_left(&mut self, id: u64, outcome: QueuedMessageOutcome) {
+        self.steering_queue.remove(id);
+        match outcome {
+            QueuedMessageOutcome::Started { text } => self.push_user_message(text),
+            QueuedMessageOutcome::Returned { text } => self.composer.insert_before_draft(&text),
+            QueuedMessageOutcome::Dropped => {}
+        }
     }
 
     /// Open the binding-aware searchable `/hotkeys` overlay reflecting active [`KeybindingMap`].
     pub fn open_hotkeys_overlay(&mut self) {
-        let overlay = HotkeysOverlay::from_map(&self.keybindings);
+        let mut hidden = vec![KeyActionId::AppBtwInject];
+        if !self.has_branch_graph() {
+            hidden.push(KeyActionId::AppTreeGraph);
+        }
+        let overlay = HotkeysOverlay::from_map(&self.keybindings, &hidden);
         self.show_overlay(Overlay::Hotkeys(overlay));
     }
 
@@ -104,24 +113,15 @@ impl TuiAppState {
         self.branch_graph_nodes = nodes;
     }
 
-    /// Open the visual branch graph picker (`Alt+B`), synthesizing a root node if none were provided.
+    /// Whether the host has said which branches the session has. Without that there is nothing to
+    /// choose from, so neither `Alt+B` nor `/branch graph` opens the picker.
+    pub(crate) fn has_branch_graph(&self) -> bool {
+        !self.branch_graph_nodes.is_empty()
+    }
+
+    /// Open the visual branch graph picker (`Alt+B`) with the branches from the host.
     pub fn open_branch_graph(&mut self) {
-        let nodes = if self.branch_graph_nodes.is_empty() {
-            vec![BranchGraphNode {
-                branch_id: self
-                    .dock
-                    .branch_id
-                    .unwrap_or_else(oms_contracts::BranchId::initial),
-                parent_branch_id: None,
-                label: "main".to_owned(),
-                tip_summary: "Current active branch".to_owned(),
-                entry_count: self.transcript.len(),
-                is_current: true,
-                timestamp_ms: self.chrome.now_ms,
-            }]
-        } else {
-            self.branch_graph_nodes.clone()
-        };
+        let nodes = self.branch_graph_nodes.clone();
         self.show_overlay(Overlay::BranchGraph(BranchGraphOverlay::new(nodes)));
     }
 
@@ -161,10 +161,9 @@ impl TuiAppState {
         self.show_overlay(Overlay::SetupWizard(SetupWizardState::new()));
     }
 
-    /// Apply a completed [`SetupWizardResult`] directly onto local UI chrome and Vim mode.
+    /// Apply the look and the keys of a completed [`SetupWizardResult`]. The status bar keeps the
+    /// model and the effort in use, until the host reports others.
     pub fn apply_setup_wizard_result(&mut self, result: &SetupWizardResult) {
-        self.chrome.model_label.clone_from(&result.model_id);
-        self.chrome.thinking_effort = result.thinking_effort;
         self.chrome.symbol_preset = result.symbol_preset;
         let _ = self.apply_own_setting(crate::settings::SettingKey::Theme, &result.theme_name);
         self.set_vim_mode(result.keybinding_profile.vim_enabled());

@@ -22,14 +22,15 @@ use oms_frontend_tui::{
     InteractiveRuntimeUpdate, InteractiveTuiSession, KeyChord, KeyChordParseError,
     KeyDispatchOutcome, KeybindingLoadError, KeybindingMap, KeybindingProfile, KeybindingScope,
     LinkBrowserOverlay, MAX_TRANSCRIPT_SEARCH_MATCHES, NoticeLevel, OmsTheme, Overlay,
-    RenderedHyperlink, RgbColor, SettingKey, SetupAuthMethod, SetupWizardResult,
-    SlashCommandEffect, SteeringKind, SurfaceRegion, SymbolPreset, TerminalCapabilities,
-    ThemeAppearance, ThemeError, ThinkingEffort, TranscriptEntry, TranscriptSearchOverlay,
-    TreeFilter, TreeNodeEntry, TreeNodeRole, TreeOverlay, TrustedTuiApprovalChannel, TuiAction,
-    TuiAppState, UiChromeConfig, VimCommandAction, VimComposerState, VimDispatchResult, VimMode,
-    WorkerRequest, buffer_to_string, decode_tsp_frame, dispatch_terminal_key,
-    encode_osc8_hyperlink, encode_tsp_frame, load_custom_theme_from_dir,
-    render_oh_my_soup_frame_with_metrics, render_oh_my_soup_to_test_buffer, write_osc8_hyperlinks,
+    QueuedMessageOutcome, RenderedHyperlink, RgbColor, SettingKey, SetupAuthMethod,
+    SetupWizardResult, SlashCommandEffect, SteeringKind, SurfaceRegion, SymbolPreset,
+    TerminalCapabilities, ThemeAppearance, ThemeError, ThinkingEffort, TranscriptEntry,
+    TranscriptSearchOverlay, TreeFilter, TreeNodeEntry, TreeNodeRole, TreeOverlay,
+    TrustedTuiApprovalChannel, TuiAction, TuiAppState, UiChromeConfig, VimCommandAction,
+    VimComposerState, VimDispatchResult, VimMode, WorkerRequest, buffer_to_string,
+    decode_tsp_frame, dispatch_terminal_key, encode_osc8_hyperlink, encode_tsp_frame,
+    load_custom_theme_from_dir, render_oh_my_soup_frame_with_metrics,
+    render_oh_my_soup_to_test_buffer, write_osc8_hyperlinks,
 };
 use ratatui::{Terminal, backend::TestBackend, style::Modifier};
 use tokio::sync::{mpsc, watch};
@@ -625,7 +626,9 @@ async fn vim_normal_esc_passes_through_when_idle_to_cancel_turn_or_rewind_and_co
 
 #[tokio::test]
 async fn steering_followup_and_dequeue_roll_back_atomically_when_worker_queue_is_full() {
-    let (mut session, _update_tx, worker_tx, mut worker_rx) =
+    /// The message that arrives. A failed one gives its number back.
+    const STEER_ID: u64 = 3;
+    let (mut session, update_tx, worker_tx, mut worker_rx) =
         new_session_with_worker(UiChromeConfig::default(), 1);
     session.state.apply_event(&EngineEvent::TurnStarted {
         session_id: SessionId::initial(),
@@ -675,7 +678,7 @@ async fn steering_followup_and_dequeue_roll_back_atomically_when_worker_queue_is
         "failed follow-up send must not leave phantom HUD queue entry"
     );
 
-    // Default `Alt+Up` dequeue rolls back both popped queue item and existing composer draft.
+    // A default `Alt+Up` that does not reach the host changes neither the queue nor the draft.
     session
         .state
         .enqueue_steering(SteeringKind::Steer, "queued steering item");
@@ -750,6 +753,7 @@ async fn steering_followup_and_dequeue_roll_back_atomically_when_worker_queue_is
     assert_eq!(
         worker_rx.try_recv().expect("receive steering action"),
         WorkerRequest::Action(TuiAction::SubmitSteering {
+            id: STEER_ID,
             text: "delivered steer".to_owned(),
         })
     );
@@ -760,15 +764,23 @@ async fn steering_followup_and_dequeue_roll_back_atomically_when_worker_queue_is
             .await
             .expect("rebound dequeue delivered")
     );
-    assert_eq!(session.state.composer.text(), "delivered steer");
-    assert!(session.state.steering_queue.is_empty());
     assert_eq!(
         worker_rx.try_recv().expect("receive dequeue action"),
-        WorkerRequest::Action(TuiAction::DequeueToComposer {
-            kind: SteeringKind::Steer,
-            text: "delivered steer".to_owned(),
-        })
+        WorkerRequest::Action(TuiAction::DequeueToComposer { id: STEER_ID })
     );
+    // Only the answer of the host moves the message.
+    assert!(session.state.composer.is_empty());
+    update_tx
+        .try_send(InteractiveRuntimeUpdate::QueuedMessageLeft {
+            id: STEER_ID,
+            outcome: QueuedMessageOutcome::Returned {
+                text: "delivered steer".to_owned(),
+            },
+        })
+        .expect("answer the dequeue");
+    session.drain_pending_updates(6_000);
+    assert_eq!(session.state.composer.text(), "delivered steer");
+    assert!(session.state.steering_queue.is_empty());
 }
 
 #[test]

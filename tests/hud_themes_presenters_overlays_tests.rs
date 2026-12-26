@@ -602,6 +602,18 @@ fn context_overlay_branch_graph_btw_copy_extractor_and_link_browser_work_end_to_
     assert!(sub_snap.contains("Code Researcher"), "{sub_snap}");
     state.close_overlay();
 
+    // Without branches from the host there is nothing to choose from.
+    assert_eq!(
+        dispatch_terminal_key(&mut state, alt('b')),
+        KeyDispatchOutcome::None
+    );
+    assert!(state.overlay().is_none());
+    state.open_hotkeys_overlay();
+    let hotkeys = screen(&state, 100, 60);
+    assert!(!hotkeys.contains("app.tree.graph"), "{hotkeys}");
+    assert!(!hotkeys.contains("app.btw.inject"), "{hotkeys}");
+    state.close_overlay();
+
     // Visual branch graph picker (`Alt+B` on empty composer)
     state.set_branch_graph_nodes(vec![
         BranchGraphNode {
@@ -796,7 +808,9 @@ fn six_scene_setup_wizard_transitions_applies_choices_and_redacts_secrets() {
     assert!(s6.contains("Setup Wizard (6/6)"), "{s6}");
     assert!(s6.contains("Review & Apply Setup"), "{s6}");
 
-    // Confirm emits SetupWizardResult and applies theme/symbols/effort/Vim to app state
+    // Confirm emits SetupWizardResult and applies theme/symbols/Vim to app state. The model and the
+    // effort in use stay until the host reports others.
+    let model_in_use = state.chrome.model_label.clone();
     let outcome = dispatch_terminal_key(&mut state, press(KeyCode::Enter));
     let KeyDispatchOutcome::Action(TuiAction::CompleteSetup(result)) = outcome else {
         panic!("expected CompleteSetup action, got {outcome:?}");
@@ -812,7 +826,8 @@ fn six_scene_setup_wizard_transitions_applies_choices_and_redacts_secrets() {
     assert!(state.overlay().is_none());
     assert_eq!(state.chrome.theme_name, "light");
     assert_eq!(state.chrome.symbol_preset, SymbolPreset::NERD_FONT);
-    assert_eq!(state.chrome.thinking_effort, ThinkingEffort::Xhigh);
+    assert_eq!(state.chrome.thinking_effort, ThinkingEffort::High);
+    assert_eq!(state.chrome.model_label, model_in_use);
     assert!(state.chrome.vim_mode);
     assert!(state.vim.is_enabled());
 }

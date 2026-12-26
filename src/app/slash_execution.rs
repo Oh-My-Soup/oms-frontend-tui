@@ -78,7 +78,9 @@ impl TuiAppState {
             // commands itself.
             "/effort" if arg.is_empty() => self.open_thinking_selector(),
             "/context" => self.open_context_overlay(),
-            "/branch" if arg.eq_ignore_ascii_case("graph") => self.open_branch_graph(),
+            "/branch" if arg.eq_ignore_ascii_case("graph") && self.has_branch_graph() => {
+                self.open_branch_graph();
+            }
             "/reload" => match ReloadMode::parse(arg) {
                 Ok(mode) => self.push_notice(
                     NoticeLevel::Warning,

@@ -1,7 +1,7 @@
 //! Binding-aware `/hotkeys` interactive overlay displaying active bindings and conflicts.
 
 use super::{SelectionStep, filter::FilterInput};
-use crate::keybindings::{HotkeyDisplayRow, KeybindingConflict, KeybindingMap};
+use crate::keybindings::{HotkeyDisplayRow, KeyActionId, KeybindingConflict, KeybindingMap};
 
 /// Interactive searchable `/hotkeys` overlay backed by the active [`KeybindingMap`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -13,10 +13,13 @@ pub struct HotkeysOverlay {
 }
 
 impl HotkeysOverlay {
-    /// Snapshot active keybindings and any detected conflicts from `map`.
-    pub fn from_map(map: &KeybindingMap) -> Self {
+    /// Snapshot active keybindings and any detected conflicts from `map`, without the `hidden`
+    /// actions, which cannot be used now.
+    pub fn from_map(map: &KeybindingMap, hidden: &[KeyActionId]) -> Self {
+        let mut rows = map.hotkeys_rows();
+        rows.retain(|row| !hidden.contains(&row.action));
         Self {
-            rows: map.hotkeys_rows(),
+            rows,
             conflicts: map.detect_conflicts(),
             filter: FilterInput::default(),
             selected: 0,

@@ -133,6 +133,9 @@ impl InteractiveTuiSession {
                 InteractiveRuntimeUpdate::ExternalEditApplied(edited) => {
                     self.state.composer.apply_external_edit(edited);
                 }
+                InteractiveRuntimeUpdate::QueuedMessageLeft { id, outcome } => {
+                    self.state.queued_message_left(id, outcome);
+                }
             }
         }
     }

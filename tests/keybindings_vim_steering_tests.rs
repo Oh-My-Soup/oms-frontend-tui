@@ -18,11 +18,11 @@ use oms_contracts::{
 use oms_frontend_tui::{
     ApprovalChoice, ApprovalIndicator, CustomWidgetSlot, DockSlotKind, JobLineEntry, JobStatus,
     KeyActionId, KeyChord, KeyDispatchOutcome, KeybindingLoadError, KeybindingMap, KeybindingScope,
-    MAX_STEERING_QUEUE_ITEMS, Overlay, StatusAttachment, StatusBarInput, StatusBarPreset,
-    StatusSegmentId, StatusSegmentMetadata, StatusSegmentRegistry, SteeringKind, SteeringQueue,
-    SubagentHudEntry, SubagentStatus, ThinkingEffort, TodoStatus, TuiAction, TuiAppState, VimMode,
-    VimOperator, buffer_to_string, dispatch_terminal_key, render_oh_my_soup_to_test_buffer,
-    render_status_bar_with_preset,
+    MAX_STEERING_QUEUE_ITEMS, Overlay, QueuedMessageOutcome, StatusAttachment, StatusBarInput,
+    StatusBarPreset, StatusSegmentId, StatusSegmentMetadata, StatusSegmentRegistry, SteeringKind,
+    SteeringQueue, SubagentHudEntry, SubagentStatus, ThinkingEffort, TodoStatus, TranscriptEntry,
+    TuiAction, TuiAppState, VimMode, VimOperator, buffer_to_string, dispatch_terminal_key,
+    render_oh_my_soup_to_test_buffer, render_status_bar_with_preset,
 };
 
 fn press(code: KeyCode) -> KeyEvent {
@@ -325,9 +325,67 @@ fn vim_insert_append_open_line_visual_change_and_command_line_modes_work() {
     );
 }
 
+#[test]
+fn vim_delete_yank_and_paste_keep_the_content_of_a_collapsed_paste() {
+    let paste = ["row"; 12].join("\n");
+    for (keys, expected) in [
+        // Without the chip, only its label would come back.
+        ("ggddp", format!("after\n{paste} end")),
+        ("ggyyjp", format!("{paste} end\nafter\n{paste} end")),
+        ("ggyyP", format!("{paste} end\n{paste} end\nafter")),
+        ("gg0x$p", format!(" end{paste}\nafter")),
+        ("gg0vyj$p", format!("{paste} end\nafter{paste}")),
+        ("ggdd2p", format!("after\n{paste} end\n{paste} end")),
+    ] {
+        let mut state = TuiAppState::oh_my_soup();
+        assert!(state.composer.insert_pasted_text(&paste, false).is_some());
+        state.composer.insert_str(" end\nafter");
+        state.set_vim_mode(true);
+        type_keys(&mut state, keys);
+        assert_eq!(state.composer.expanded_text(), expected, "{keys}");
+        assert!(state.composer.text().contains("[Paste #1"), "{keys}");
+    }
+}
+
 // ============================================================================
 // Mid-turn steering (`Ctrl+Enter`) & follow-up (`Ctrl+Q`) queue + `Alt+Up`
 // ============================================================================
+
+#[test]
+fn a_queued_message_ends_up_in_exactly_one_place() {
+    let mut state = TuiAppState::oh_my_soup();
+    let queued: Vec<u64> = ["first", "second", "third"]
+        .into_iter()
+        .filter_map(|text| state.enqueue_steering(SteeringKind::Steer, text))
+        .collect();
+    let [first, second, third] = queued[..] else {
+        panic!("{queued:?}");
+    };
+
+    let text = "first".to_owned();
+    state.queued_message_left(first, QueuedMessageOutcome::Started { text });
+    assert_eq!(
+        state.transcript,
+        [TranscriptEntry::User {
+            text: "first".to_owned()
+        }]
+    );
+    assert!(state.composer.is_empty());
+
+    // The user has typed on while the host was asked. The cursor stays where they type.
+    state.composer.set_text("a draft");
+    state.composer.move_left();
+    let text = "second".to_owned();
+    state.queued_message_left(second, QueuedMessageOutcome::Returned { text });
+    type_keys(&mut state, "f");
+    assert_eq!(state.composer.text(), "second\na drafft");
+    assert_eq!(state.transcript.len(), 1);
+
+    state.queued_message_left(third, QueuedMessageOutcome::Dropped);
+    assert!(state.steering_queue.is_empty());
+    assert_eq!(state.composer.text(), "second\na drafft");
+    assert_eq!(state.transcript.len(), 1);
+}
 
 #[test]
 fn steering_and_followup_queues_render_above_composer_and_dequeue_with_alt_up() {
@@ -344,13 +402,14 @@ fn steering_and_followup_queues_render_above_composer_and_dequeue_with_alt_up() 
     assert_eq!(
         dispatch_terminal_key(&mut state, ctrl('q')),
         KeyDispatchOutcome::Action(TuiAction::EnqueueFollowUp {
+            id: 1,
             text: "write docs after turn finishes".to_owned()
         })
     );
     assert!(state.composer.is_empty());
     assert_eq!(state.steering_queue.follow_up_count(), 1);
 
-    // `Ctrl+Enter` queues an immediate mid-turn steer
+    // `Ctrl+Enter` queues a steering message
     state.composer.set_text("stop and focus on parser.rs");
     assert_eq!(
         dispatch_terminal_key(
@@ -358,6 +417,7 @@ fn steering_and_followup_queues_render_above_composer_and_dequeue_with_alt_up() 
             KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL)
         ),
         KeyDispatchOutcome::Action(TuiAction::SubmitSteering {
+            id: 2,
             text: "stop and focus on parser.rs".to_owned()
         })
     );
@@ -366,22 +426,21 @@ fn steering_and_followup_queues_render_above_composer_and_dequeue_with_alt_up() 
 
     // Pending queue widget renders visibly above the composer
     let snap = screen(&state, 96, 28);
-    assert!(snap.contains("Steering · 1"), "{snap}");
+    assert!(snap.contains("Steering after this turn · 1"), "{snap}");
     assert!(snap.contains("stop and focus on parser.rs"), "{snap}");
     assert!(snap.contains("After yield · 1"), "{snap}");
     assert!(snap.contains("write docs after turn finishes"), "{snap}");
     assert!(snap.contains("to dequeue & edit"), "{snap}");
 
-    // `Alt+Up` dequeues the most recent queued message back into the composer for editing
+    // `Alt+Up` asks the host for the newest one. It can have started already, so until the answer
+    // neither the queue nor the draft changes.
+    state.composer.set_text("half a thought");
     assert_eq!(
         dispatch_terminal_key(&mut state, KeyEvent::new(KeyCode::Up, KeyModifiers::ALT)),
-        KeyDispatchOutcome::Action(TuiAction::DequeueToComposer {
-            kind: SteeringKind::Steer,
-            text: "stop and focus on parser.rs".to_owned()
-        })
+        KeyDispatchOutcome::Action(TuiAction::DequeueToComposer { id: 2 })
     );
-    assert_eq!(state.composer.text(), "stop and focus on parser.rs");
-    assert_eq!(state.steering_queue.len(), 1);
+    assert_eq!(state.composer.text(), "half a thought");
+    assert_eq!(state.steering_queue.len(), 2);
 
     // Queue respects bounded capacity and prioritizes Steer over FollowUp when popping ready
     let mut bounded = SteeringQueue::new();

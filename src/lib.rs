@@ -143,7 +143,8 @@ pub use terminal_caps::{
 };
 pub use terminal_loop::{
     InteractiveRuntimeUpdate, InteractiveSessionError, InteractiveTuiSession, KeyDispatchOutcome,
-    TerminalGuard, TerminalInputEvent, WorkerRequest, dispatch_terminal_key, sanitize_pasted_text,
+    QueuedMessageOutcome, TerminalGuard, TerminalInputEvent, WorkerRequest, dispatch_terminal_key,
+    sanitize_pasted_text,
 };
 pub use theme::{
     ASCII_SYMBOLS, AutoThemeSelector, BUILTIN_THEME_COUNT, BUILTIN_THEME_NAMES, BoxGlyphs,

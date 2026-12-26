@@ -54,28 +54,10 @@ pub(super) fn dispatch_steering_key(
     if !shadowed_by_override(KeyActionId::AppMessageSteer)
         && state.keybindings.matches(KeyActionId::AppMessageSteer, key)
     {
-        if !state.composer.is_empty() {
-            let candidate = state.composer.expanded_text();
-            if state
-                .enqueue_steering(SteeringKind::Steer, &candidate)
-                .is_some()
-            {
-                let text = state.composer.take_submission();
-                return Some(KeyDispatchOutcome::Action(TuiAction::SubmitSteering {
-                    text,
-                }));
-            }
-            if !candidate.trim().is_empty()
-                && state.steering_queue.len() >= MAX_STEERING_QUEUE_ITEMS
-            {
-                state.push_notice(
-                    NoticeLevel::Warning,
-                    "STEERING_QUEUE_FULL",
-                    "Steering queue is full; draft retained.",
-                );
-            }
-        }
-        return Some(KeyDispatchOutcome::None);
+        let queued = queue_draft(state, SteeringKind::Steer);
+        return Some(queued.map_or(KeyDispatchOutcome::None, |(id, text)| {
+            KeyDispatchOutcome::Action(TuiAction::SubmitSteering { id, text })
+        }));
     }
 
     if !shadowed_by_override(KeyActionId::AppMessageFollowUp)
@@ -91,26 +73,10 @@ pub(super) fn dispatch_steering_key(
         // When a turn is active (or follow-up was rebound away from `Ctrl+Q`), a non-empty draft
         // queues a follow-up message. When idle on default `Ctrl+Q`, preserve standard quit behavior.
         if !state.composer.is_empty() && (turn_active || !is_ctrl_q) {
-            let candidate = state.composer.expanded_text();
-            if state
-                .enqueue_steering(SteeringKind::FollowUp, &candidate)
-                .is_some()
-            {
-                let text = state.composer.take_submission();
-                return Some(KeyDispatchOutcome::Action(TuiAction::EnqueueFollowUp {
-                    text,
-                }));
-            }
-            if !candidate.trim().is_empty()
-                && state.steering_queue.len() >= MAX_STEERING_QUEUE_ITEMS
-            {
-                state.push_notice(
-                    NoticeLevel::Warning,
-                    "STEERING_QUEUE_FULL",
-                    "Steering queue is full; draft retained.",
-                );
-            }
-            return Some(KeyDispatchOutcome::None);
+            let queued = queue_draft(state, SteeringKind::FollowUp);
+            return Some(queued.map_or(KeyDispatchOutcome::None, |(id, text)| {
+                KeyDispatchOutcome::Action(TuiAction::EnqueueFollowUp { id, text })
+            }));
         }
         if is_ctrl_q {
             return Some(KeyDispatchOutcome::Quit);
@@ -122,16 +88,32 @@ pub(super) fn dispatch_steering_key(
         && state
             .keybindings
             .matches(KeyActionId::AppMessageDequeue, key)
-        && !state.steering_queue.is_empty()
     {
-        if let Some(item) = state.dequeue_steering_to_composer() {
-            return Some(KeyDispatchOutcome::Action(TuiAction::DequeueToComposer {
-                kind: item.kind,
-                text: item.text,
-            }));
-        }
+        // The host may be starting this message right now, so it stays in the queue until the host
+        // has given it back.
+        let id = state.steering_queue.items().last()?.id;
+        return Some(KeyDispatchOutcome::Action(TuiAction::DequeueToComposer {
+            id,
+        }));
     }
 
+    None
+}
+
+/// Move the draft into the queue. Returns its number and its whole text, or `None` if the draft
+/// stays because it is blank or the queue is full.
+fn queue_draft(state: &mut TuiAppState, kind: SteeringKind) -> Option<(u64, String)> {
+    let candidate = state.composer.expanded_text();
+    if let Some(id) = state.enqueue_steering(kind, &candidate) {
+        return Some((id, state.composer.take_submission()));
+    }
+    if !candidate.trim().is_empty() && state.steering_queue.len() >= MAX_STEERING_QUEUE_ITEMS {
+        state.push_notice(
+            NoticeLevel::Warning,
+            "STEERING_QUEUE_FULL",
+            "Steering queue is full; draft retained.",
+        );
+    }
     None
 }
 
@@ -223,7 +205,8 @@ fn matches_step5_action(state: &TuiAppState, action: KeyActionId, key: KeyEvent)
             // to other chords work regardless of draft content.
             let is_default_alt_b =
                 alt && !ctrl && !shift && matches!(key.code, KeyCode::Char('b' | 'B'));
-            state.keybindings.matches(action, key)
+            state.has_branch_graph()
+                && state.keybindings.matches(action, key)
                 && (state.composer.is_empty()
                     || (state.keybindings.is_overridden(action) && !is_default_alt_b))
         }

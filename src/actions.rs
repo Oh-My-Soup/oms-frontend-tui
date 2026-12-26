@@ -5,10 +5,7 @@
 
 use oms_contracts::{BranchId, HostUiResponse, SessionId};
 
-use crate::{
-    composer::ComposerAttachment, overlay::SetupWizardResult, steering::SteeringKind,
-    theme::ThinkingEffort,
-};
+use crate::{composer::ComposerAttachment, overlay::SetupWizardResult, theme::ThinkingEffort};
 
 /// Mode argument parsed from `/reload [keep|tree]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -138,12 +135,19 @@ pub enum TuiAction {
         detected_kind: String,
         allow_paste: bool,
     },
-    /// Immediate mid-turn steering message (`Ctrl+Enter`).
-    SubmitSteering { text: String },
-    /// Queued follow-up message waiting for the active turn to yield (`Ctrl+Q`).
-    EnqueueFollowUp { text: String },
-    /// Dequeued message pulled back from the steering queue into the composer (`Alt+Up`).
-    DequeueToComposer { kind: SteeringKind, text: String },
+    /// Steering message (`Ctrl+Enter`), which runs once the active turn has ended. `id` names it in
+    /// the [`SteeringQueue`](crate::SteeringQueue).
+    ///
+    /// The host answers with an [`InteractiveRuntimeUpdate::QueuedMessageLeft`] as soon as the
+    /// message does not wait any more. The same holds for [`Self::EnqueueFollowUp`].
+    ///
+    /// [`InteractiveRuntimeUpdate::QueuedMessageLeft`]: crate::InteractiveRuntimeUpdate::QueuedMessageLeft
+    SubmitSteering { id: u64, text: String },
+    /// Follow-up message (`Ctrl+Q`), which runs once the active turn has ended.
+    EnqueueFollowUp { id: u64, text: String },
+    /// The user wants the queued message with this `id` back in the composer (`Alt+Up`). The host
+    /// gives it back only if it still waits, so it never both runs and comes back.
+    DequeueToComposer { id: u64 },
     /// Structured `/reload [keep|tree]` configuration reload action.
     ReloadConfig { mode: ReloadMode },
     /// Opened the visual branch graph picker (`Alt+B`).

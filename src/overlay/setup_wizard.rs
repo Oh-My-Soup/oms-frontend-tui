@@ -173,7 +173,7 @@ struct ProviderPreset {
     models: &'static [&'static str],
 }
 
-const PROVIDERS: [ProviderPreset; 5] = [
+const PROVIDERS: [ProviderPreset; 4] = [
     ProviderPreset {
         id: "anthropic",
         auth_env_var: "ANTHROPIC_API_KEY",
@@ -192,11 +192,6 @@ const PROVIDERS: [ProviderPreset; 5] = [
             "gemini-2.5-flash",
             "gemini-2.5-flash-lite",
         ],
-    },
-    ProviderPreset {
-        id: "local-vllm",
-        auth_env_var: "VLLM_API_KEY",
-        models: &["Qwen3-32B-FP8", "Qwen3-14B", "DeepSeek-R1-Distill-32B"],
     },
     ProviderPreset {
         id: "ollama",
@@ -363,9 +358,7 @@ impl SetupWizardState {
                     {
                         (*default_model).clone_into(&mut self.model_id);
                     }
-                    if self.selected_provider() == "local-vllm"
-                        || self.selected_provider() == "ollama"
-                    {
+                    if self.selected_provider() == "ollama" {
                         self.auth_idx = 2; // LocalEndpoint
                     }
                 }

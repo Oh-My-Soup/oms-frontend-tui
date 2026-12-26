@@ -25,6 +25,6 @@ mod updates;
 pub use self::{
     guard::TerminalGuard,
     keys::{KeyDispatchOutcome, dispatch_terminal_key},
-    messages::{InteractiveRuntimeUpdate, TerminalInputEvent, WorkerRequest},
+    messages::{InteractiveRuntimeUpdate, QueuedMessageOutcome, TerminalInputEvent, WorkerRequest},
     session::{InteractiveSessionError, InteractiveTuiSession, sanitize_pasted_text},
 };

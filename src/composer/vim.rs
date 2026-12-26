@@ -4,6 +4,7 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use super::{
+    atom_doc::AtomFragment,
     editor::ComposerEditor,
     vim_motions::{
         clamp_normal_cursor, first_non_blank_in, last_grapheme_start_in, line_info_at, line_spans,
@@ -90,7 +91,8 @@ pub struct VimComposerState {
     pending_g: bool,
     visual_anchor: Option<usize>,
     command_buffer: String,
-    register: String,
+    /// Keeps the content of collapsed pastes, not only the labels that the draft shows.
+    register: AtomFragment,
     register_linewise: bool,
 }
 
@@ -112,7 +114,10 @@ impl VimComposerState {
             pending_g: false,
             visual_anchor: None,
             command_buffer: String::new(),
-            register: String::new(),
+            register: AtomFragment {
+                text: String::new(),
+                atoms: Vec::new(),
+            },
             register_linewise: false,
         }
     }
@@ -195,9 +200,9 @@ impl VimComposerState {
         }
     }
 
-    /// Active yank/delete register content.
+    /// Active yank/delete register content, as the draft shows it.
     pub fn register(&self) -> &str {
-        &self.register
+        &self.register.text
     }
 
     pub const fn is_register_linewise(&self) -> bool {
@@ -641,7 +646,7 @@ impl VimComposerState {
                 if let Some((start, end)) = range {
                     match ch {
                         'y' => {
-                            let yanked = editor.text().get(start..end).unwrap_or("").to_owned();
+                            let yanked = editor.copy_byte_range(start, end);
                             self.store_register(yanked, is_linewise);
                             editor.set_cursor_byte(start);
                             self.mode = VimMode::Normal;
@@ -791,7 +796,7 @@ impl VimComposerState {
         match op {
             VimOperator::Yank => {
                 let (start, end) = linewise_range(editor.text(), first_line, last_line, false);
-                let yanked = editor.text().get(start..end).unwrap_or("").to_owned();
+                let yanked = editor.copy_byte_range(start, end);
                 self.store_register(yanked, true);
             }
             VimOperator::Delete => {
@@ -834,7 +839,7 @@ impl VimComposerState {
         }
         match op {
             VimOperator::Yank => {
-                let yanked = editor.text().get(start..end).unwrap_or("").to_owned();
+                let yanked = editor.copy_byte_range(start, end);
                 self.store_register(yanked, false);
             }
             VimOperator::Delete => {
@@ -857,23 +862,23 @@ impl VimComposerState {
         }
         let repeat_times = count.min(64);
         if self.register_linewise {
-            let trimmed = self.register.trim_matches('\n');
-            let block = std::iter::repeat_n(trimmed, repeat_times)
-                .collect::<Vec<_>>()
-                .join("\n");
+            let block = self
+                .register
+                .without_outer_newlines()
+                .repeated(repeat_times, "\n");
             let (_, line_start, line_end) = line_info_at(editor.text(), editor.cursor_byte());
             if after {
                 editor.set_cursor_byte(line_end);
-                editor.insert_str(&format!("\n{block}"));
+                editor.insert_fragment(&AtomFragment::plain("\n").concat(&block));
                 let dest = line_end.saturating_add(1);
                 editor.set_cursor_byte(clamp_normal_cursor(editor.text(), dest));
             } else {
                 editor.set_cursor_byte(line_start);
-                editor.insert_str(&format!("{block}\n"));
+                editor.insert_fragment(&block.concat(&AtomFragment::plain("\n")));
                 editor.set_cursor_byte(clamp_normal_cursor(editor.text(), line_start));
             }
         } else {
-            let repeated = self.register.repeat(repeat_times);
+            let repeated = self.register.repeated(repeat_times, "");
             let cur = editor.cursor_byte();
             let (_, _, line_end) = line_info_at(editor.text(), cur);
             let insert_at = if after {
@@ -882,7 +887,7 @@ impl VimComposerState {
                 cur
             };
             editor.set_cursor_byte(insert_at);
-            editor.insert_str(&repeated);
+            editor.insert_fragment(&repeated);
             let landed = prev_grapheme_in_line(
                 editor.text(),
                 editor.cursor_byte(),
@@ -892,8 +897,8 @@ impl VimComposerState {
         }
     }
 
-    fn store_register(&mut self, text: String, linewise: bool) {
-        self.register = text;
+    fn store_register(&mut self, content: AtomFragment, linewise: bool) {
+        self.register = content;
         self.register_linewise = linewise;
     }
 

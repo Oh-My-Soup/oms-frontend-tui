@@ -1,4 +1,7 @@
-//! Mid-turn steering (`Ctrl+Enter`) and follow-up (`Ctrl+Q` / `->`) message queue.
+//! Messages that the user has sent with `Ctrl+Enter` or `Ctrl+Q` and that wait for their turn.
+//!
+//! The host runs them in the order in which they were sent. This queue only shows what waits there:
+//! an entry goes when the host reports that the message has left its queue.
 //!
 //! **Security Note (`R16`)**: Queued prompts are sanitized user text and NEVER carry or influence
 //! capability approvals.
@@ -11,12 +14,12 @@ pub const MAX_STEERING_QUEUE_ITEMS: usize = 64;
 /// Maximum byte length accepted for a single queued message (`CS-37`).
 pub const MAX_QUEUED_MESSAGE_BYTES: usize = 32 * 1024;
 
-/// Delivery priority of a queued mid-turn composer message.
+/// How the user has queued a message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SteeringKind {
-    /// Immediate mid-turn steering message (`Ctrl+Enter`), injected at the earliest safe boundary.
+    /// Steering message (`Ctrl+Enter`), sent whether a turn runs or not.
     Steer,
-    /// Follow-up message (`Ctrl+Q` or `-> text`), dispatched after the active turn yields.
+    /// Follow-up message (`Ctrl+Q`), sent only while a turn runs.
     FollowUp,
 }
 
@@ -24,7 +27,7 @@ impl SteeringKind {
     /// Short heading label shown in the dock queue widget.
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Steer => "Steering",
+            Self::Steer => "Steering after this turn",
             Self::FollowUp => "After yield",
         }
     }
@@ -35,6 +38,7 @@ impl SteeringKind {
 pub struct QueuedTurnMessage {
     pub id: u64,
     pub kind: SteeringKind,
+    /// For display, and cut at [`MAX_QUEUED_MESSAGE_BYTES`]. The host has the whole text.
     pub text: String,
     pub queued_at_ms: u64,
 }
@@ -80,11 +84,6 @@ impl SteeringQueue {
             queued_at_ms: now_ms,
         });
         Some(id)
-    }
-
-    /// Pop the most recently enqueued message back into the composer for editing (`Alt+Up`).
-    pub fn dequeue_latest_for_edit(&mut self) -> Option<QueuedTurnMessage> {
-        self.items.pop()
     }
 
     /// Pop the oldest queued immediate steering message (FIFO).

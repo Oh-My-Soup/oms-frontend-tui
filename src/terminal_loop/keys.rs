@@ -685,12 +685,12 @@ fn delegate_command(state: &mut TuiAppState, command: &str) -> KeyDispatchOutcom
         state.open_context_overlay();
         return KeyDispatchOutcome::Action(TuiAction::OpenContextInspector);
     }
-    if command_name == Some("/branch") && argument.trim().eq_ignore_ascii_case("graph") {
+    if command_name == Some("/branch")
+        && argument.trim().eq_ignore_ascii_case("graph")
+        && state.has_branch_graph()
+    {
         state.open_branch_graph();
         return KeyDispatchOutcome::Action(TuiAction::OpenBranchGraph);
-    }
-    if command_name == Some("/btw") && has_argument {
-        state.open_btw_panel(argument.trim());
     }
     if command_name == Some("/reload") {
         return match ReloadMode::parse(argument) {
