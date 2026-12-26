@@ -642,6 +642,75 @@ async fn setup_wizard_initializes_from_active_settings_preserves_unchanged_and_g
     assert_eq!(result.enabled_modules, Vec::<String>::new());
 }
 
+#[test]
+fn setup_wizard_treats_not_set_rows_as_unset_and_prefers_in_use_notes() {
+    // Case 1: `oms-next` sends `value: "not set"` with `note: Some("in use: <active>")` when
+    // config.toml leaves default_provider/default_model unset while running with env/CLI flags.
+    let mut state = TuiAppState::oh_my_soup();
+    state
+        .apply_theme_by_name("light", None)
+        .expect("light theme");
+    let mut provider_row = SettingRow::read_only(SettingKey::DefaultProvider, "not set");
+    provider_row.note = Some("in use: openai".to_owned());
+    let mut model_row = SettingRow::read_only(SettingKey::DefaultModel, "Not Set");
+    model_row.note = Some("in use: gpt-5".to_owned());
+    let mut pack_row = SettingRow::read_only(SettingKey::ToolPack, "NOT SET");
+    pack_row.note = Some("In Use: safe".to_owned());
+    state.apply_settings(SettingsSnapshot {
+        rows: vec![provider_row, model_row, pack_row],
+        ..SettingsSnapshot::default()
+    });
+
+    state.open_setup_wizard();
+    for _ in 0..4 {
+        dispatch_terminal_key(&mut state, press(KeyCode::Enter));
+    }
+    // Change ONLY theme on Scene 5 (`light` -> `alabaster`) and confirm on Scene 6.
+    dispatch_terminal_key(&mut state, press(KeyCode::Right));
+    dispatch_terminal_key(&mut state, press(KeyCode::Enter));
+    let outcome = dispatch_terminal_key(&mut state, press(KeyCode::Enter));
+    let KeyDispatchOutcome::Action(TuiAction::CompleteSetup(result)) = outcome else {
+        panic!("expected CompleteSetup, got {outcome:?}");
+    };
+    assert_eq!(result.theme_name, "alabaster");
+    assert_eq!(result.provider, "openai");
+    assert_eq!(result.auth_env_var, "OPENAI_API_KEY");
+    assert_eq!(result.model_id, "gpt-5");
+    assert_eq!(result.tool_pack, "safe");
+
+    // Case 2: `"not set"` with `note: None` or an unrelated note falls back to preset defaults,
+    // never emitting literal `"not set"` or `"NOT_SET_API_KEY"`.
+    let mut state_no_note = TuiAppState::oh_my_soup();
+    state_no_note
+        .apply_theme_by_name("light", None)
+        .expect("light theme");
+    let mut unrelated_pack = SettingRow::read_only(SettingKey::ToolPack, "not set");
+    unrelated_pack.note = Some("saved in config".to_owned());
+    state_no_note.apply_settings(SettingsSnapshot {
+        rows: vec![
+            SettingRow::read_only(SettingKey::DefaultProvider, "not set"),
+            SettingRow::read_only(SettingKey::DefaultModel, "not set"),
+            unrelated_pack,
+        ],
+        ..SettingsSnapshot::default()
+    });
+
+    state_no_note.open_setup_wizard();
+    for _ in 0..4 {
+        dispatch_terminal_key(&mut state_no_note, press(KeyCode::Enter));
+    }
+    dispatch_terminal_key(&mut state_no_note, press(KeyCode::Right));
+    dispatch_terminal_key(&mut state_no_note, press(KeyCode::Enter));
+    let outcome_default = dispatch_terminal_key(&mut state_no_note, press(KeyCode::Enter));
+    let KeyDispatchOutcome::Action(TuiAction::CompleteSetup(default_res)) = outcome_default else {
+        panic!("expected CompleteSetup, got {outcome_default:?}");
+    };
+    assert_eq!(default_res.provider, "anthropic");
+    assert_eq!(default_res.auth_env_var, "ANTHROPIC_API_KEY");
+    assert_eq!(default_res.model_id, "claude-sonnet-4-5");
+    assert_eq!(default_res.tool_pack, "standard");
+}
+
 // ============================================================================
 // Item 9: TranscriptSearch exact matches & accurate scroll on tall transcripts
 // ============================================================================

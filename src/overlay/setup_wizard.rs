@@ -332,18 +332,7 @@ impl SetupWizardState {
         settings: &SettingsSnapshot,
         vim_enabled: bool,
     ) -> Self {
-        let setting_val = |key: SettingKey| -> Option<&str> {
-            settings
-                .rows
-                .iter()
-                .find(|row| row.key == key)
-                .map(|row| row.value.trim())
-                .filter(|val| !val.is_empty())
-        };
-
-        let raw_provider = setting_val(SettingKey::DefaultProvider)
-            .map(sanitize_single_line)
-            .filter(|val| !val.is_empty());
+        let raw_provider = active_setting_value(settings, SettingKey::DefaultProvider);
         let (provider_idx, provider, auth_env_var, auth_idx) = match raw_provider {
             Some(ref active) => {
                 if let Some(pos) = PROVIDERS
@@ -377,9 +366,7 @@ impl SetupWizardState {
         let preset_models = PROVIDERS
             .get(provider_idx)
             .map_or(&[][..], |preset| preset.models);
-        let raw_model = setting_val(SettingKey::DefaultModel)
-            .map(sanitize_single_line)
-            .filter(|val| !val.is_empty());
+        let raw_model = active_setting_value(settings, SettingKey::DefaultModel);
         let (model_idx, model_id) = match raw_model {
             Some(active) => {
                 let idx = preset_models
@@ -398,7 +385,8 @@ impl SetupWizardState {
             ),
         };
 
-        let active_effort = setting_val(SettingKey::ThinkingEffort)
+        let active_effort = active_setting_value(settings, SettingKey::ThinkingEffort)
+            .as_deref()
             .and_then(ThinkingEffort::parse)
             .unwrap_or(chrome.thinking_effort);
         let effort_idx = EFFORTS
@@ -406,9 +394,7 @@ impl SetupWizardState {
             .position(|&effort| effort == active_effort)
             .unwrap_or(4);
 
-        let raw_pack = setting_val(SettingKey::ToolPack)
-            .map(sanitize_single_line)
-            .filter(|val| !val.is_empty());
+        let raw_pack = active_setting_value(settings, SettingKey::ToolPack);
         let (tool_pack_idx, tool_pack) = match raw_pack {
             Some(active) => {
                 if let Some(pos) = TOOL_PACKS
@@ -830,6 +816,25 @@ impl SetupWizardState {
             SetupWizardScene::Confirm => 4,
         }
     }
+}
+
+fn active_setting_value(settings: &SettingsSnapshot, key: SettingKey) -> Option<String> {
+    let row = settings.rows.iter().find(|row| row.key == key)?;
+    let trimmed = sanitize_single_line(row.value.trim());
+    if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("not set") {
+        return Some(trimmed);
+    }
+    let note = row.note.as_deref()?.trim();
+    let prefix_len = "in use:".len();
+    let head = note.get(..prefix_len)?;
+    if !head.eq_ignore_ascii_case("in use:") {
+        return None;
+    }
+    let in_use = sanitize_single_line(note.get(prefix_len..)?.trim());
+    if in_use.is_empty() || in_use.eq_ignore_ascii_case("not set") {
+        return None;
+    }
+    Some(in_use)
 }
 
 fn env_var_for_provider(provider: &str) -> String {
