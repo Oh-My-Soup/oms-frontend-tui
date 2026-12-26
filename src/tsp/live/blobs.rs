@@ -17,6 +17,9 @@ use crate::{
 /// Maximum UTF-8 bytes accepted for a blob MIME type label (`CS-37`).
 const MAX_BLOB_MIME_BYTES: usize = 128;
 
+/// Hard ceiling on chunk count permitted per single blob transfer (`CS-37`).
+pub const MAX_CHUNKS_PER_BLOB: u32 = 4_096;
+
 /// Stored content-addressed blob whose bytes match its lowercase SHA-256 hex `blob_id`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TspBlobEntry {
@@ -234,7 +237,13 @@ impl TspBlobTransfer {
                 limit: self.limits.max_blob_chunk_bytes,
             });
         }
-        if chunk.total_chunks == 0 || chunk.chunk_index >= chunk.total_chunks {
+        let max_chunks_for_size = u32::try_from(chunk.total_bytes.max(1))
+            .unwrap_or(MAX_CHUNKS_PER_BLOB)
+            .min(MAX_CHUNKS_PER_BLOB);
+        if chunk.total_chunks == 0
+            || chunk.total_chunks > max_chunks_for_size
+            || chunk.chunk_index >= chunk.total_chunks
+        {
             return Err(TspLiveError::DuplicateOrOutOfOrderChunk {
                 blob_id: chunk.blob_id.clone(),
                 expected_index: 0,
@@ -253,6 +262,20 @@ impl TspBlobTransfer {
                     "invalid RFC 4648 base64 blob chunk payload".to_owned(),
                 ),
             })?;
+
+        let is_last_chunk = chunk.chunk_index.saturating_add(1) == chunk.total_chunks;
+        if decoded.is_empty() && !is_last_chunk {
+            self.in_flight.remove(&chunk.blob_id);
+            return Err(TspLiveError::InvalidBlobPayload(
+                "non-final blob chunk must not be empty".to_owned(),
+            ));
+        }
+        if is_last_chunk && !chunk.is_final {
+            self.in_flight.remove(&chunk.blob_id);
+            return Err(TspLiveError::InvalidBlobPayload(
+                "final blob chunk must set is_final = true".to_owned(),
+            ));
+        }
 
         if !self.in_flight.contains_key(&chunk.blob_id) {
             if chunk.chunk_index != 0 {

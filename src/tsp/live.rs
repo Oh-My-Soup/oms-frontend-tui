@@ -12,7 +12,7 @@ use thiserror::Error;
 
 pub use self::{
     backend::{TspLiveBackend, TspLiveInputEvent, enforce_r16_non_approval_boundary},
-    blobs::{TspBlobChunk, TspBlobEntry, TspBlobTransfer},
+    blobs::{MAX_CHUNKS_PER_BLOB, TspBlobChunk, TspBlobEntry, TspBlobTransfer},
     handshake::{
         HelloHandshakeState, MAX_HELLO_CAPABILITY_ITEMS, MAX_NEGOTIATED_CREDITS,
         TspHelloCapabilities, TspHelloHandshake,

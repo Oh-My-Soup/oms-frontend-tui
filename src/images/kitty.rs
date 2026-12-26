@@ -51,29 +51,36 @@ pub(crate) fn encode_kitty_png(
     encode_chunked_apc(&control, &encoded_b64, limits, multiplexer)
 }
 
+/// Internal parameters for RGBA8888 Kitty graphics encoding.
+pub(crate) struct KittyRgbaParams<'a> {
+    pub(crate) rgba: &'a [u8],
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) image_id: u32,
+    pub(crate) columns: u16,
+    pub(crate) rows: u16,
+}
+
 /// Encode raw RGBA8888 pixels as a chunked Kitty graphics transmit-and-display APC sequence (`a=T,f=32`).
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Kitty RGBA encoding requires raw bytes, pixel dimensions, ID, cell bounds, limits, and multiplexer"
-)]
 pub(crate) fn encode_kitty_rgba(
-    rgba: &[u8],
-    width: u32,
-    height: u32,
-    image_id: u32,
-    columns: u16,
-    rows: u16,
+    params: &KittyRgbaParams<'_>,
     limits: &InlineImageLimits,
     multiplexer: MultiplexerKind,
 ) -> Result<(String, usize), InlineImageError> {
-    let valid_id = validate_kitty_id(image_id)?;
-    limits.validate_rgba(width, height, rgba.len())?;
-    if columns == 0 || rows == 0 {
-        return Err(InlineImageError::InvalidCellBounds { columns, rows });
+    let valid_id = validate_kitty_id(params.image_id)?;
+    limits.validate_rgba(params.width, params.height, params.rgba.len())?;
+    limits.validate_payload(params.rgba.len())?;
+    if params.columns == 0 || params.rows == 0 {
+        return Err(InlineImageError::InvalidCellBounds {
+            columns: params.columns,
+            rows: params.rows,
+        });
     }
-    let encoded_b64 = encode_base64(rgba);
-    let control =
-        format!("a=T,f=32,s={width},v={height},q=2,C=1,i={valid_id},c={columns},r={rows}");
+    let encoded_b64 = encode_base64(params.rgba);
+    let control = format!(
+        "a=T,f=32,s={},v={},q=2,C=1,i={valid_id},c={},r={}",
+        params.width, params.height, params.columns, params.rows
+    );
     encode_chunked_apc(&control, &encoded_b64, limits, multiplexer)
 }
 

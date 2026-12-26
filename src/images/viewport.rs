@@ -97,11 +97,6 @@ impl InlineImageViewport {
 
     /// Fit an image of `width_px`×`height_px` into cell bounds while preserving its aspect ratio
     /// and enforcing `limits` prior to any scaling calculation (`CS-37`).
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "fitted dimensions are clamped into positive u16/u32 bounds prior to conversion"
-    )]
     pub fn fit_image(
         &self,
         width_px: u32,
@@ -111,43 +106,64 @@ impl InlineImageViewport {
     ) -> Result<FittedImageBox, InlineImageError> {
         limits.validate_dimensions(width_px, height_px)?;
 
-        let cell_w = f64::from(self.cell_size.width_px);
-        let cell_h = f64::from(self.cell_size.height_px);
-        let img_w = f64::from(width_px);
-        let img_h = f64::from(height_px);
+        let cell_w = u128::from(self.cell_size.width_px);
+        let cell_h = u128::from(self.cell_size.height_px);
+        let img_w = u128::from(width_px);
+        let img_h = u128::from(height_px);
 
-        let max_cols = bounds
+        let max_cols_u16 = bounds
             .max_columns
             .map_or(self.viewport_columns, |cap| cap.min(self.viewport_columns))
             .max(1);
-        let max_rows = bounds
+        let max_rows_u16 = bounds
             .max_rows
             .map_or(self.viewport_rows, |cap| cap.min(self.viewport_rows))
             .max(1);
 
-        let scale_x = (f64::from(max_cols) * cell_w) / img_w;
-        let scale_y = (f64::from(max_rows) * cell_h) / img_h;
-        let scale = scale_x.min(scale_y);
+        let max_cols = u128::from(max_cols_u16);
+        let max_rows = u128::from(max_rows_u16);
+        let max_width_px = max_cols.saturating_mul(cell_w);
+        let max_height_px = max_rows.saturating_mul(cell_h);
 
-        let fitted_w = img_w * scale;
-        let fitted_h = img_h * scale;
+        let (cols_u128, rows_u128, fitted_width_px, fitted_height_px) =
+            if max_width_px.saturating_mul(img_h) <= max_height_px.saturating_mul(img_w) {
+                // Width-constrained: fill `max_cols` horizontally and derive proportional height.
+                let scaled_h_num = max_width_px.saturating_mul(img_h);
+                let rows = scaled_h_num
+                    .div_ceil(img_w.saturating_mul(cell_h))
+                    .clamp(1, max_rows);
+                let out_h = rounded_div(scaled_h_num, img_w).clamp(1, rows.saturating_mul(cell_h));
+                (max_cols, rows, max_width_px, out_h)
+            } else {
+                // Height-constrained: floor columns so rows never overflow horizontally, then
+                // shrink uniformly when `columns * cell_w <= fitted_w`.
+                let fitted_w_num = max_height_px.saturating_mul(img_w);
+                let cols = (fitted_w_num / img_h.saturating_mul(cell_w)).clamp(1, max_cols);
+                let box_w_px = cols.saturating_mul(cell_w);
+                if box_w_px.saturating_mul(img_h) <= fitted_w_num {
+                    let scaled_h_num = box_w_px.saturating_mul(img_h);
+                    let rows = scaled_h_num
+                        .div_ceil(img_w.saturating_mul(cell_h))
+                        .clamp(1, max_rows);
+                    let out_h =
+                        rounded_div(scaled_h_num, img_w).clamp(1, rows.saturating_mul(cell_h));
+                    (cols, rows, box_w_px, out_h)
+                } else {
+                    let out_w = rounded_div(fitted_w_num, img_h).clamp(1, box_w_px);
+                    (cols, max_rows, out_w, max_height_px)
+                }
+            };
 
-        let cols_f = (fitted_w / cell_w + 1e-9)
-            .floor()
-            .clamp(1.0, f64::from(max_cols));
-        let columns = cols_f as u16;
-        let shrink = (f64::from(columns) * cell_w / fitted_w).min(1.0);
-        let scaled_w = fitted_w * shrink;
-        let scaled_h = fitted_h * shrink;
-        let rows_f = (scaled_h / cell_h - 1e-9)
-            .ceil()
-            .clamp(1.0, f64::from(max_rows));
-        let rows = rows_f as u16;
-
+        let columns = u16::try_from(cols_u128).unwrap_or(max_cols_u16);
+        let rows = u16::try_from(rows_u128).unwrap_or(max_rows_u16);
         let max_raster_w = u32::from(columns).saturating_mul(u32::from(self.cell_size.width_px));
         let max_raster_h = u32::from(rows).saturating_mul(u32::from(self.cell_size.height_px));
-        let out_w = (scaled_w.round().clamp(1.0, f64::from(max_raster_w))) as u32;
-        let out_h = (scaled_h.round().clamp(1.0, f64::from(max_raster_h))) as u32;
+        let out_w = u32::try_from(fitted_width_px)
+            .unwrap_or(max_raster_w)
+            .clamp(1, max_raster_w);
+        let out_h = u32::try_from(fitted_height_px)
+            .unwrap_or(max_raster_h)
+            .clamp(1, max_raster_h);
 
         Ok(FittedImageBox {
             columns,
@@ -286,4 +302,11 @@ fn strip_anchored_image(row: &str) -> String {
     let prefix = row.get(..start).unwrap_or("");
     let suffix = row.get(end..).unwrap_or("");
     format!("{prefix}{RESERVED_IMAGE_ROW}{suffix}")
+}
+
+fn rounded_div(numerator: u128, denominator: u128) -> u128 {
+    numerator
+        .saturating_add(denominator / 2)
+        .checked_div(denominator)
+        .unwrap_or(0)
 }

@@ -185,12 +185,12 @@ pub use tool_presenters::{
 };
 #[cfg(feature = "tui-tsp-live")]
 pub use tsp::live::{
-    HelloHandshakeState, MAX_HELLO_CAPABILITY_ITEMS, MAX_LIVE_APC_BODY_BYTES, MAX_LIVE_BLOB_BYTES,
-    MAX_LIVE_BLOB_CHUNK_BYTES, MAX_LIVE_FRAME_BYTES, MAX_LIVE_IN_FLIGHT_BLOBS, MAX_LIVE_PATCH_OPS,
-    MAX_LIVE_STORED_BLOBS, MAX_LIVE_TREE_DEPTH, MAX_LIVE_TREE_NODES, MAX_NEGOTIATED_CREDITS,
-    TspBlobChunk, TspBlobEntry, TspBlobTransfer, TspHelloCapabilities, TspHelloHandshake,
-    TspLiveBackend, TspLiveError, TspLiveInputEvent, TspLiveLimits, TspNode, TspPatchBatch,
-    TspPatchOp, TspPatchReconciler, enforce_r16_non_approval_boundary,
+    HelloHandshakeState, MAX_CHUNKS_PER_BLOB, MAX_HELLO_CAPABILITY_ITEMS, MAX_LIVE_APC_BODY_BYTES,
+    MAX_LIVE_BLOB_BYTES, MAX_LIVE_BLOB_CHUNK_BYTES, MAX_LIVE_FRAME_BYTES, MAX_LIVE_IN_FLIGHT_BLOBS,
+    MAX_LIVE_PATCH_OPS, MAX_LIVE_STORED_BLOBS, MAX_LIVE_TREE_DEPTH, MAX_LIVE_TREE_NODES,
+    MAX_NEGOTIATED_CREDITS, TspBlobChunk, TspBlobEntry, TspBlobTransfer, TspHelloCapabilities,
+    TspHelloHandshake, TspLiveBackend, TspLiveError, TspLiveInputEvent, TspLiveLimits, TspNode,
+    TspPatchBatch, TspPatchOp, TspPatchReconciler, enforce_r16_non_approval_boundary,
 };
 pub use tsp::{
     CreditGate, SurfaceRegion, TSP_APC_PREFIX, TSP_DEFAULT_APC_LIMIT, TSP_DEFAULT_CREDITS,

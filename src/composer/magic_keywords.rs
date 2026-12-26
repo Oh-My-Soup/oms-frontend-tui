@@ -63,13 +63,10 @@ impl MagicKeywordSpec {
     }
 
     /// Compute the RGB color for character `char_index` out of `char_count` at animation `sweep_offset`.
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "keyword lengths are small word counts well below 2^52"
-    )]
     pub fn color_at(&self, char_index: usize, char_count: usize, sweep_offset: f64) -> RgbColor {
-        let total = char_count.max(1) as f64;
-        let offset = (char_index as f64 / total + sweep_offset.rem_euclid(1.0)).rem_euclid(1.0);
+        let idx = f64::from(u32::try_from(char_index).unwrap_or(u32::MAX));
+        let total = f64::from(u32::try_from(char_count.max(1)).unwrap_or(u32::MAX));
+        let offset = (idx / total + sweep_offset.rem_euclid(1.0)).rem_euclid(1.0);
         let hue =
             (self.hue_range.0 + offset * (self.hue_range.1 - self.hue_range.0)).rem_euclid(360.0);
         let lightness = (self.lightness_range.0

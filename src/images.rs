@@ -381,16 +381,15 @@ impl InlineImageEncoder {
         columns: u16,
         rows: u16,
     ) -> Result<(String, usize), InlineImageError> {
-        kitty::encode_kitty_rgba(
+        let params = kitty::KittyRgbaParams {
             rgba,
             width,
             height,
             image_id,
             columns,
             rows,
-            &self.limits,
-            self.multiplexer,
-        )
+        };
+        kitty::encode_kitty_rgba(&params, &self.limits, self.multiplexer)
     }
 
     /// Encode image bytes into an iTerm2 OSC 1337 sequence with sanitized `name=` metadata.

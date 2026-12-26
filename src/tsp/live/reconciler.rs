@@ -174,6 +174,24 @@ impl TspPatchReconciler {
         self.regions.clear();
     }
 
+    /// Reconcile `next_roots` against `region` AND validate/build the wire [`TspFrame`] atomically,
+    /// leaving the committed snapshot untouched if frame byte bounds are exceeded (`CS-37`).
+    pub fn reconcile_to_frame(
+        &mut self,
+        surface_id: &str,
+        region: SurfaceRegion,
+        next_roots: &[TspNode],
+    ) -> Result<(TspPatchBatch, Option<TspFrame>), TspLiveError> {
+        let (region_key, clean_next, batch) = self.compute_reconcile(region, next_roots)?;
+        let frame = if batch.is_empty() {
+            None
+        } else {
+            Some(self.to_patch_frame(surface_id, &batch)?)
+        };
+        self.regions.insert(region_key, clean_next);
+        Ok((batch, frame))
+    }
+
     /// Reconcile `next_roots` against the previously committed tree for `region`, returning a
     /// minimal bounded [`TspPatchBatch`].
     ///
@@ -184,6 +202,16 @@ impl TspPatchReconciler {
         region: SurfaceRegion,
         next_roots: &[TspNode],
     ) -> Result<TspPatchBatch, TspLiveError> {
+        let (region_key, clean_next, batch) = self.compute_reconcile(region, next_roots)?;
+        self.regions.insert(region_key, clean_next);
+        Ok(batch)
+    }
+
+    fn compute_reconcile(
+        &self,
+        region: SurfaceRegion,
+        next_roots: &[TspNode],
+    ) -> Result<(RegionKey, Vec<TspNode>, TspPatchBatch), TspLiveError> {
         let mut node_count = 0usize;
         let mut seen_ids = BTreeSet::new();
         let mut referenced_blobs = BTreeSet::new();
@@ -211,12 +239,15 @@ impl TspPatchReconciler {
             &mut ops,
         )?;
 
-        self.regions.insert(region_key, clean_next);
-        Ok(TspPatchBatch {
-            region,
-            ops,
-            referenced_blobs: referenced_blobs.into_iter().collect(),
-        })
+        Ok((
+            region_key,
+            clean_next,
+            TspPatchBatch {
+                region,
+                ops,
+                referenced_blobs: referenced_blobs.into_iter().collect(),
+            },
+        ))
     }
 
     /// Wrap a [`TspPatchBatch`] into a wire [`TspFrame`], verifying serialized payload byte bounds
@@ -424,31 +455,18 @@ fn diff_children(
         .map(|node| node.id.as_str())
         .collect();
 
-    // 2. Walk next children from back to front so `before_id` always refers to an already-placed sibling.
-    let mut next_sibling_id: Option<String> = None;
-    for new_node in next.iter().rev() {
-        let matched_prev = prev_map
+    // 2. Diff props, text, and descendants on surviving nodes in place.
+    for new_node in next {
+        if let Some((_, old_node)) = prev_map
             .get(new_node.id.as_str())
             .filter(|(_, old_node)| old_node.kind == new_node.kind)
-            .map(|(_, old_node)| *old_node);
-
-        if let Some(old_node) = matched_prev {
+        {
             diff_node_in_place(old_node, new_node, limits, ops)?;
-        } else {
-            push_op(
-                ops,
-                TspPatchOp::Add {
-                    parent_id: parent_id.to_owned(),
-                    before_id: next_sibling_id.clone(),
-                    node: new_node.clone(),
-                },
-                limits,
-            )?;
         }
-        next_sibling_id = Some(new_node.id.clone());
     }
 
-    // 3. Reorder surviving nodes whose relative position changed.
+    // 3. Reorder surviving nodes FIRST using `desired_surviving` anchors so the DOM holds all
+    // surviving siblings in their final relative order before inserting new nodes.
     let desired_surviving: Vec<&str> = next
         .iter()
         .filter(|new_node| {
@@ -472,11 +490,9 @@ fn diff_children(
                 let insert_at = idx.min(surviving_prev_order.len());
                 surviving_prev_order.insert(insert_at, node_id);
 
-                let before_id = next
-                    .iter()
-                    .position(|node| node.id == node_id)
-                    .and_then(|pos| next.get(pos + 1))
-                    .map(|sibling| sibling.id.clone());
+                let before_id = desired_surviving
+                    .get(idx.saturating_add(1))
+                    .map(|&sibling_id| sibling_id.to_owned());
                 push_op(
                     ops,
                     TspPatchOp::Move {
@@ -488,6 +504,27 @@ fn diff_children(
                 )?;
             }
         }
+    }
+
+    // 4. Insert newly added (or kind-replaced) children from back to front so `before_id` always
+    // points to an already-ordered surviving or previously inserted sibling.
+    let mut next_sibling_id: Option<String> = None;
+    for new_node in next.iter().rev() {
+        let is_surviving = prev_map
+            .get(new_node.id.as_str())
+            .is_some_and(|(_, old_node)| old_node.kind == new_node.kind);
+        if !is_surviving {
+            push_op(
+                ops,
+                TspPatchOp::Add {
+                    parent_id: parent_id.to_owned(),
+                    before_id: next_sibling_id.clone(),
+                    node: new_node.clone(),
+                },
+                limits,
+            )?;
+        }
+        next_sibling_id = Some(new_node.id.clone());
     }
 
     Ok(())

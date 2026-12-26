@@ -255,3 +255,61 @@ fn viewport_preserves_aspect_ratio_anchors_rows_clips_scrolled_images_and_tracks
     let damage = viewport.raster_damage(&anchored, &modified);
     assert_eq!(damage, vec![false, true, false, true]);
 }
+
+#[test]
+fn kitty_rgba_rejects_output_limit_pre_allocation_and_integer_fit_handles_portrait_aspects() {
+    let tight = InlineImageLimits {
+        max_width_px: 64,
+        max_height_px: 64,
+        max_total_pixels: 4_096,
+        max_payload_bytes: 1_024,
+        max_output_bytes: 100,
+        max_kitty_chunk_bytes: 64,
+        max_filename_bytes: 32,
+    };
+    let encoder = InlineImageEncoder::new(tight);
+    // 5x5 RGBA = 100 raw bytes (<= max_payload_bytes), Base64 = 136 bytes (> max_output_bytes 100).
+    let rgba = vec![255_u8; 5 * 5 * 4];
+    assert!(matches!(
+        encoder.encode_kitty_rgba(&rgba, 5, 5, 1, 2, 1),
+        Err(InlineImageError::OutputLimitExceeded {
+            size: 136,
+            limit: 100
+        })
+    ));
+
+    // Height-constrained tall portrait and ultra-narrow images fit cleanly with exact integer math.
+    let viewport = InlineImageViewport::new(CellPixelSize::new(9, 18), 40, 10);
+    let limits = InlineImageLimits::default();
+    let portrait = viewport
+        .fit_image(
+            90,
+            360,
+            ImageFitBounds {
+                max_columns: Some(40),
+                max_rows: Some(10),
+            },
+            &limits,
+        )
+        .expect("portrait fits");
+    assert_eq!(portrait.columns, 5);
+    assert_eq!(portrait.rows, 10);
+    assert_eq!(portrait.width_px, 45);
+    assert_eq!(portrait.height_px, 180);
+
+    let sliver = viewport
+        .fit_image(
+            2,
+            360,
+            ImageFitBounds {
+                max_columns: Some(40),
+                max_rows: Some(10),
+            },
+            &limits,
+        )
+        .expect("sliver fits");
+    assert_eq!(sliver.columns, 1);
+    assert_eq!(sliver.rows, 10);
+    assert_eq!(sliver.width_px, 1);
+    assert_eq!(sliver.height_px, 180);
+}

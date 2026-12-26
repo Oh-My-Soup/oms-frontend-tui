@@ -2,7 +2,7 @@
 //! `SpellingSuggestionPort`), feature-aware welcome tip filtering, `UpdateNoticeBanner`, and
 //! bounded `TuiRenderOptions` clamping.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use oms_frontend_tui::{
     ComposerEditor, DictionarySpellingProvider, FeatureAwareTipsFilter, GhostPredictionState,
@@ -369,4 +369,42 @@ fn tui_render_options_clamp_bounds_and_evaluate_motion_and_prepaint_policies() {
     let unsafe_argv = scan_prepaint_argv(&["-p", "hello", "--prepaint=bogus"]);
     assert!(!unsafe_argv.safe);
     assert_eq!(unsafe_argv.mode, PrepaintMode::Off);
+}
+
+#[test]
+fn prose_masking_handles_ten_thousand_unclosed_html_tags_and_backticks_in_linear_time() {
+    let highlighter = MagicKeywordHighlighter::new();
+
+    // 10,000 unclosed HTML tags followed by a standalone magic keyword.
+    let unclosed_tags = format!("{} ultrathink", "<a>".repeat(10_000));
+    let start_unclosed = Instant::now();
+    let hits_unclosed = highlighter.detect(&unclosed_tags);
+    assert!(
+        start_unclosed.elapsed() < Duration::from_secs(2),
+        "unclosed HTML tags must run in linear O(N) time"
+    );
+    assert_eq!(hits_unclosed.len(), 1);
+    assert_eq!(hits_unclosed[0].word, "ultrathink");
+
+    // 10,000 nested opens with a single closing tag at the end before the keyword.
+    let single_close = format!("{}chillax</a> ultrathink", "<a>".repeat(10_000));
+    let start_nested = Instant::now();
+    let hits_nested = highlighter.detect(&single_close);
+    assert!(
+        start_nested.elapsed() < Duration::from_secs(2),
+        "partially closed HTML tags must run in linear O(N) time"
+    );
+    assert_eq!(hits_nested.len(), 1);
+    assert_eq!(hits_nested[0].word, "ultrathink");
+
+    // 5,000 unmatched backticks also stay strictly linear.
+    let many_backticks = format!("{} ultrathink", "` ".repeat(5_000));
+    let start_bt = Instant::now();
+    let hits_bt = highlighter.detect(&many_backticks);
+    assert!(
+        start_bt.elapsed() < Duration::from_secs(2),
+        "unmatched backticks must run in linear O(N) time"
+    );
+    assert_eq!(hits_bt.len(), 1);
+    assert_eq!(hits_bt[0].word, "ultrathink");
 }

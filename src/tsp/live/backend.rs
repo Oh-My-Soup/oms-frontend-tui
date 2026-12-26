@@ -1,7 +1,7 @@
 //! Live Tern Surface Protocol (TSP) backend coordinating APC framing, credits, incremental
 //! patch reconciliation, chunked SHA-256 blob transfers, and strict `R16` approval isolation.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use serde_json::{Value, json};
 
@@ -23,6 +23,9 @@ const MAX_APC_CHUNKS_PER_FRAME: usize = 256;
 
 /// Maximum concurrent partial chunked APC messages held in memory (`CS-37`).
 const MAX_IN_FLIGHT_APC_MESSAGES: usize = 8;
+
+/// Maximum frames released by flow-control acks/credits buffered pending `drain_ready_apc` (`CS-37`).
+const MAX_READY_TO_SEND_FRAMES: usize = 128;
 
 /// Safe, non-security inbound events emitted by [`TspLiveBackend`].
 ///
@@ -64,7 +67,7 @@ pub enum TspLiveInputEvent {
 
 #[derive(Debug, Clone)]
 struct PendingApcChunks {
-    verb: String,
+    verb: TspVerb,
     body: String,
     chunk_count: usize,
 }
@@ -158,6 +161,7 @@ impl LiveApcStreamDecoder {
                 "missing `;` separator between verb and body".to_owned(),
             )));
         };
+        let parsed_verb = TspVerb::parse_wire(verb_raw)?;
 
         let (chunk_id, has_more, payload) = parse_chunk_headers(rest_after_verb);
         let Some(group_id) = chunk_id else {
@@ -173,7 +177,16 @@ impl LiveApcStreamDecoder {
             });
         }
 
-        if !self.pending_chunks.contains_key(group_id) {
+        if let Some(expected_verb) = self.pending_chunks.get(group_id).map(|entry| entry.verb) {
+            if expected_verb != parsed_verb {
+                self.pending_chunks.remove(group_id);
+                return Err(TspLiveError::Codec(TspError::MalformedFrame(format!(
+                    "chunked APC verb mismatch for group `{group_id}` (expected `{}`, got `{}`)",
+                    expected_verb.as_wire(),
+                    parsed_verb.as_wire(),
+                ))));
+            }
+        } else {
             if self.pending_chunks.len() >= MAX_IN_FLIGHT_APC_MESSAGES {
                 return Err(TspLiveError::FrameLimitExceeded {
                     size: self.pending_chunks.len().saturating_add(1),
@@ -183,7 +196,7 @@ impl LiveApcStreamDecoder {
             self.pending_chunks.insert(
                 group_id.to_owned(),
                 PendingApcChunks {
-                    verb: verb_raw.to_owned(),
+                    verb: parsed_verb,
                     body: String::new(),
                     chunk_count: 0,
                 },
@@ -218,7 +231,11 @@ impl LiveApcStreamDecoder {
         let Some(done) = self.pending_chunks.remove(group_id) else {
             return Ok(None);
         };
-        let combined = format!("{TSP_APC_PREFIX}{};{}{TSP_ST_SUFFIX}", done.verb, done.body);
+        let combined = format!(
+            "{TSP_APC_PREFIX}{};{}{TSP_ST_SUFFIX}",
+            done.verb.as_wire(),
+            done.body
+        );
         let frame = decode_tsp_frame_with_limit(&combined, self.max_frame_bytes)?;
         Ok(Some(frame))
     }
@@ -273,6 +290,7 @@ pub struct TspLiveBackend {
     blobs: TspBlobTransfer,
     uploaded_blobs: BTreeSet<String>,
     credit_gate: CreditGate,
+    ready_to_send: VecDeque<TspFrame>,
     decoder: LiveApcStreamDecoder,
     untrusted_ui: Option<UntrustedFrontendUiHandle>,
     next_chunk_group: u64,
@@ -311,6 +329,7 @@ impl TspLiveBackend {
             blobs: TspBlobTransfer::new(sanitized_limits),
             uploaded_blobs: BTreeSet::new(),
             credit_gate: CreditGate::new(credits),
+            ready_to_send: VecDeque::new(),
             decoder: LiveApcStreamDecoder::new(apc_limit, frame_limit),
             untrusted_ui: None,
             next_chunk_group: 1,
@@ -382,6 +401,9 @@ impl TspLiveBackend {
     /// Reconcile `roots` for `region` and emit APC-encoded frames (uploading any referenced local
     /// blobs that have not yet been sent, followed by the incremental patch frame) subject to
     /// credit flow control and hard byte limits (`CS-37`).
+    ///
+    /// Atomic against frame byte limit errors: if the serialized patch exceeds `max_frame_bytes`,
+    /// the reconciler's committed snapshot for `region` is left unchanged.
     pub fn commit_region(
         &mut self,
         region: SurfaceRegion,
@@ -390,8 +412,13 @@ impl TspLiveBackend {
         if self.closed {
             return Err(TspLiveError::SurfaceClosed);
         }
-        let batch = self.reconciler.reconcile(region, roots)?;
-        self.emit_patch_batch(&batch)
+        let (batch, maybe_patch_frame) =
+            self.reconciler
+                .reconcile_to_frame(&self.surface_id, region, roots)?;
+        let Some(patch_frame) = maybe_patch_frame else {
+            return Ok(Vec::new());
+        };
+        self.emit_blobs_and_patch(&batch.referenced_blobs, patch_frame)
     }
 
     /// Emit APC frames for a previously computed [`TspPatchBatch`].
@@ -402,9 +429,17 @@ impl TspLiveBackend {
         if batch.is_empty() {
             return Ok(Vec::new());
         }
+        let patch_frame = self.reconciler.to_patch_frame(&self.surface_id, batch)?;
+        self.emit_blobs_and_patch(&batch.referenced_blobs, patch_frame)
+    }
 
+    fn emit_blobs_and_patch(
+        &mut self,
+        referenced_blobs: &[String],
+        patch_frame: TspFrame,
+    ) -> Result<Vec<String>, TspLiveError> {
         let mut encoded_frames = Vec::new();
-        for blob_id in &batch.referenced_blobs {
+        for blob_id in referenced_blobs {
             if !self.uploaded_blobs.contains(blob_id) && self.blobs.get_blob(blob_id).is_some() {
                 let blob_frames = self.blobs.encode_blob_frames(&self.surface_id, blob_id)?;
                 for frame in blob_frames {
@@ -416,7 +451,6 @@ impl TspLiveBackend {
             }
         }
 
-        let patch_frame = self.reconciler.to_patch_frame(&self.surface_id, batch)?;
         if let Some(stamped) = self.credit_gate.submit(patch_frame) {
             encoded_frames.extend(self.encode_frame_apc(&stamped)?);
         }
@@ -428,12 +462,23 @@ impl TspLiveBackend {
         if self.closed {
             return Err(TspLiveError::SurfaceClosed);
         }
-        let ready = self.credit_gate.drain_sendable();
-        let mut out = Vec::with_capacity(ready.len());
-        for frame in ready {
+        let additional = self.credit_gate.drain_sendable();
+        self.enqueue_ready_frames(additional);
+
+        let mut out = Vec::with_capacity(self.ready_to_send.len());
+        while let Some(frame) = self.ready_to_send.pop_front() {
             out.extend(self.encode_frame_apc(&frame)?);
         }
         Ok(out)
+    }
+
+    fn enqueue_ready_frames(&mut self, frames: Vec<TspFrame>) {
+        for frame in frames {
+            if self.ready_to_send.len() >= MAX_READY_TO_SEND_FRAMES {
+                self.ready_to_send.pop_front();
+            }
+            self.ready_to_send.push_back(frame);
+        }
     }
 
     /// Encode a single [`TspFrame`] into one or more bounded APC strings respecting the negotiated
@@ -531,14 +576,18 @@ impl TspLiveBackend {
         match frame.verb {
             TspVerb::Hello => {
                 let caps = self.handshake.apply_reply_frame(frame)?;
-                self.credit_gate = CreditGate::new(caps.credits);
-                self.decoder =
-                    LiveApcStreamDecoder::new(caps.apc_limit, self.limits.max_frame_bytes);
+                if self.credit_gate.in_flight() == 0 && self.credit_gate.pending_len() == 0 {
+                    self.credit_gate = CreditGate::new(caps.credits);
+                }
+                // Update APC limit in place so any trailing partial frame already buffered in the
+                // current stream chunk is preserved.
+                self.decoder.max_apc_body_bytes = caps.apc_limit;
                 Ok(Some(TspLiveInputEvent::HelloConfirmed(caps)))
             }
             TspVerb::Credits => {
                 if let Some(ack_seq) = frame.body.get("ack").and_then(Value::as_u64) {
-                    let _released = self.credit_gate.on_ack(ack_seq);
+                    let released = self.credit_gate.on_ack(ack_seq);
+                    self.enqueue_ready_frames(released);
                     return Ok(Some(TspLiveInputEvent::Ack { seq: ack_seq }));
                 }
                 let grant = frame
@@ -549,7 +598,8 @@ impl TspLiveBackend {
                     .and_then(|val| usize::try_from(val).ok())
                     .unwrap_or(1)
                     .clamp(1, 32);
-                let _released = self.credit_gate.on_credits_granted(grant);
+                let released = self.credit_gate.on_credits_granted(grant);
+                self.enqueue_ready_frames(released);
                 Ok(Some(TspLiveInputEvent::CreditsGranted { grant }))
             }
             TspVerb::Focus => {
@@ -598,7 +648,8 @@ impl TspLiveBackend {
                     .get("s")
                     .or_else(|| obj.get("seq"))
                     .and_then(Value::as_u64)?;
-                let _released = self.credit_gate.on_ack(seq);
+                let released = self.credit_gate.on_ack(seq);
+                self.enqueue_ready_frames(released);
                 Some(TspLiveInputEvent::Ack { seq })
             }
             "resize" => {
@@ -708,15 +759,20 @@ fn contains_approval_forging_signal(value: &Value, depth: usize) -> bool {
         Value::Object(map) => {
             for (key, entry) in map {
                 let low_key = key.to_ascii_lowercase();
-                if matches!(
-                    low_key.as_str(),
-                    "approval_decision"
-                        | "trusted_approval"
-                        | "trusted_key_decision"
-                        | "approve_once"
-                        | "approve_for_scope"
-                        | "forged_approve"
-                ) {
+                let compact_key: String = low_key
+                    .chars()
+                    .filter(char::is_ascii_alphanumeric)
+                    .collect();
+                if compact_key.contains("approval")
+                    || matches!(
+                        low_key.as_str(),
+                        "trusted_key_decision"
+                            | "approve"
+                            | "approve_once"
+                            | "approve_for_scope"
+                            | "forged_approve"
+                    )
+                {
                     return true;
                 }
                 if matches!(

@@ -397,3 +397,277 @@ async fn tsp_live_input_events_never_synthesize_or_resolve_trusted_approval_chan
         }
     ));
 }
+
+fn apply_top_level_ops(dom: &mut Vec<TspNode>, ops: &[TspPatchOp]) {
+    for op in ops {
+        match op {
+            TspPatchOp::Remove { node_id } => {
+                dom.retain(|node| node.id != *node_id);
+            }
+            TspPatchOp::Move {
+                node_id, before_id, ..
+            } => {
+                let pos = dom
+                    .iter()
+                    .position(|node| node.id == *node_id)
+                    .expect("moved node exists in DOM");
+                let node = dom.remove(pos);
+                if let Some(target_id) = before_id {
+                    let insert_at = dom
+                        .iter()
+                        .position(|item| item.id == *target_id)
+                        .expect("move anchor exists in DOM");
+                    dom.insert(insert_at, node);
+                } else {
+                    dom.push(node);
+                }
+            }
+            TspPatchOp::Add {
+                before_id, node, ..
+            } => {
+                if let Some(target_id) = before_id {
+                    let insert_at = dom
+                        .iter()
+                        .position(|item| item.id == *target_id)
+                        .expect("add anchor exists in DOM");
+                    dom.insert(insert_at, node.clone());
+                } else {
+                    dom.push(node.clone());
+                }
+            }
+            TspPatchOp::SetProps { .. }
+            | TspPatchOp::TextAppend { .. }
+            | TspPatchOp::TextReplace { .. } => {}
+        }
+    }
+}
+
+#[test]
+fn patch_reconciler_simultaneous_reorder_and_insert_yields_exact_dom_order_and_atomic_rollback() {
+    let mut reconciler = TspPatchReconciler::new(TspLiveLimits::default());
+
+    let start = vec![TspNode::new("A", "text"), TspNode::new("B", "text")];
+    let _ = reconciler
+        .reconcile(SurfaceRegion::Main, &start)
+        .expect("initial");
+
+    // Reorder + insert: [A, B] -> [B, X, A]
+    let step1 = vec![
+        TspNode::new("B", "text"),
+        TspNode::new("X", "text"),
+        TspNode::new("A", "text"),
+    ];
+    let batch1 = reconciler
+        .reconcile(SurfaceRegion::Main, &step1)
+        .expect("reconcile [B, X, A]");
+    let mut dom = start;
+    apply_top_level_ops(&mut dom, &batch1.ops);
+    let ids1: Vec<&str> = dom.iter().map(|node| node.id.as_str()).collect();
+    assert_eq!(ids1, vec!["B", "X", "A"]);
+
+    // Simultaneous remove + reorder + multiple inserts: [B, X, A] -> [P, A, Q, B, R]
+    let step2 = vec![
+        TspNode::new("P", "text"),
+        TspNode::new("A", "text"),
+        TspNode::new("Q", "text"),
+        TspNode::new("B", "text"),
+        TspNode::new("R", "text"),
+    ];
+    let batch2 = reconciler
+        .reconcile(SurfaceRegion::Main, &step2)
+        .expect("reconcile [P, A, Q, B, R]");
+    apply_top_level_ops(&mut dom, &batch2.ops);
+    let ids2: Vec<&str> = dom.iter().map(|node| node.id.as_str()).collect();
+    assert_eq!(ids2, vec!["P", "A", "Q", "B", "R"]);
+
+    // Atomic rollback on FrameLimitExceeded in TspLiveBackend::commit_region.
+    let tiny_limits = TspLiveLimits {
+        max_apc_body_bytes: 256,
+        max_frame_bytes: 300,
+        ..TspLiveLimits::default()
+    };
+    let mut backend = TspLiveBackend::new("atomic-surface", tiny_limits);
+    let small = vec![TspNode::new("keep", "text").with_text("ok")];
+    let _ = backend
+        .commit_region(SurfaceRegion::Main, &small)
+        .expect("small commit succeeds");
+    let oversized = vec![TspNode::new("huge", "text").with_text("Z".repeat(500))];
+    assert!(matches!(
+        backend.commit_region(SurfaceRegion::Main, &oversized),
+        Err(TspLiveError::FrameLimitExceeded { .. })
+    ));
+    let retained: Vec<&str> = backend
+        .reconciler()
+        .snapshot(SurfaceRegion::Main)
+        .iter()
+        .map(|node| node.id.as_str())
+        .collect();
+    assert_eq!(retained, vec!["keep"]);
+}
+
+#[test]
+fn credit_gated_frames_drain_after_ack_and_credits_and_hello_preserves_trailing_partial_frame() {
+    let mut backend = TspLiveBackend::new("flow-surface", TspLiveLimits::default());
+
+    // Combine hello reply + FIRST HALF of a resize frame in a single stream chunk.
+    let hello_apc = encode_tsp_frame(&TspFrame::new(
+        TspVerb::Hello,
+        json!({ "r": "hello", "v": 1, "term": "tern", "apc": 4_096, "credits": 1 }),
+    ))
+    .expect("encode hello");
+    let resize_apc = encode_tsp_frame(&TspFrame::new(
+        TspVerb::Input,
+        json!({ "ev": "resize", "cols": 132 }),
+    ))
+    .expect("encode resize");
+    let split_at = resize_apc.len() / 2;
+    let (resize_head, resize_tail) = resize_apc.split_at(split_at);
+    let combined_first = format!("{hello_apc}{resize_head}");
+
+    let first_events = backend
+        .ingest_apc_chunk(&combined_first)
+        .expect("hello parses without dropping trailing partial resize");
+    assert!(matches!(
+        first_events.as_slice(),
+        [TspLiveInputEvent::HelloConfirmed(_)]
+    ));
+    let second_events = backend
+        .ingest_apc_chunk(resize_tail)
+        .expect("trailing partial resize completes intact");
+    assert_eq!(
+        second_events,
+        vec![TspLiveInputEvent::Resize {
+            cols: 132,
+            dark: None,
+            reduce_motion: None,
+        }]
+    );
+
+    // With credits = 1, commit 3 updates: 1st sends immediately, 2nd & 3rd queue in CreditGate.
+    let sent1 = backend
+        .commit_region(
+            SurfaceRegion::Main,
+            &[TspNode::new("n1", "text").with_text("one")],
+        )
+        .expect("commit 1");
+    assert_eq!(sent1.len(), 1);
+    let sent2 = backend
+        .commit_region(
+            SurfaceRegion::Main,
+            &[TspNode::new("n1", "text").with_text("one two")],
+        )
+        .expect("commit 2 queued");
+    assert_eq!(sent2.len(), 0);
+    let sent3 = backend
+        .commit_region(
+            SurfaceRegion::Main,
+            &[TspNode::new("n1", "text").with_text("one two three")],
+        )
+        .expect("commit 3 queued");
+    assert_eq!(sent3.len(), 0);
+    assert_eq!(backend.credit_gate().pending_len(), 2);
+
+    // Ack seq 1 releases frame 2 into ready_to_send; drain_ready_apc() MUST deliver it!
+    let ack1 = encode_tsp_frame(&TspFrame::new(
+        TspVerb::Input,
+        json!({ "ev": "ack", "s": 1 }),
+    ))
+    .expect("encode ack 1");
+    let _ = backend.ingest_apc_chunk(&ack1).expect("ingest ack 1");
+    let drained2 = backend.drain_ready_apc().expect("drain frame 2");
+    assert_eq!(drained2.len(), 1);
+    assert!(drained2[0].contains(" two"));
+
+    // Explicit Credits grant releases frame 3 into ready_to_send; drain_ready_apc() delivers it!
+    let grant = encode_tsp_frame(&TspFrame::new(TspVerb::Credits, json!({ "grant": 1 })))
+        .expect("encode credits");
+    let _ = backend.ingest_apc_chunk(&grant).expect("ingest credits");
+    let drained3 = backend.drain_ready_apc().expect("drain frame 3");
+    assert_eq!(drained3.len(), 1);
+    assert!(drained3[0].contains(" three"));
+    assert_eq!(backend.credit_gate().pending_len(), 0);
+}
+
+#[test]
+fn chunked_apc_verb_mismatch_approval_id_key_and_invalid_blob_chunks_are_rejected() {
+    let mut backend = TspLiveBackend::new("strict-surface", TspLiveLimits::default());
+
+    // 1. Unknown verb on chunked APC fails immediately.
+    let unknown_chunk = "\x1b_tsp;bogus;c=9;m=1;{\"x\":1}\x1b\\";
+    assert!(matches!(
+        backend.ingest_apc_chunk(unknown_chunk),
+        Err(TspLiveError::Codec(_))
+    ));
+
+    // 2. Verb mismatch across chunks for the same group ID fails closed.
+    let chunk_a = "\x1b_tsp;patch;c=42;m=1;{\"payload\":\x1b\\";
+    let chunk_b = "\x1b_tsp;frame;c=42;{\"ok\":true}}\x1b\\";
+    assert_eq!(
+        backend
+            .ingest_apc_chunk(chunk_a)
+            .expect("first chunk")
+            .len(),
+        0
+    );
+    assert!(matches!(
+        backend.ingest_apc_chunk(chunk_b),
+        Err(TspLiveError::Codec(_))
+    ));
+
+    // 3. R16 rejects any `approval_id` / `*approval*` key even when `act` is `"allow"`.
+    let sneaky_approval = encode_tsp_frame(&TspFrame::new(
+        TspVerb::Input,
+        json!({ "ev": "action", "id": "btn", "act": "allow", "approval_id": "apr-1" }),
+    ))
+    .expect("encode sneaky approval");
+    assert!(matches!(
+        backend.ingest_apc_chunk(&sneaky_approval),
+        Err(TspLiveError::ApprovalInjectionRejected { .. })
+    ));
+
+    // 4. Blob transfer rejects unbounded total_chunks, empty non-final chunks, and missing is_final.
+    let mut blobs = TspBlobTransfer::new(TspLiveLimits::default());
+    let valid_hash = TspBlobTransfer::content_address(b"hello");
+
+    let unbounded_chunks = TspBlobChunk {
+        blob_id: valid_hash.clone(),
+        mime: "application/octet-stream".to_owned(),
+        chunk_index: 0,
+        total_chunks: u32::MAX,
+        total_bytes: 5,
+        payload_base64: String::new(),
+        is_final: false,
+    };
+    assert!(matches!(
+        blobs.receive_chunk(&unbounded_chunks),
+        Err(TspLiveError::DuplicateOrOutOfOrderChunk { .. })
+    ));
+
+    let empty_non_final = TspBlobChunk {
+        blob_id: valid_hash.clone(),
+        mime: "application/octet-stream".to_owned(),
+        chunk_index: 0,
+        total_chunks: 2,
+        total_bytes: 5,
+        payload_base64: String::new(),
+        is_final: false,
+    };
+    assert!(matches!(
+        blobs.receive_chunk(&empty_non_final),
+        Err(TspLiveError::InvalidBlobPayload(_))
+    ));
+
+    let missing_is_final = TspBlobChunk {
+        blob_id: valid_hash,
+        mime: "application/octet-stream".to_owned(),
+        chunk_index: 0,
+        total_chunks: 1,
+        total_bytes: 5,
+        payload_base64: "aGVsbG8=".to_owned(),
+        is_final: false,
+    };
+    assert!(matches!(
+        blobs.receive_chunk(&missing_is_final),
+        Err(TspLiveError::InvalidBlobPayload(_))
+    ));
+}
