@@ -136,6 +136,6 @@ pub(super) fn find_char_backward(text: &str, cursor_byte: usize, target: char) -
         .map(|(byte_off, _)| byte_off)
 }
 
-fn is_word_grapheme(grapheme: &str) -> bool {
+pub(super) fn is_word_grapheme(grapheme: &str) -> bool {
     grapheme.chars().any(|ch| ch.is_alphanumeric() || ch == '_')
 }

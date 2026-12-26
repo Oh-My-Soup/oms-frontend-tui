@@ -1,12 +1,24 @@
 //! Authentic 24×20 Half-Block Pixel Soup Bowl + `oms` Wordmark + Diagonal Intro Sweep + Tips
 //! (`packages/coding-agent/src/ui/welcome/pixel-logo.ts`, `logo.ts`, `styles/welcome/welcome.ts`, `tips.txt`).
 
+mod tips_filter;
+mod update_notice;
+
 use ratatui::{
     style::{Modifier, Style},
     text::{Line, Span},
 };
 use unicode_width::UnicodeWidthStr;
 
+pub use self::{
+    tips_filter::{
+        FeatureAwareTipsFilter, TAGGED_WELCOME_TIPS, TaggedWelcomeTip, WelcomeTipFeature,
+    },
+    update_notice::{
+        DEFAULT_UPDATE_COMMAND, MAX_UPDATE_COMMAND_BYTES, MAX_UPDATE_SUMMARY_BYTES,
+        MAX_UPDATE_VERSION_BYTES, UpdateNoticeBanner,
+    },
+};
 use crate::{
     theme::{OmsTheme, RgbColor},
     tsp::sanitize_terminal_text,
@@ -314,6 +326,27 @@ pub fn render_welcome_card(
     }
 
     out
+}
+
+/// Render the centered Welcome Card while selecting tips strictly through `tips_filter` so
+/// disabled or uncompiled features are never advertised.
+pub fn render_welcome_card_with_filter(
+    theme: &OmsTheme,
+    width: usize,
+    spec: &WelcomeCardSpec<'_>,
+    tips_filter: &FeatureAwareTipsFilter,
+) -> Vec<Line<'static>> {
+    let filtered_tip = spec
+        .custom_tip
+        .or_else(|| tips_filter.select_tip(spec.tip_index));
+    let effective_spec = WelcomeCardSpec {
+        version: spec.version,
+        tip_index: spec.tip_index,
+        custom_tip: filtered_tip,
+        intro_started_at_ms: spec.intro_started_at_ms,
+        now_ms: spec.now_ms,
+    };
+    render_welcome_card(theme, width, &effective_spec)
 }
 
 /// Format rainbow bold `NEW!` spans at hue phase `phase` (`newTag` in `welcome.ts`).

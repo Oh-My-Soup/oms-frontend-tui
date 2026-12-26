@@ -4,6 +4,7 @@
 use super::{SelectionStep, filter::FilterInput};
 use crate::{
     app::TranscriptEntry,
+    render::parse_markdown_link,
     tsp::{is_unicode_bidi_control, sanitize_single_line},
 };
 
@@ -136,43 +137,71 @@ impl LinkBrowserOverlay {
 /// links from `text`, rejecting control chars and unsafe schemes (`javascript:`, `data:`, etc.).
 pub(crate) fn extract_safe_links(text: &str) -> Vec<(String, String)> {
     let mut results = Vec::new();
+    let mut covered_ranges: Vec<(usize, usize)> = Vec::new();
     let mut scan = 0usize;
 
-    // 1. Markdown `[label](url)` links
+    // 1. Markdown `[label](url)` links (reuses `parse_markdown_link` for balanced parens and
+    //    rejecting `[` / `]` inside labels per `CS-85`).
     while let Some(rel_open) = text.get(scan..).and_then(|rest| rest.find('[')) {
         let open_bracket = scan.saturating_add(rel_open);
-        let after_open = open_bracket.saturating_add(1);
-        let Some(rel_mid) = text.get(after_open..).and_then(|rest| rest.find("](")) else {
-            break;
-        };
-        let close_bracket = after_open.saturating_add(rel_mid);
-        let url_start = close_bracket.saturating_add(2);
-        let Some(rel_close) = text.get(url_start..).and_then(|rest| rest.find(')')) else {
-            break;
-        };
-        let url_end = url_start.saturating_add(rel_close);
-        let label = text.get(after_open..close_bracket).unwrap_or("");
-        let url = text.get(url_start..url_end).unwrap_or("").trim();
-        if is_safe_link_url(url) {
-            results.push((label.to_owned(), url.to_owned()));
+        if let Some(rest) = text.get(open_bracket..) {
+            if let Some((label, raw_url, consumed)) = parse_markdown_link(rest) {
+                let end = open_bracket.saturating_add(consumed);
+                covered_ranges.push((open_bracket, end));
+                let url = raw_url.trim();
+                if is_safe_link_url(url) {
+                    results.push((label.to_owned(), url.to_owned()));
+                }
+                scan = end;
+                continue;
+            }
         }
-        scan = url_end.saturating_add(1);
+        scan = open_bracket.saturating_add(1);
     }
 
-    // 2. Bare URLs not already captured via Markdown syntax
-    for token in text.split_whitespace() {
-        let stripped = token.trim_matches(|ch: char| {
-            matches!(
-                ch,
-                '(' | ')' | '[' | ']' | '<' | '>' | ',' | '.' | ';' | '"' | '\''
-            )
-        });
+    // 2. Bare URLs outside captured Markdown link spans (preserving balanced trailing `)` such as
+    //    Wikipedia URLs).
+    let mut offset = 0usize;
+    for raw_token in text.split_whitespace() {
+        let Some(rel) = text.get(offset..).and_then(|rest| rest.find(raw_token)) else {
+            break;
+        };
+        let tok_start = offset.saturating_add(rel);
+        let tok_end = tok_start.saturating_add(raw_token.len());
+        offset = tok_end;
+        if covered_ranges
+            .iter()
+            .any(|&(start, end)| tok_start < end && tok_end > start)
+        {
+            continue;
+        }
+        let stripped = trim_bare_url_token(raw_token);
         if is_safe_link_url(stripped) && !results.iter().any(|(_, existing)| existing == stripped) {
             results.push((String::new(), stripped.to_owned()));
         }
     }
 
     results
+}
+
+/// Strip surrounding wrapper punctuation from a bare URL token while keeping balanced parentheses
+/// that belong to the URL itself (e.g. `https://en.wikipedia.org/wiki/Rust_(programming_language)`).
+fn trim_bare_url_token(token: &str) -> &str {
+    let mut out = token.trim_start_matches(['(', '[', '<', '"', '\'', ',', ';']);
+    loop {
+        let trimmed = out.trim_end_matches([']', '>', ',', '.', ';', '"', '\'']);
+        out = trimmed;
+        if let Some(without_paren) = out.strip_suffix(')') {
+            let opens = out.chars().filter(|&ch| ch == '(').count();
+            let closes = out.chars().filter(|&ch| ch == ')').count();
+            if closes > opens {
+                out = without_paren;
+                continue;
+            }
+        }
+        break;
+    }
+    out
 }
 
 fn is_safe_link_url(url: &str) -> bool {

@@ -9,6 +9,9 @@
 
 use std::collections::VecDeque;
 
+#[cfg(feature = "tui-tsp-live")]
+pub mod live;
+
 pub use oms_sdk::sanitize_terminal_text;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};

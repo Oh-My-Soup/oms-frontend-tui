@@ -21,15 +21,13 @@ pub const MAX_KEYBINDING_ENTRIES: usize = 256;
 /// Maximum chords bound to any single action (`CS-37`).
 const MAX_CHORDS_PER_ACTION: usize = 8;
 
-/// Errors returned while loading or parsing a user `keybindings.yml` file.
+/// Errors returned while parsing a user `keybindings.yml` document.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum KeybindingLoadError {
     #[error("keybindings file exceeds {MAX_KEYBINDINGS_FILE_BYTES} byte safety limit")]
     FileTooLarge,
     #[error("keybindings file contains more than {MAX_KEYBINDING_ENTRIES} entries")]
     TooManyEntries,
-    #[error("keybindings I/O error: {0}")]
-    Io(String),
     #[error("keybindings syntax error at line {line}: {detail}")]
     Syntax { line: usize, detail: String },
     #[error("invalid chord for action `{action}`: {source}")]

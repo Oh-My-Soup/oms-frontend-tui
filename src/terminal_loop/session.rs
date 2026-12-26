@@ -1,17 +1,14 @@
 //! The interactive session: input events, action dispatch, and the frame loop.
 
 use std::{
-    io::{self, Stdout},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    io,
+    sync::{Arc, atomic::AtomicBool},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use oms_contracts::{HostUiRequest, RunId};
-use ratatui::{Frame, Terminal, backend::CrosstermBackend};
+use ratatui::{Frame, Terminal};
 use thiserror::Error;
 use tokio::{
     sync::{mpsc, mpsc::error::TrySendError, watch},
@@ -20,37 +17,28 @@ use tokio::{
 
 use super::{
     answer_guard::{AnswerGuard, Question, SETTLE_TIME},
-    clipboard,
-    external_editor::{
-        EditorSignalShield, ExternalEditorActiveGuard, ExternalEditorTracker,
-        run_external_editor_with_shield,
-    },
-    guard::{TerminalGuard, create_terminal_for_viewport, env_lacks_true_color},
+    external_editor::ExternalEditorTracker,
     host_ui_keys::{HostUiKey, HostUiKeyKind, host_ui_key},
-    input_pump::pump_terminal_input,
     keys::{KeyDispatchOutcome, dispatch_terminal_key_inner},
     messages::{InteractiveRuntimeUpdate, TerminalInputEvent, WorkerRequest},
     overlay_keys::{PanelEffect, effect_on_overlay, paste_into_overlay},
 };
 use crate::{
-    actions::{TuiAction, resolve_external_editor},
+    actions::TuiAction,
     app::{NoticeLevel, TuiAppState, UiChromeConfig},
     approval::{ApprovalChannelError, TrustedApprovalDriver, UntrustedFrontendUiHandle},
-    composer::{ComposerEditor, PendingSecretPaste, scan_pasted_secrets},
+    composer::{ComposerEditor, PendingSecretPaste, VimComposerState, scan_pasted_secrets},
     keybindings::KeyActionId,
     overlay::{HostUiDialogState, Overlay, SettingChange},
-    render::{
-        RenderedHyperlink, reduce_to_256_colors, render_oh_my_soup_frame_with_metrics,
-        write_osc8_hyperlinks,
-    },
+    render::{RenderedHyperlink, reduce_to_256_colors, render_oh_my_soup_frame_with_metrics},
     settings::SettingKey,
     steering::SteeringQueue,
     terminal_caps::ViewportMode,
-    theme::{OmsTheme, ThinkingEffort},
+    theme::{OmsTheme, SymbolPreset, ThinkingEffort},
     tsp::sanitize_terminal_text,
 };
 
-/// Errors emitted by [`InteractiveTuiSession`] and [`TerminalGuard`].
+/// Errors emitted by [`InteractiveTuiSession`] and [`super::guard::TerminalGuard`].
 #[derive(Debug, Error)]
 pub enum InteractiveSessionError {
     #[error("terminal I/O error: {0}")]
@@ -92,23 +80,27 @@ pub struct InteractiveTuiSession {
     pub(super) terminal_clipboard: Option<fn(&str) -> io::Result<()>>,
     /// Emits OSC 8 hyperlinks directly to the terminal after ratatui paints a frame.
     pub(super) terminal_hyperlinks: Option<TerminalHyperlinkWriter>,
-    frame_interval: Duration,
+    pub(super) frame_interval: Duration,
     /// Whether the terminal knows only 256 colors.
-    reduced_colors: bool,
+    pub(super) reduced_colors: bool,
     /// Whether the next frame must clear the terminal buffer (`Alt+L` or external editor resume).
-    needs_full_redraw: bool,
+    pub(super) needs_full_redraw: bool,
     /// Whether this session owns `TerminalGuard` / stdin pumping and handles `Ctrl+G` suspend/resume.
-    owns_terminal_lifecycle: bool,
+    pub(super) owns_terminal_lifecycle: bool,
     /// Draft captured when `Ctrl+G` requests suspending the terminal to invoke `$EDITOR`.
     pending_external_editor: Option<String>,
     /// Shared flag & grace-window tracker active while an external `$EDITOR` runs (`Ctrl+G`).
-    external_editor_tracker: ExternalEditorTracker,
+    pub(super) external_editor_tracker: ExternalEditorTracker,
     pub(super) answer_guard: AnswerGuard,
 }
 
 /// What a key can change before it turns out that its request cannot be delivered.
 struct BeforeKey {
     composer: ComposerEditor,
+    vim: VimComposerState,
+    vim_mode: bool,
+    theme_name: String,
+    symbol_preset: SymbolPreset,
     steering_queue: SteeringQueue,
     transcript_len: usize,
     scroll_offset: usize,
@@ -126,7 +118,7 @@ struct PendingHostUiSnapshot {
 }
 
 /// Reason [`InteractiveTuiSession::run_frames`] exited the active draw loop.
-enum FrameLoopExit {
+pub(super) enum FrameLoopExit {
     Quit,
     OpenExternalEditor(String),
 }
@@ -378,9 +370,17 @@ impl InteractiveTuiSession {
             || self
                 .state
                 .keybindings
-                .matches(KeyActionId::AppMessageDequeue, key);
+                .matches(KeyActionId::AppMessageDequeue, key)
+            || self
+                .state
+                .keybindings
+                .matches(KeyActionId::AppVimToggle, key);
         let before = may_submit.then(|| BeforeKey {
             composer: self.state.composer.clone(),
+            vim: self.state.vim.clone(),
+            vim_mode: self.state.chrome.vim_mode,
+            theme_name: self.state.chrome.theme_name.clone(),
+            symbol_preset: self.state.chrome.symbol_preset,
             steering_queue: self.state.steering_queue.clone(),
             transcript_len: self.state.transcript.len(),
             scroll_offset: self.state.scroll_offset,
@@ -616,6 +616,10 @@ impl InteractiveTuiSession {
     fn undo_key(&mut self, before: Option<BeforeKey>) {
         if let Some(before) = before {
             self.state.composer = before.composer;
+            self.state.vim = before.vim;
+            self.state.chrome.vim_mode = before.vim_mode;
+            self.state.chrome.theme_name = before.theme_name;
+            self.state.chrome.symbol_preset = before.symbol_preset;
             self.state.steering_queue = before.steering_queue;
             self.state.truncate_transcript(before.transcript_len);
             self.state.scroll_offset = before.scroll_offset;
@@ -651,132 +655,6 @@ impl InteractiveTuiSession {
                 key.label()
             ),
         );
-    }
-
-    /// Enable or disable direct OSC 8 hyperlink writes according to probed terminal capabilities.
-    pub fn configure_terminal_hyperlinks(
-        &mut self,
-        caps: &crate::terminal_caps::TerminalCapabilities,
-    ) {
-        self.terminal_hyperlinks = caps
-            .osc8_hyperlinks
-            .then_some(write_osc8_hyperlinks_to_stdout);
-    }
-
-    /// Whether direct OSC 8 hyperlink emission is currently enabled on this session.
-    pub const fn terminal_hyperlinks_enabled(&self) -> bool {
-        self.terminal_hyperlinks.is_some()
-    }
-
-    /// Run the interactive terminal session on the host TTY until `/quit` or `Ctrl+C`,
-    /// restoring raw mode and alternate screen automatically via [`TerminalGuard`], and suspending
-    /// terminal ownership cleanly during `Ctrl+G` external `$EDITOR` invocations.
-    pub async fn run_terminal(&mut self) -> Result<(), InteractiveSessionError> {
-        self.run_terminal_from(TerminalGuard::enter_with_mode).await
-    }
-
-    /// [`Self::run_terminal`] on the terminal that `enter` takes over, at the start and after each
-    /// external editor.
-    pub(super) async fn run_terminal_from(
-        &mut self,
-        enter: fn(ViewportMode) -> io::Result<TerminalGuard>,
-    ) -> Result<(), InteractiveSessionError> {
-        let caps = crate::terminal_caps::TerminalCapabilities::probe_from_env();
-        self.reduced_colors = env_lacks_true_color();
-        self.terminal_clipboard = Some(clipboard::write_to_terminal);
-        self.configure_terminal_hyperlinks(&caps);
-        let prev_lifecycle = std::mem::replace(&mut self.owns_terminal_lifecycle, true);
-        let result = self.alternate_with_editor(enter).await;
-        self.external_editor_tracker.clear_now();
-        self.owns_terminal_lifecycle = prev_lifecycle;
-        result
-    }
-
-    /// Hold the terminal until the session ends, except while an external editor runs. It can return
-    /// early with an error, so the caller resets what it has set for this time.
-    async fn alternate_with_editor(
-        &mut self,
-        enter: fn(ViewportMode) -> io::Result<TerminalGuard>,
-    ) -> Result<(), InteractiveSessionError> {
-        let mut editor_guard: Option<ExternalEditorActiveGuard> = None;
-        let mut signal_shield: Option<EditorSignalShield> = None;
-
-        loop {
-            let viewport_mode = self.state.chrome.viewport_mode;
-            let mut guard = enter(viewport_mode)?;
-            // Raw mode is restored: drop the editor guard to start the post-exit grace window
-            // and release the signal shield.
-            drop(editor_guard.take());
-            let _ = signal_shield.take();
-            let backend = CrosstermBackend::new(io::stdout());
-            let terminal_rows = crossterm::terminal::size().map_or(24, |(_, rows)| rows);
-            let mut terminal: Terminal<CrosstermBackend<Stdout>> =
-                create_terminal_for_viewport(backend, viewport_mode, terminal_rows)?;
-
-            let next_step = loop {
-                match self.event_loop(&mut terminal).await {
-                    Ok(FrameLoopExit::Quit) => break Ok(None),
-                    Ok(FrameLoopExit::OpenExternalEditor(draft)) => {
-                        // Arm Unix SIGINT/SIGQUIT shielding BEFORE leaving raw mode. If arming
-                        // fails, stay in raw mode, warn the operator, and do not launch the editor.
-                        match EditorSignalShield::arm() {
-                            Ok(shield) => break Ok(Some((draft, shield))),
-                            Err(err) => {
-                                self.state.push_notice(
-                                    NoticeLevel::Warning,
-                                    "EDITOR",
-                                    format!(
-                                        "External editor aborted: failed to install signal shield: {err}"
-                                    ),
-                                );
-                                self.needs_full_redraw = true;
-                            }
-                        }
-                    }
-                    Err(err) => break Err(err),
-                }
-            };
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "best-effort; guard.restore() shows the cursor again and reports its result"
-            )]
-            let _ = terminal.show_cursor();
-
-            match next_step {
-                Ok(None) => {
-                    guard.restore()?;
-                    break Ok(());
-                }
-                Ok(Some((draft, mut shield))) => {
-                    editor_guard = Some(self.external_editor_tracker.enter());
-                    guard.restore()?;
-                    let editor_cmd = resolve_external_editor();
-                    let edit_res =
-                        run_external_editor_with_shield(editor_cmd, draft, &mut shield).await;
-                    signal_shield = Some(shield);
-                    match edit_res {
-                        Ok(edited) => self.state.composer.apply_external_edit(edited),
-                        Err(err) => {
-                            self.state.push_notice(
-                                NoticeLevel::Warning,
-                                "EDITOR",
-                                format!("External editor failed: {err}"),
-                            );
-                        }
-                    }
-                    self.state.invalidate_render_cache();
-                    self.needs_full_redraw = true;
-                }
-                Err(err) => {
-                    #[expect(
-                        clippy::let_underscore_must_use,
-                        reason = "return the primary loop error after attempting terminal restore"
-                    )]
-                    let _ = guard.restore();
-                    break Err(err);
-                }
-            }
-        }
     }
 
     /// Drive the frame loop like [`Self::run_with_input_channel`], with keys as the only input.
@@ -828,6 +706,10 @@ impl InteractiveTuiSession {
             {
                 Ok(FrameLoopExit::Quit) => break Ok(()),
                 Ok(FrameLoopExit::OpenExternalEditor(draft)) => {
+                    if self.state.chrome.viewport_mode == ViewportMode::Inline {
+                        // Best-effort inline viewport clear before launching external editor.
+                        drop(terminal.clear());
+                    }
                     let _editor_guard = self.external_editor_tracker.enter();
                     match suspend_and_edit(draft) {
                         Ok(edited) => {
@@ -855,7 +737,7 @@ impl InteractiveTuiSession {
 
     /// Selects between `tokio::time::interval(self.frame_interval)` and incoming events, draining
     /// all queued events per frame without ever blocking the Tokio worker thread.
-    async fn run_frames<B: ratatui::backend::Backend, E>(
+    pub(super) async fn run_frames<B: ratatui::backend::Backend, E>(
         &mut self,
         terminal: &mut Terminal<B>,
         input_rx: &mut mpsc::Receiver<io::Result<E>>,
@@ -916,52 +798,6 @@ impl InteractiveTuiSession {
         }
         metrics
     }
-
-    async fn event_loop(
-        &mut self,
-        terminal: &mut Terminal<CrosstermBackend<Stdout>>,
-    ) -> Result<FrameLoopExit, InteractiveSessionError> {
-        struct PumpStopGuard(Arc<AtomicBool>);
-        impl Drop for PumpStopGuard {
-            fn drop(&mut self) {
-                self.0.store(true, Ordering::Relaxed);
-            }
-        }
-
-        let stop_flag = Arc::new(AtomicBool::new(false));
-        let _stop_guard = PumpStopGuard(Arc::clone(&stop_flag));
-        let (input_tx, mut input_rx) = mpsc::channel::<io::Result<TerminalInputEvent>>(256);
-
-        let pump_stop = Arc::clone(&stop_flag);
-        let poll_timeout = self.frame_interval.min(Duration::from_millis(25));
-        let pump_handle = tokio::task::spawn_blocking(move || {
-            pump_terminal_input(&pump_stop, poll_timeout, &input_tx);
-        });
-
-        let loop_res = self
-            .run_frames(terminal, &mut input_rx, std::convert::identity)
-            .await;
-
-        stop_flag.store(true, Ordering::Relaxed);
-        drop(input_rx);
-        // If the thread broke down, the loop only saw that no more input comes, as after a quit.
-        let pumped = pump_handle
-            .await
-            .map_err(|error| io::Error::other(format!("reading the terminal failed: {error}")));
-        let exit = loop_res?;
-        pumped?;
-        Ok(exit)
-    }
-}
-
-fn write_osc8_hyperlinks_to_stdout(
-    links: &[RenderedHyperlink],
-    theme: &OmsTheme,
-    reduced_colors: bool,
-    restore_cursor: Option<(u16, u16)>,
-) -> io::Result<()> {
-    let mut stdout = io::stdout().lock();
-    write_osc8_hyperlinks(&mut stdout, links, theme, reduced_colors, restore_cursor)
 }
 
 #[expect(

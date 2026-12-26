@@ -13,6 +13,7 @@ use super::{
 };
 use crate::{
     app::TuiAppState,
+    keybindings::KeyActionId,
     overlay::{
         BranchGraphOverlay, BtwPanelOverlay, BtwStatus, ContextOverlay, ContextOverlayTab,
         CopyExtractorOverlay, HotkeysOverlay, LinkBrowserOverlay, SetupWizardScene,
@@ -27,9 +28,14 @@ use crate::{
 pub(super) fn render_hotkeys_overlay<'state>(
     theme: &OmsTheme,
     hotkeys: &'state HotkeysOverlay,
+    width: usize,
 ) -> PanelContent<'state> {
     let visible = hotkeys.visible();
     let selected = hotkeys.selected_index();
+    let cols = inner_cols(width);
+    // On narrow terminals (e.g. 80 columns), omit redundant action IDs and right-side scope tags
+    // so full descriptions remain readable instead of truncating after ~11 characters.
+    let show_action_ids = cols >= 96;
     let mut body = Vec::with_capacity(visible.len().max(1));
 
     for (idx, row) in visible.iter().enumerate() {
@@ -39,29 +45,45 @@ pub(super) fn render_hotkeys_overlay<'state>(
         } else {
             "  ".to_owned()
         };
-        let mut left = vec![
-            Span::styled(marker, style(theme, theme.accent)),
-            Span::styled(
-                format!("{:<26} ", row.action.as_str()),
+        let key_style = style(
+            theme,
+            if row.has_conflict {
+                theme.error
+            } else if row.is_overridden {
+                theme.success
+            } else {
+                theme.border_accent
+            },
+        );
+        let mut left = Vec::with_capacity(6);
+        left.push(Span::styled(marker, style(theme, theme.accent)));
+        if show_action_ids {
+            let action_label = row.action.map_or("(built-in)", KeyActionId::as_str);
+            left.push(Span::styled(
+                format!("{action_label:<26} "),
                 Style::default()
                     .fg(row_color(theme, is_sel))
                     .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                format!("{:<18} ", sanitize_single_line(&row.keys_label)),
-                style(
-                    theme,
-                    if row.has_conflict {
-                        theme.error
-                    } else if row.is_overridden {
-                        theme.success
-                    } else {
-                        theme.border_accent
-                    },
-                ),
-            ),
-            Span::styled(row.description, style(theme, theme.muted)),
-        ];
+            ));
+        }
+        let clean_keys = sanitize_single_line(&row.keys_label);
+        let key_col_width = if show_action_ids { 18 } else { 20 };
+        left.push(Span::styled(
+            format!("{clean_keys:<key_col_width$} "),
+            if show_action_ids {
+                key_style
+            } else {
+                key_style.add_modifier(Modifier::BOLD)
+            },
+        ));
+        left.push(Span::styled(
+            row.description,
+            Style::default().fg(if show_action_ids {
+                theme.muted.to_ratatui()
+            } else {
+                row_color(theme, is_sel)
+            }),
+        ));
         if row.is_overridden {
             left.push(Span::styled(" [custom]", style(theme, theme.success)));
         }
@@ -70,7 +92,7 @@ pub(super) fn render_hotkeys_overlay<'state>(
         }
         body.push(Row {
             left,
-            right: Some(Span::styled(row.scope.label(), style(theme, theme.dim))),
+            right: show_action_ids.then(|| Span::styled(row.scope_label, style(theme, theme.dim))),
             is_selected: is_sel,
         });
     }
@@ -475,7 +497,7 @@ pub(super) fn render_link_browser_overlay<'state>(
         selected: selected..selected + 1,
         entry_rows: 1,
         details: Vec::new(),
-        hints: "↑/↓ choose · enter open link · type tag/filter · esc close",
+        hints: "↑/↓ choose · enter show address · type tag/filter · esc close",
     }
 }
 
