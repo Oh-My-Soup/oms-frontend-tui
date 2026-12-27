@@ -593,6 +593,7 @@ mod tests {
     #[test]
     fn a_command_is_found_by_its_other_names() {
         for (alias, command) in [
+            ("/models", "/model"),
             ("/fresh", "/new"),
             ("/stats", "/usage"),
             ("/permissions", "/security"),

@@ -94,7 +94,7 @@ impl TuiAppState {
             },
             "/model" => {
                 if arg.is_empty() {
-                    self.chrome.thinking_effort = self.chrome.thinking_effort.cycle_next();
+                    self.open_model_picker(true);
                 } else if let Some(effort) = ThinkingEffort::parse(arg) {
                     self.chrome.thinking_effort = effort;
                 } else {

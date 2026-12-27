@@ -681,6 +681,10 @@ fn delegate_command(state: &mut TuiAppState, command: &str) -> KeyDispatchOutcom
         );
         return KeyDispatchOutcome::None;
     }
+    if command_name == Some("/model") && !has_argument {
+        state.open_model_picker(true);
+        return KeyDispatchOutcome::Action(TuiAction::OpenModelPicker { persistent: true });
+    }
     if command_name == Some("/resume") && !has_argument {
         state.open_session_picker(false);
     }
