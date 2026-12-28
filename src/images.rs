@@ -478,7 +478,26 @@ impl InlineImageEncoder {
                     height_px,
                 },
             ) => {
-                let seq = self.encode_sixel_rgba(bytes, width_px, height_px, request.background)?;
+                self.limits
+                    .validate_rgba(width_px, height_px, bytes.len())?;
+                let seq = if width_px == fitted_box.width_px && height_px == fitted_box.height_px {
+                    self.encode_sixel_rgba(bytes, width_px, height_px, request.background)?
+                } else {
+                    let resampled = sixel::resample_rgba(
+                        bytes,
+                        width_px,
+                        height_px,
+                        fitted_box.width_px,
+                        fitted_box.height_px,
+                        &self.limits,
+                    )?;
+                    self.encode_sixel_rgba(
+                        &resampled,
+                        fitted_box.width_px,
+                        fitted_box.height_px,
+                        request.background,
+                    )?
+                };
                 (seq, 1)
             }
             (InlineImageProtocol::ITerm2, InlineImageSource::Rgba { .. })

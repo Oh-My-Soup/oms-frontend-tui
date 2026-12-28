@@ -4,7 +4,7 @@
 
 #![cfg(feature = "tui-tsp-live")]
 
-use std::time::Duration;
+use std::{fmt::Write as _, time::Duration};
 
 use oms_contracts::{
     ApprovalDecision, ApprovalRequest, ApprovalSeverity, ArtifactDigest, AuthorizationBinding,
@@ -12,10 +12,10 @@ use oms_contracts::{
     SpeculationClass,
 };
 use oms_frontend_tui::{
-    ApprovalChannelError, ApprovalChoice, HelloHandshakeState, SurfaceRegion,
+    ApprovalChannelError, ApprovalChoice, HelloHandshakeState, MAX_CHUNKS_PER_BLOB, SurfaceRegion,
     TrustedTuiApprovalChannel, TspBlobChunk, TspBlobTransfer, TspFrame, TspHelloHandshake,
     TspLiveBackend, TspLiveError, TspLiveInputEvent, TspLiveLimits, TspNode, TspPatchOp,
-    TspPatchReconciler, TspVerb, encode_tsp_frame,
+    TspPatchReconciler, TspVerb, decode_tsp_frame_with_limit, encode_tsp_frame,
 };
 use oms_sdk::TrustedApprovalChannel as _;
 use serde_json::json;
@@ -670,4 +670,451 @@ fn chunked_apc_verb_mismatch_approval_id_key_and_invalid_blob_chunks_are_rejecte
         blobs.receive_chunk(&missing_is_final),
         Err(TspLiveError::InvalidBlobPayload(_))
     ));
+}
+
+#[test]
+fn ordered_updates_and_large_blob_deliver_without_eviction_and_reject_queue_overflow_atomically() {
+    // 1. 80 sequential dependent incremental updates with credits=1 never evict early frames.
+    let mut server = TspLiveBackend::new("ordered-updates", TspLiveLimits::default());
+    let hello = encode_tsp_frame(&TspFrame::new(
+        TspVerb::Hello,
+        json!({ "r": "hello", "v": 1, "term": "tern", "apc": 65_536, "credits": 1 }),
+    ))
+    .expect("encode hello");
+    let _ = server.ingest_apc_chunk(&hello).expect("apply hello");
+
+    let mut expected_text = String::from("v0");
+    let emitted_apc = server
+        .commit_region(
+            SurfaceRegion::Main,
+            &[TspNode::new("log", "text").with_text(expected_text.clone())],
+        )
+        .expect("initial commit");
+    assert_eq!(emitted_apc.len(), 1);
+
+    for step in 1..80_u32 {
+        write!(expected_text, ";{step}").expect("format step");
+        let queued = server
+            .commit_region(
+                SurfaceRegion::Main,
+                &[TspNode::new("log", "text").with_text(expected_text.clone())],
+            )
+            .expect("ordered update queues without eviction");
+        assert_eq!(queued.len(), 0);
+    }
+    assert_eq!(server.credit_gate().pending_len(), 79);
+    assert_eq!(server.credit_gate().dropped_frames(), 0);
+
+    // Drain every frame in sequence via acks and replay ops onto a reconstructed peer text node.
+    let mut reconstructed = String::new();
+    let mut expected_seq = 1_u64;
+    let mut batch = emitted_apc;
+    while !batch.is_empty() {
+        for raw_apc in &batch {
+            let frame = decode_tsp_frame_with_limit(raw_apc, 65_536).expect("decode emitted patch");
+            assert_eq!(frame.seq, Some(expected_seq));
+            let ops: Vec<TspPatchOp> =
+                serde_json::from_value(frame.body["ops"].clone()).expect("deserialize patch ops");
+            for op in ops {
+                match op {
+                    TspPatchOp::Add { node, .. } => {
+                        reconstructed = node.text.unwrap_or_default();
+                    }
+                    TspPatchOp::TextAppend { suffix, .. } => {
+                        reconstructed.push_str(&suffix);
+                    }
+                    TspPatchOp::TextReplace { text, .. } => {
+                        reconstructed = text.unwrap_or_default();
+                    }
+                    _ => {}
+                }
+            }
+            let ack = encode_tsp_frame(&TspFrame::new(
+                TspVerb::Input,
+                json!({ "ev": "ack", "s": expected_seq }),
+            ))
+            .expect("encode ack");
+            let _ = server.ingest_apc_chunk(&ack).expect("ingest ack");
+            expected_seq = expected_seq.saturating_add(1);
+        }
+        batch = server.drain_ready_apc().expect("drain next frame");
+    }
+    assert_eq!(expected_seq, 81);
+    assert_eq!(reconstructed, expected_text);
+    assert_eq!(server.credit_gate().pending_len(), 0);
+    assert_eq!(server.credit_gate().dropped_frames(), 0);
+
+    // 2. Valid ~1.6 MiB blob (>64 chunks) transfers completely with zero evicted chunks.
+    let mut blob_server = TspLiveBackend::new("large-blob", TspLiveLimits::default());
+    let mut blob_peer = TspLiveBackend::new("large-blob", TspLiveLimits::default());
+    let blob_payload: Vec<u8> = (0..1_650_000_usize)
+        .map(|idx| u8::try_from((idx * 31 + 7) % 251).expect("fits u8"))
+        .collect();
+    let blob_id = blob_server
+        .blobs_mut()
+        .register_blob("application/octet-stream", blob_payload.clone())
+        .expect("register ~1.6 MiB blob");
+    let blob_node = TspNode::new("img-large", "image").with_prop("blob", json!(blob_id));
+    let mut wire_batch = blob_server
+        .commit_region(SurfaceRegion::Main, &[blob_node])
+        .expect("commit ~1.6 MiB blob succeeds without eviction");
+    // 1,650,000 / 24,576 = 68 blob chunks + 1 patch = 69 total frames (2 immediate + 67 pending).
+    assert_eq!(wire_batch.len(), 2);
+    assert_eq!(blob_server.credit_gate().pending_len(), 67);
+    assert_eq!(blob_server.credit_gate().dropped_frames(), 0);
+
+    let mut blob_received_event = None;
+    let mut delivered_frames = 0_u64;
+    let mut patch_seen_after_blob = false;
+    while !wire_batch.is_empty() {
+        for raw_apc in &wire_batch {
+            let decoded = decode_tsp_frame_with_limit(raw_apc, 65_536).expect("decode wire frame");
+            delivered_frames = delivered_frames.saturating_add(1);
+            assert_eq!(decoded.seq, Some(delivered_frames));
+            if decoded.verb == TspVerb::Patch {
+                assert!(
+                    blob_received_event.is_some(),
+                    "patch referencing blob must arrive only after all blob chunks complete"
+                );
+                patch_seen_after_blob = true;
+            }
+            let events = blob_peer
+                .ingest_apc_chunk(raw_apc)
+                .expect("peer ingests ordered frame");
+            for event in events {
+                if matches!(event, TspLiveInputEvent::BlobReceived { .. }) {
+                    blob_received_event = Some(event);
+                }
+            }
+            let ack = encode_tsp_frame(&TspFrame::new(
+                TspVerb::Input,
+                json!({ "ev": "ack", "s": delivered_frames }),
+            ))
+            .expect("encode ack");
+            let _ = blob_server.ingest_apc_chunk(&ack).expect("server ack");
+        }
+        wire_batch = blob_server.drain_ready_apc().expect("drain blob frames");
+    }
+    assert_eq!(delivered_frames, 69);
+    assert!(patch_seen_after_blob);
+    assert_eq!(
+        blob_received_event,
+        Some(TspLiveInputEvent::BlobReceived {
+            blob_id: blob_id.clone(),
+            byte_len: 1_650_000,
+        })
+    );
+    assert_eq!(
+        blob_peer
+            .blobs()
+            .get_blob(&blob_id)
+            .expect("peer stored verified blob")
+            .bytes,
+        blob_payload
+    );
+    assert_eq!(blob_server.credit_gate().dropped_frames(), 0);
+
+    // 3. Queue overflow fails closed atomically with OutboundQueueFull (zero eviction, clean retry).
+    let mut bounded =
+        TspLiveBackend::new("bounded-queue", TspLiveLimits::default()).with_max_pending_frames(3);
+    let _ = bounded.ingest_apc_chunk(&hello).expect("credits=1 hello");
+
+    let first = bounded
+        .commit_region(
+            SurfaceRegion::Main,
+            &[TspNode::new("n", "text").with_text("1")],
+        )
+        .expect("frame 1 immediate");
+    assert_eq!(first.len(), 1);
+    for label in ["12", "123", "1234"] {
+        let res = bounded
+            .commit_region(
+                SurfaceRegion::Main,
+                &[TspNode::new("n", "text").with_text(label)],
+            )
+            .expect("frames 2..=4 queue");
+        assert_eq!(res.len(), 0);
+    }
+    assert_eq!(bounded.credit_gate().pending_len(), 3);
+    assert_eq!(bounded.credit_gate().dropped_frames(), 0);
+
+    let extra_blob = bounded
+        .blobs_mut()
+        .register_blob("text/plain", b"overflow-blob".to_vec())
+        .expect("register small blob");
+    let commit_5 = vec![
+        TspNode::new("n", "text")
+            .with_text("12345")
+            .with_prop("blob", json!(extra_blob)),
+    ];
+    let overflow_err = bounded
+        .commit_region(SurfaceRegion::Main, &commit_5)
+        .expect_err("overflow commit must fail closed");
+    assert_eq!(
+        overflow_err,
+        TspLiveError::OutboundQueueFull {
+            queued: 3,
+            incoming: 2,
+            limit: 3,
+        }
+    );
+    assert_eq!(bounded.credit_gate().pending_len(), 3);
+    assert_eq!(bounded.credit_gate().dropped_frames(), 0);
+    assert_eq!(
+        bounded.reconciler().snapshot(SurfaceRegion::Main)[0]
+            .text
+            .as_deref(),
+        Some("1234")
+    );
+
+    // Freeing only 1 slot still rejects the 2-frame commit atomically without partial queueing.
+    let ack1 = encode_tsp_frame(&TspFrame::new(
+        TspVerb::Input,
+        json!({ "ev": "ack", "s": 1 }),
+    ))
+    .expect("ack 1");
+    let _ = bounded.ingest_apc_chunk(&ack1).expect("ingest ack 1");
+    let drained_2 = bounded.drain_ready_apc().expect("drain frame 2");
+    assert_eq!(drained_2.len(), 1);
+    assert!(drained_2[0].contains("\"suffix\":\"2\""));
+    assert_eq!(bounded.credit_gate().pending_len(), 2);
+
+    assert_eq!(
+        bounded.commit_region(SurfaceRegion::Main, &commit_5),
+        Err(TspLiveError::OutboundQueueFull {
+            queued: 2,
+            incoming: 2,
+            limit: 3,
+        })
+    );
+    assert_eq!(bounded.credit_gate().pending_len(), 2);
+    assert_eq!(
+        bounded.reconciler().snapshot(SurfaceRegion::Main)[0]
+            .text
+            .as_deref(),
+        Some("1234")
+    );
+
+    // Freeing a second slot makes room for both blob chunk + patch; retry emits both cleanly.
+    let ack2 = encode_tsp_frame(&TspFrame::new(
+        TspVerb::Input,
+        json!({ "ev": "ack", "s": 2 }),
+    ))
+    .expect("ack 2");
+    let _ = bounded.ingest_apc_chunk(&ack2).expect("ingest ack 2");
+    let drained_3 = bounded.drain_ready_apc().expect("drain frame 3");
+    assert_eq!(drained_3.len(), 1);
+    assert!(drained_3[0].contains("\"suffix\":\"3\""));
+    assert_eq!(bounded.credit_gate().pending_len(), 1);
+
+    let queued_5 = bounded
+        .commit_region(SurfaceRegion::Main, &commit_5)
+        .expect("retry succeeds once 2 slots are free");
+    assert_eq!(queued_5.len(), 0);
+    assert_eq!(bounded.credit_gate().pending_len(), 3);
+    assert_eq!(bounded.credit_gate().dropped_frames(), 0);
+
+    let mut remaining_frames = Vec::new();
+    for seq in 3..=6_u64 {
+        let ack = encode_tsp_frame(&TspFrame::new(
+            TspVerb::Input,
+            json!({ "ev": "ack", "s": seq }),
+        ))
+        .expect("ack");
+        let _ = bounded.ingest_apc_chunk(&ack).expect("ingest ack");
+        remaining_frames.extend(bounded.drain_ready_apc().expect("drain remaining"));
+    }
+    assert_eq!(remaining_frames.len(), 3);
+    assert!(remaining_frames[0].contains("\"suffix\":\"4\""));
+    assert!(remaining_frames[1].contains(&extra_blob));
+    assert!(remaining_frames[2].contains("\"suffix\":\"5\""));
+}
+
+#[test]
+fn small_negotiated_apc_limit_fails_atomically_before_committing_reconciler_credits_or_blobs() {
+    let mut server = TspLiveBackend::new("small-apc-surface", TspLiveLimits::default());
+    let small_hello = encode_tsp_frame(&TspFrame::new(
+        TspVerb::Hello,
+        json!({ "r": "hello", "v": 1, "term": "tern", "apc": 256, "credits": 2 }),
+    ))
+    .expect("encode small apc hello");
+    let _ = server
+        .ingest_apc_chunk(&small_hello)
+        .expect("apply small apc hello");
+    assert_eq!(server.handshake().effective_apc_limit(), 256);
+
+    // Baseline valid commit consumes 1 of 2 credits (seq = 1).
+    let base = vec![TspNode::new("base", "text").with_text("initial")];
+    let first = server
+        .commit_region(SurfaceRegion::Main, &base)
+        .expect("baseline commit succeeds");
+    assert_eq!(first.len(), 1);
+    assert_eq!(server.credit_gate().available_credits(), 1);
+    assert_eq!(server.credit_gate().in_flight(), 1);
+    assert_eq!(server.credit_gate().next_seq(), 2);
+
+    // Register a blob and build a 60 KiB patch (<= 1 MiB max_frame_bytes, but > 256 chunks at apc=256).
+    let blob_id = server
+        .blobs_mut()
+        .register_blob("text/plain", b"atomic-blob-payload".to_vec())
+        .expect("register blob");
+    let oversized_for_small_apc = vec![
+        TspNode::new("base", "text").with_text("initial"),
+        TspNode::new("huge", "markdown")
+            .with_text("X".repeat(60_000))
+            .with_prop("blob", json!(blob_id)),
+    ];
+
+    // Failure with available credit must leave reconciler, credits, queue, seq, and blobs untouched.
+    assert!(matches!(
+        server.commit_region(SurfaceRegion::Main, &oversized_for_small_apc),
+        Err(TspLiveError::FrameLimitExceeded { .. })
+    ));
+    assert_eq!(server.reconciler().snapshot(SurfaceRegion::Main).len(), 1);
+    assert_eq!(
+        server.reconciler().snapshot(SurfaceRegion::Main)[0].id,
+        "base"
+    );
+    assert_eq!(server.credit_gate().available_credits(), 1);
+    assert_eq!(server.credit_gate().in_flight(), 1);
+    assert_eq!(server.credit_gate().pending_len(), 0);
+    assert_eq!(server.credit_gate().next_seq(), 2);
+
+    // Immediate retry under the same small APC limit MUST fail again (not silently emit nothing).
+    assert!(matches!(
+        server.commit_region(SurfaceRegion::Main, &oversized_for_small_apc),
+        Err(TspLiveError::FrameLimitExceeded { .. })
+    ));
+
+    // Exhaust the 2nd credit so the next commit would queue; unrepresentable frame must STILL fail
+    // atomically at commit time instead of advancing reconciler and failing later during drain.
+    let step2 = vec![TspNode::new("base", "text").with_text("initial-step2")];
+    let second = server
+        .commit_region(SurfaceRegion::Main, &step2)
+        .expect("small step2 commit uses second credit");
+    assert_eq!(second.len(), 1);
+    assert_eq!(server.credit_gate().available_credits(), 0);
+    assert_eq!(server.credit_gate().in_flight(), 2);
+    assert_eq!(server.credit_gate().next_seq(), 3);
+
+    let oversized_after_step2 = vec![
+        TspNode::new("base", "text").with_text("initial-step2"),
+        TspNode::new("huge", "markdown")
+            .with_text("X".repeat(60_000))
+            .with_prop("blob", json!(blob_id)),
+    ];
+    assert!(matches!(
+        server.commit_region(SurfaceRegion::Main, &oversized_after_step2),
+        Err(TspLiveError::FrameLimitExceeded { .. })
+    ));
+    assert_eq!(server.reconciler().snapshot(SurfaceRegion::Main).len(), 1);
+    assert_eq!(server.credit_gate().pending_len(), 0);
+    assert_eq!(server.credit_gate().next_seq(), 3);
+
+    // Raise negotiated APC limit and ack in-flight frames; retrying the exact same commit must now
+    // emit BOTH the un-uploaded blob chunk AND the chunked patch cleanly.
+    let ack2 = encode_tsp_frame(&TspFrame::new(
+        TspVerb::Input,
+        json!({ "ev": "ack", "s": 2 }),
+    ))
+    .expect("ack 2");
+    let _ = server.ingest_apc_chunk(&ack2).expect("ingest ack 2");
+    let larger_hello = encode_tsp_frame(&TspFrame::new(
+        TspVerb::Hello,
+        json!({ "r": "hello", "v": 1, "term": "tern", "apc": 4_096, "credits": 2 }),
+    ))
+    .expect("encode larger apc hello");
+    let _ = server
+        .ingest_apc_chunk(&larger_hello)
+        .expect("apply larger apc hello");
+
+    let retried_apc = server
+        .commit_region(SurfaceRegion::Main, &oversized_after_step2)
+        .expect("retry succeeds after APC limit increases");
+    assert!(retried_apc.len() > 2);
+
+    let mut peer = TspLiveBackend::new("small-apc-surface", TspLiveLimits::default());
+    let mut saw_blob = false;
+    for chunk in &retried_apc {
+        let events = peer
+            .ingest_apc_chunk(chunk)
+            .expect("peer decodes retried chunked APC");
+        if events.contains(&TspLiveInputEvent::BlobReceived {
+            blob_id: blob_id.clone(),
+            byte_len: b"atomic-blob-payload".len(),
+        }) {
+            saw_blob = true;
+        }
+    }
+    assert!(saw_blob, "retry must upload previously uncommitted blob");
+    assert_eq!(server.reconciler().snapshot(SurfaceRegion::Main).len(), 2);
+}
+
+#[test]
+fn outbound_blob_chunking_enforces_max_chunks_ceiling_before_allocating() {
+    // max_blob_chunk_bytes = 64 -> raw_chunk_cap = (64 / 4) * 3 = 48 raw bytes per chunk.
+    let limits = TspLiveLimits {
+        max_blob_bytes: 512 * 1024,
+        max_blob_chunk_bytes: 64,
+        ..TspLiveLimits::default()
+    };
+    let max_chunks_usize = usize::try_from(MAX_CHUNKS_PER_BLOB).expect("fits usize");
+    let exact_ceiling_bytes = 48 * max_chunks_usize;
+
+    let mut sender = TspBlobTransfer::new(limits);
+    let exact_id = sender
+        .register_blob(
+            "application/octet-stream",
+            vec![0x5a_u8; exact_ceiling_bytes],
+        )
+        .expect("registers blob at exact MAX_CHUNKS_PER_BLOB boundary");
+    let exact_chunks = sender
+        .encode_blob_chunks(&exact_id)
+        .expect("exact 4096-chunk blob encodes");
+    assert_eq!(exact_chunks.len(), max_chunks_usize);
+    assert_eq!(exact_chunks[0].total_chunks, MAX_CHUNKS_PER_BLOB);
+    assert!(exact_chunks[max_chunks_usize - 1].is_final);
+
+    // One additional byte crosses MAX_CHUNKS_PER_BLOB (4,097 chunks) and must be rejected outbound.
+    let too_many_id = sender
+        .register_blob(
+            "application/octet-stream",
+            vec![0x5a_u8; exact_ceiling_bytes + 1],
+        )
+        .expect("registers blob within max_blob_bytes");
+    assert_eq!(
+        sender.encode_blob_chunks(&too_many_id),
+        Err(TspLiveError::BlobChunkCountExceeded {
+            count: max_chunks_usize + 1,
+            limit: MAX_CHUNKS_PER_BLOB,
+        })
+    );
+    assert_eq!(
+        sender.encode_blob_frames("surface-blob", &too_many_id),
+        Err(TspLiveError::BlobChunkCountExceeded {
+            count: max_chunks_usize + 1,
+            limit: MAX_CHUNKS_PER_BLOB,
+        })
+    );
+
+    // Rejecting outbound chunk ceiling inside TspLiveBackend::commit_region is also atomic.
+    let mut backend = TspLiveBackend::new("blob-ceiling", limits);
+    let backend_blob_id = backend
+        .blobs_mut()
+        .register_blob(
+            "application/octet-stream",
+            vec![0x7c_u8; exact_ceiling_bytes + 1],
+        )
+        .expect("register blob in backend");
+    let node = TspNode::new("oversplit", "image").with_prop("blob", json!(backend_blob_id));
+    assert_eq!(
+        backend.commit_region(SurfaceRegion::Main, &[node]),
+        Err(TspLiveError::BlobChunkCountExceeded {
+            count: max_chunks_usize + 1,
+            limit: MAX_CHUNKS_PER_BLOB,
+        })
+    );
+    assert_eq!(backend.reconciler().snapshot(SurfaceRegion::Main).len(), 0);
+    assert_eq!(backend.credit_gate().in_flight(), 0);
+    assert_eq!(backend.credit_gate().pending_len(), 0);
 }

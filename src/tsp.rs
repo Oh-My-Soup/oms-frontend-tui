@@ -519,6 +519,11 @@ impl CreditGate {
         self.in_flight
     }
 
+    /// Maximum bounded pending frame queue capacity.
+    pub const fn max_pending(&self) -> usize {
+        self.max_pending
+    }
+
     /// Number of queued frames waiting for credits.
     pub fn pending_len(&self) -> usize {
         self.pending.len()
@@ -529,9 +534,35 @@ impl CreditGate {
         self.dropped_frames
     }
 
+    /// Next sequence number that will be assigned to the next transmitted frame.
+    pub const fn next_seq(&self) -> u64 {
+        self.next_seq
+    }
+
     /// Last acknowledged frame sequence number.
     pub fn last_acked_seq(&self) -> u64 {
         self.last_acked_seq
+    }
+
+    /// Total number of additional frames that can be submitted right now (sent immediately or
+    /// queued) without evicting any pending frame.
+    pub fn available_batch_capacity(&self) -> usize {
+        let queue_free = self.max_pending.saturating_sub(self.pending.len());
+        if self.pending.is_empty() {
+            self.available.saturating_add(queue_free)
+        } else {
+            queue_free
+        }
+    }
+
+    #[cfg(feature = "tui-tsp-live")]
+    pub(crate) fn set_max_pending(&mut self, max_pending: usize) {
+        self.max_pending = max_pending.max(1);
+    }
+
+    #[cfg(feature = "tui-tsp-live")]
+    pub(crate) fn peek_pending_at(&self, index: usize) -> Option<&TspFrame> {
+        self.pending.get(index)
     }
 
     /// Attempt to acquire a single credit immediately, returning the assigned sequence number.
@@ -579,8 +610,46 @@ impl CreditGate {
         None
     }
 
-    /// Process a terminal `ack` event for `ack_seq`, replenishing credits and draining sendable frames.
-    pub fn on_ack(&mut self, ack_seq: u64) -> Vec<TspFrame> {
+    /// Submit an ordered batch of frames atomically without ever evicting pending frames.
+    ///
+    /// Either all frames fit within available credits plus remaining pending capacity (returning
+    /// the subset stamped for immediate transmission while queueing the rest in FIFO order), or
+    /// the gate is left completely untouched and an error is returned.
+    #[cfg(feature = "tui-tsp-live")]
+    pub(crate) fn submit_batch_strict(
+        &mut self,
+        frames: Vec<TspFrame>,
+    ) -> Result<Vec<TspFrame>, TspError> {
+        let immediate_count = if self.pending.is_empty() {
+            frames.len().min(self.available)
+        } else {
+            0
+        };
+        let queued_count = frames.len().saturating_sub(immediate_count);
+        if self.pending.len().saturating_add(queued_count) > self.max_pending {
+            return Err(TspError::NoCreditsAvailable);
+        }
+        let immediate_u64 = u64::try_from(immediate_count)
+            .map_err(|_| TspError::MalformedFrame("TSP sequence counter overflow".to_owned()))?;
+        if self.next_seq.checked_add(immediate_u64).is_none() {
+            return Err(TspError::MalformedFrame(
+                "TSP sequence counter overflow".to_owned(),
+            ));
+        }
+
+        let mut immediate = Vec::with_capacity(immediate_count);
+        for (idx, frame) in frames.into_iter().enumerate() {
+            if idx < immediate_count {
+                immediate.push(self.try_emit(frame)?);
+            } else {
+                self.pending.push_back(frame);
+            }
+        }
+        Ok(immediate)
+    }
+
+    /// Record a terminal `ack` for `ack_seq`, replenishing credits without popping pending frames.
+    pub(crate) fn record_ack(&mut self, ack_seq: u64) {
         // A number that was never sent would make every later acknowledgement look old.
         let ack_seq = ack_seq.min(self.next_seq.saturating_sub(1));
         if ack_seq > self.last_acked_seq {
@@ -592,28 +661,43 @@ impl CreditGate {
             self.in_flight = self.in_flight.saturating_sub(released);
             self.available = (self.available + released).min(self.max_credits);
         }
+    }
+
+    /// Record an explicit `credits` grant without popping pending frames.
+    pub(crate) fn record_credits_granted(&mut self, grant: usize) {
+        let released = grant.min(self.in_flight);
+        self.in_flight = self.in_flight.saturating_sub(released);
+        self.available = self.available.saturating_add(grant).min(self.max_credits);
+    }
+
+    /// Pop and stamp a single sendable frame if a credit is available and a pending frame exists.
+    pub(crate) fn pop_one_sendable(&mut self) -> Option<TspFrame> {
+        if self.available == 0 || self.pending.is_empty() {
+            return None;
+        }
+        let seq = self.try_acquire().ok()?;
+        let frame = self.pending.pop_front()?;
+        Some(frame.with_seq(seq))
+    }
+
+    /// Process a terminal `ack` event for `ack_seq`, replenishing credits and draining sendable frames.
+    pub fn on_ack(&mut self, ack_seq: u64) -> Vec<TspFrame> {
+        self.record_ack(ack_seq);
         self.drain_sendable()
     }
 
     /// Process an explicit `credits` grant from the terminal, replenishing credits up to `max_credits`
     /// and releasing queued frames.
     pub fn on_credits_granted(&mut self, grant: usize) -> Vec<TspFrame> {
-        let released = grant.min(self.in_flight);
-        self.in_flight = self.in_flight.saturating_sub(released);
-        self.available = self.available.saturating_add(grant).min(self.max_credits);
+        self.record_credits_granted(grant);
         self.drain_sendable()
     }
 
     /// Drain as many queued pending frames as current credits permit.
     pub fn drain_sendable(&mut self) -> Vec<TspFrame> {
         let mut ready = Vec::new();
-        while self.available > 0 && !self.pending.is_empty() {
-            let Ok(seq) = self.try_acquire() else {
-                break;
-            };
-            if let Some(frame) = self.pending.pop_front() {
-                ready.push(frame.with_seq(seq));
-            }
+        while let Some(frame) = self.pop_one_sendable() {
+            ready.push(frame);
         }
         ready
     }

@@ -313,3 +313,130 @@ fn kitty_rgba_rejects_output_limit_pre_allocation_and_integer_fit_handles_portra
     assert_eq!(sliver.width_px, 1);
     assert_eq!(sliver.height_px, 180);
 }
+
+#[test]
+fn sixel_unified_encode_resamples_to_fitted_pixel_geometry_matching_reserved_rows() {
+    let viewport = InlineImageViewport::new(CellPixelSize::new(9, 18), 40, 20);
+    let encoder = InlineImageEncoder::default();
+
+    // 1. Landscape downscale: 360x180 -> fits 20x5 cells (180x90 px). Left half red, right half blue.
+    let src_w = 360_u32;
+    let src_h = 180_u32;
+    let mut split_rgba = Vec::with_capacity((src_w * src_h * 4) as usize);
+    for _row in 0..src_h {
+        for col in 0..src_w {
+            if col < src_w / 2 {
+                split_rgba.extend_from_slice(&[255, 0, 0, 255]);
+            } else {
+                split_rgba.extend_from_slice(&[0, 0, 255, 255]);
+            }
+        }
+    }
+
+    let request = InlineImageRequest {
+        protocol: InlineImageProtocol::Sixel,
+        source: InlineImageSource::Rgba {
+            bytes: &split_rgba,
+            width_px: src_w,
+            height_px: src_h,
+        },
+        image_id: 1,
+        filename: None,
+        bounds: ImageFitBounds {
+            max_columns: Some(20),
+            max_rows: Some(10),
+        },
+        background: RgbColor::new(0, 0, 0),
+    };
+    let result = encoder
+        .encode(&request, &viewport)
+        .expect("sixel encodes fitted dimensions");
+
+    assert_eq!(result.fitted_box.columns, 20);
+    assert_eq!(result.fitted_box.rows, 5);
+    assert_eq!(result.fitted_box.width_px, 180);
+    assert_eq!(result.fitted_box.height_px, 90);
+    assert_eq!(result.anchored_rows.len(), 5);
+    assert!(
+        result.sequence.starts_with("\x1bP9;1;0q\"1;1;180;90"),
+        "Sixel raster header must match fitted 180x90 pixels, got prefix: {:?}",
+        result.sequence.get(..32).unwrap_or(&result.sequence)
+    );
+    assert!(!result.sequence.starts_with("\x1bP9;1;0q\"1;1;360;180"));
+    assert!(result.sequence.contains(";2;100;0;0"));
+    assert!(result.sequence.contains(";2;0;0;100"));
+
+    // 90 px tall -> 15 sixel 6-pixel bands (never exceeds 5 reserved rows * 18 px = 90 px).
+    let band_count = result.sequence.matches('-').count();
+    assert_eq!(band_count, 15);
+    assert!(band_count * 6 <= usize::from(result.fitted_box.rows) * 18);
+
+    // 2. Portrait downscale: 90x360 -> fits 5x10 cells (45x180 px -> 30 sixel bands).
+    let portrait_rgba = [0_u8, 200, 50, 255].repeat(90 * 360);
+    let portrait_req = InlineImageRequest {
+        protocol: InlineImageProtocol::Sixel,
+        source: InlineImageSource::Rgba {
+            bytes: &portrait_rgba,
+            width_px: 90,
+            height_px: 360,
+        },
+        image_id: 2,
+        filename: None,
+        bounds: ImageFitBounds {
+            max_columns: Some(40),
+            max_rows: Some(10),
+        },
+        background: RgbColor::new(0, 0, 0),
+    };
+    let portrait_encoded = encoder
+        .encode(&portrait_req, &viewport)
+        .expect("portrait sixel downscales cleanly");
+    assert_eq!(portrait_encoded.fitted_box.columns, 5);
+    assert_eq!(portrait_encoded.fitted_box.rows, 10);
+    assert_eq!(portrait_encoded.fitted_box.width_px, 45);
+    assert_eq!(portrait_encoded.fitted_box.height_px, 180);
+    assert_eq!(portrait_encoded.anchored_rows.len(), 10);
+    assert!(
+        portrait_encoded
+            .sequence
+            .starts_with("\x1bP9;1;0q\"1;1;45;180")
+    );
+    assert_eq!(portrait_encoded.sequence.matches('-').count(), 30);
+
+    // 3. Tight limits reject fitted target dimensions exceeding caps before resampling allocation.
+    let tight = InlineImageLimits {
+        max_width_px: 64,
+        max_height_px: 64,
+        max_total_pixels: 4_096,
+        max_payload_bytes: 16_384,
+        max_output_bytes: 32_768,
+        max_kitty_chunk_bytes: 256,
+        max_filename_bytes: 32,
+    };
+    let tight_encoder = InlineImageEncoder::new(tight);
+    let small_rgba = vec![255_u8; 16 * 16 * 4];
+    let oversize_fit_req = InlineImageRequest {
+        protocol: InlineImageProtocol::Sixel,
+        source: InlineImageSource::Rgba {
+            bytes: &small_rgba,
+            width_px: 16,
+            height_px: 16,
+        },
+        image_id: 3,
+        filename: None,
+        bounds: ImageFitBounds {
+            max_columns: Some(20),
+            max_rows: Some(10),
+        },
+        background: RgbColor::new(0, 0, 0),
+    };
+    assert!(matches!(
+        tight_encoder.encode(&oversize_fit_req, &viewport),
+        Err(InlineImageError::DimensionsExceeded {
+            width: 180,
+            height: 180,
+            max_width: 64,
+            max_height: 64,
+        })
+    ));
+}

@@ -18,6 +18,138 @@ const MAX_RLE_REPEAT: usize = 65_535;
 /// Histogram bucket dimension (5 bits per RGB channel -> 32×32×32 = 32,768 bins).
 const HIST_BINS: usize = 32 * 32 * 32;
 
+/// Resample an RGBA8888 pixel buffer from `src_width × src_height` to `dst_width × dst_height`
+/// using premultiplied-alpha integer box filtering, validating both source and destination
+/// dimensions and byte caps against `limits` prior to allocation (`CS-37`).
+pub(crate) fn resample_rgba(
+    src: &[u8],
+    src_width: u32,
+    src_height: u32,
+    dst_width: u32,
+    dst_height: u32,
+    limits: &InlineImageLimits,
+) -> Result<Vec<u8>, InlineImageError> {
+    limits.validate_rgba(src_width, src_height, src.len())?;
+    let dst_pixels = limits.validate_dimensions(dst_width, dst_height)?;
+    let dst_len_u64 = dst_pixels
+        .checked_mul(4)
+        .ok_or(InlineImageError::PayloadTooLarge {
+            size: usize::MAX,
+            limit: limits.max_payload_bytes,
+        })?;
+    let dst_len = usize::try_from(dst_len_u64).map_err(|_| InlineImageError::PayloadTooLarge {
+        size: usize::MAX,
+        limit: limits.max_payload_bytes,
+    })?;
+    limits.validate_rgba(dst_width, dst_height, dst_len)?;
+
+    let src_w = usize::try_from(src_width).map_err(|_| InlineImageError::DimensionsExceeded {
+        width: src_width,
+        height: src_height,
+        max_width: limits.max_width_px,
+        max_height: limits.max_height_px,
+    })?;
+    let src_h = usize::try_from(src_height).map_err(|_| InlineImageError::DimensionsExceeded {
+        width: src_width,
+        height: src_height,
+        max_width: limits.max_width_px,
+        max_height: limits.max_height_px,
+    })?;
+    let dst_w = usize::try_from(dst_width).map_err(|_| InlineImageError::DimensionsExceeded {
+        width: dst_width,
+        height: dst_height,
+        max_width: limits.max_width_px,
+        max_height: limits.max_height_px,
+    })?;
+    let dst_h = usize::try_from(dst_height).map_err(|_| InlineImageError::DimensionsExceeded {
+        width: dst_width,
+        height: dst_height,
+        max_width: limits.max_width_px,
+        max_height: limits.max_height_px,
+    })?;
+
+    let src_pixels = src.as_chunks::<4>().0;
+    let mut dst = Vec::with_capacity(dst_len);
+    let src_width_wide = u128::from(src_width);
+    let src_height_wide = u128::from(src_height);
+    let dst_width_wide = u128::from(dst_width);
+    let dst_height_wide = u128::from(dst_height);
+
+    for dst_y in 0..dst_h {
+        let out_row = u128::try_from(dst_y).unwrap_or(0);
+        let row_start = usize::try_from(out_row.saturating_mul(src_height_wide) / dst_height_wide)
+            .unwrap_or(0)
+            .min(src_h.saturating_sub(1));
+        let row_end = usize::try_from(
+            out_row
+                .saturating_add(1)
+                .saturating_mul(src_height_wide)
+                .div_ceil(dst_height_wide),
+        )
+        .unwrap_or(src_h)
+        .clamp(row_start.saturating_add(1), src_h);
+
+        for dst_x in 0..dst_w {
+            let out_col = u128::try_from(dst_x).unwrap_or(0);
+            let col_start =
+                usize::try_from(out_col.saturating_mul(src_width_wide) / dst_width_wide)
+                    .unwrap_or(0)
+                    .min(src_w.saturating_sub(1));
+            let col_end = usize::try_from(
+                out_col
+                    .saturating_add(1)
+                    .saturating_mul(src_width_wide)
+                    .div_ceil(dst_width_wide),
+            )
+            .unwrap_or(src_w)
+            .clamp(col_start.saturating_add(1), src_w);
+
+            let mut sum_red = 0_u64;
+            let mut sum_green = 0_u64;
+            let mut sum_blue = 0_u64;
+            let mut sum_alpha = 0_u64;
+            let mut sample_count = 0_u64;
+
+            for src_y in row_start..row_end {
+                let row_offset = src_y.saturating_mul(src_w);
+                for src_x in col_start..col_end {
+                    if let Some(&[red, green, blue, alpha]) =
+                        src_pixels.get(row_offset.saturating_add(src_x))
+                    {
+                        let alpha_weight = u64::from(alpha);
+                        sum_red = sum_red.saturating_add(u64::from(red) * alpha_weight);
+                        sum_green = sum_green.saturating_add(u64::from(green) * alpha_weight);
+                        sum_blue = sum_blue.saturating_add(u64::from(blue) * alpha_weight);
+                        sum_alpha = sum_alpha.saturating_add(alpha_weight);
+                        sample_count = sample_count.saturating_add(1);
+                    }
+                }
+            }
+
+            if sum_alpha == 0 || sample_count == 0 {
+                dst.extend_from_slice(&[0, 0, 0, 0]);
+            } else {
+                let out_alpha = u8::try_from(
+                    (sum_alpha.saturating_add(sample_count / 2) / sample_count).min(255),
+                )
+                .unwrap_or(255);
+                let out_red =
+                    u8::try_from((sum_red.saturating_add(sum_alpha / 2) / sum_alpha).min(255))
+                        .unwrap_or(255);
+                let out_green =
+                    u8::try_from((sum_green.saturating_add(sum_alpha / 2) / sum_alpha).min(255))
+                        .unwrap_or(255);
+                let out_blue =
+                    u8::try_from((sum_blue.saturating_add(sum_alpha / 2) / sum_alpha).min(255))
+                        .unwrap_or(255);
+                dst.extend_from_slice(&[out_red, out_green, out_blue, out_alpha]);
+            }
+        }
+    }
+
+    Ok(dst)
+}
+
 /// Encode validated RGBA8888 pixels into a pure-Rust Sixel DCS escape sequence
 /// (`\x1bP9;1;0q"1;1;{width};{height}...-\x1b\\`).
 pub(crate) fn encode_sixel_rgba(

@@ -158,19 +158,27 @@ impl TspBlobTransfer {
             }]);
         }
 
-        let raw_chunks: Vec<&[u8]> = entry.bytes.chunks(raw_chunk_cap).collect();
+        let chunk_count = total_bytes.div_ceil(raw_chunk_cap);
+        let max_chunks = usize::try_from(MAX_CHUNKS_PER_BLOB).unwrap_or(usize::MAX);
+        if chunk_count > max_chunks {
+            return Err(TspLiveError::BlobChunkCountExceeded {
+                count: chunk_count,
+                limit: MAX_CHUNKS_PER_BLOB,
+            });
+        }
         let total_chunks =
-            u32::try_from(raw_chunks.len()).map_err(|_| TspLiveError::BlobTooLarge {
-                size: total_bytes,
-                limit: self.limits.max_blob_bytes,
+            u32::try_from(chunk_count).map_err(|_| TspLiveError::BlobChunkCountExceeded {
+                count: chunk_count,
+                limit: MAX_CHUNKS_PER_BLOB,
             })?;
 
-        let mut chunks = Vec::with_capacity(raw_chunks.len());
-        for (idx, slice) in raw_chunks.into_iter().enumerate() {
-            let chunk_index = u32::try_from(idx).map_err(|_| TspLiveError::BlobTooLarge {
-                size: total_bytes,
-                limit: self.limits.max_blob_bytes,
-            })?;
+        let mut chunks = Vec::with_capacity(chunk_count);
+        for (idx, slice) in entry.bytes.chunks(raw_chunk_cap).enumerate() {
+            let chunk_index =
+                u32::try_from(idx).map_err(|_| TspLiveError::BlobChunkCountExceeded {
+                    count: chunk_count,
+                    limit: MAX_CHUNKS_PER_BLOB,
+                })?;
             let payload_base64 = encode_base64(slice);
             if payload_base64.len() > self.limits.max_blob_chunk_bytes {
                 return Err(TspLiveError::BlobChunkLimitExceeded {

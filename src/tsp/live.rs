@@ -2,6 +2,7 @@
 //! incremental tree patch reconciliation, chunked SHA-256-verified blob transfers with hard
 //! byte caps (`CS-37`), and strict `R16` approval isolation.
 
+mod apc;
 mod backend;
 mod blobs;
 mod handshake;
@@ -11,7 +12,10 @@ mod sha256;
 use thiserror::Error;
 
 pub use self::{
-    backend::{TspLiveBackend, TspLiveInputEvent, enforce_r16_non_approval_boundary},
+    backend::{
+        DEFAULT_MAX_PENDING_FRAMES, MAX_LIVE_PENDING_BYTES, MAX_LIVE_PENDING_FRAMES,
+        TspLiveBackend, TspLiveInputEvent, enforce_r16_non_approval_boundary,
+    },
     blobs::{MAX_CHUNKS_PER_BLOB, TspBlobChunk, TspBlobEntry, TspBlobTransfer},
     handshake::{
         HelloHandshakeState, MAX_HELLO_CAPABILITY_ITEMS, MAX_NEGOTIATED_CREDITS,
@@ -145,8 +149,29 @@ pub enum TspLiveError {
     #[error("TSP blob chunk payload {size} bytes exceeds limit {limit} bytes")]
     BlobChunkLimitExceeded { size: usize, limit: usize },
 
+    #[error("TSP blob chunk count {count} exceeds limit {limit}")]
+    BlobChunkCountExceeded { count: usize, limit: u32 },
+
     #[error("TSP blob count {count} exceeds limit {limit}")]
     BlobCountLimitExceeded { count: usize, limit: usize },
+
+    #[error(
+        "TSP outbound queue full ({queued} queued + {incoming} incoming exceeds limit {limit})"
+    )]
+    OutboundQueueFull {
+        queued: usize,
+        incoming: usize,
+        limit: usize,
+    },
+
+    #[error(
+        "TSP outbound queue byte budget exceeded ({queued_bytes} queued + {incoming_bytes} incoming exceeds limit {limit_bytes} bytes)"
+    )]
+    OutboundQueueBytesExceeded {
+        queued_bytes: usize,
+        incoming_bytes: usize,
+        limit_bytes: usize,
+    },
 
     #[error("invalid TSP blob SHA-256 identifier `{0}`")]
     InvalidBlobId(String),

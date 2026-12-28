@@ -110,6 +110,25 @@ impl TspPatchBatch {
     }
 }
 
+/// Staged reconciliation result awaiting atomic commit after wire/APC encoding succeeds.
+#[derive(Debug, Clone)]
+pub(crate) struct StagedReconcile {
+    region_key: RegionKey,
+    clean_next: Vec<TspNode>,
+    batch: TspPatchBatch,
+    frame: Option<TspFrame>,
+}
+
+impl StagedReconcile {
+    pub(crate) fn take_frame(&mut self) -> Option<TspFrame> {
+        self.frame.take()
+    }
+
+    pub(crate) fn referenced_blobs(&self) -> &[String] {
+        &self.batch.referenced_blobs
+    }
+}
+
 /// Stateful incremental tree reconciler maintaining bounded snapshots per [`SurfaceRegion`].
 #[derive(Debug, Clone)]
 pub struct TspPatchReconciler {
@@ -174,6 +193,32 @@ impl TspPatchReconciler {
         self.regions.clear();
     }
 
+    /// Stage reconciliation and frame construction without mutating the committed region snapshot.
+    pub(crate) fn stage_reconcile_to_frame(
+        &self,
+        surface_id: &str,
+        region: SurfaceRegion,
+        next_roots: &[TspNode],
+    ) -> Result<StagedReconcile, TspLiveError> {
+        let (region_key, clean_next, batch) = self.compute_reconcile(region, next_roots)?;
+        let frame = if batch.is_empty() {
+            None
+        } else {
+            Some(self.to_patch_frame(surface_id, &batch)?)
+        };
+        Ok(StagedReconcile {
+            region_key,
+            clean_next,
+            batch,
+            frame,
+        })
+    }
+
+    /// Commit a previously staged reconciliation snapshot into this reconciler.
+    pub(crate) fn commit_staged(&mut self, staged: StagedReconcile) {
+        self.regions.insert(staged.region_key, staged.clean_next);
+    }
+
     /// Reconcile `next_roots` against `region` AND validate/build the wire [`TspFrame`] atomically,
     /// leaving the committed snapshot untouched if frame byte bounds are exceeded (`CS-37`).
     pub fn reconcile_to_frame(
@@ -182,12 +227,13 @@ impl TspPatchReconciler {
         region: SurfaceRegion,
         next_roots: &[TspNode],
     ) -> Result<(TspPatchBatch, Option<TspFrame>), TspLiveError> {
-        let (region_key, clean_next, batch) = self.compute_reconcile(region, next_roots)?;
-        let frame = if batch.is_empty() {
-            None
-        } else {
-            Some(self.to_patch_frame(surface_id, &batch)?)
-        };
+        let staged = self.stage_reconcile_to_frame(surface_id, region, next_roots)?;
+        let StagedReconcile {
+            region_key,
+            clean_next,
+            batch,
+            frame,
+        } = staged;
         self.regions.insert(region_key, clean_next);
         Ok((batch, frame))
     }
