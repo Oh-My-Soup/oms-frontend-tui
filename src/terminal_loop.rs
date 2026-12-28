@@ -17,6 +17,7 @@ mod popup_keys;
 mod rich_overlay_keys;
 mod session;
 mod session_guard;
+mod session_terminal;
 #[cfg(test)]
 mod session_tests;
 mod shortcut_keys;

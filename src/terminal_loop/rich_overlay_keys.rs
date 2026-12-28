@@ -6,7 +6,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use super::keys::KeyDispatchOutcome;
 use crate::{
     actions::TuiAction,
-    app::TuiAppState,
+    app::{NoticeLevel, TuiAppState},
     keybindings::KeyActionId,
     overlay::{BtwStatus, Overlay, SetupWizardScene},
 };
@@ -168,22 +168,52 @@ pub(super) fn dispatch_setup_wizard_key(
             KeyDispatchOutcome::None
         }
         KeyCode::Enter if key.modifiers.is_empty() => {
-            let finished = if let Some(Overlay::SetupWizard(wizard)) = state.overlay_mut() {
+            enum EnterStep {
+                Advance { entered_confirm: bool },
+                NoChanges,
+                Confirm(crate::overlay::SetupWizardResult),
+                None,
+            }
+            let step = if let Some(Overlay::SetupWizard(wizard)) = state.overlay_mut() {
                 if wizard.can_finish() {
-                    wizard.confirm()
+                    if !wizard.has_changes() {
+                        EnterStep::NoChanges
+                    } else if let Some(result) = wizard.confirm() {
+                        EnterStep::Confirm(result)
+                    } else {
+                        EnterStep::None
+                    }
                 } else {
-                    let _ = wizard.next_scene();
-                    None
+                    let moved = wizard.next_scene();
+                    EnterStep::Advance {
+                        entered_confirm: moved && wizard.can_finish(),
+                    }
                 }
             } else {
-                None
+                EnterStep::None
             };
-            if let Some(result) = finished {
-                state.apply_setup_wizard_result(&result);
-                state.close_overlay();
-                KeyDispatchOutcome::Action(TuiAction::CompleteSetup(result))
-            } else {
-                KeyDispatchOutcome::None
+            match step {
+                EnterStep::Advance { entered_confirm } => {
+                    if entered_confirm {
+                        state.bump_overlay_question();
+                    }
+                    KeyDispatchOutcome::None
+                }
+                EnterStep::NoChanges => {
+                    state.close_overlay();
+                    state.push_notice(
+                        NoticeLevel::Info,
+                        "SETUP",
+                        "No setup settings were changed.",
+                    );
+                    KeyDispatchOutcome::None
+                }
+                EnterStep::Confirm(result) => {
+                    state.apply_setup_wizard_result(&result);
+                    state.close_overlay();
+                    KeyDispatchOutcome::Action(TuiAction::CompleteSetup(result))
+                }
+                EnterStep::None => KeyDispatchOutcome::None,
             }
         }
         _ => KeyDispatchOutcome::None,
@@ -225,9 +255,7 @@ pub(super) fn dispatch_transcript_search_step(
     };
 
     if let Some(idx) = matched_entry {
-        let from_end = state.transcript.len().saturating_sub(idx.saturating_add(1));
-        state.scroll_offset = from_end.saturating_mul(3);
-        state.clamp_scroll_to_last_layout();
+        state.scroll_to_transcript_entry(idx);
     }
     Some(KeyDispatchOutcome::None)
 }

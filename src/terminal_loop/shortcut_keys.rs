@@ -5,12 +5,14 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use super::keys::{KeyDispatchOutcome, apply_submitted_text, handle_composer_esc};
 use crate::{
-    actions::TuiAction,
+    actions::{ComposerSubmission, TuiAction, parse_composer_submission},
     app::{NoticeLevel, TuiAppState},
     composer::{VimCommandAction, VimDispatchResult, VimMode},
     keybindings::{KeyActionId, KeyChord},
     overlay::LinkBrowserOverlay,
+    slash::find_slash_command,
     steering::{MAX_STEERING_QUEUE_ITEMS, SteeringKind},
+    tsp::sanitize_single_line,
 };
 
 /// Ordered list of shortcuts evaluated in Step 5 exclusively through `state.keybindings`.
@@ -42,9 +44,13 @@ const STEP5_ACTIONS: [KeyActionId; 23] = [
 
 /// Handle mid-turn steering (`Ctrl+Enter`), follow-up queuing (`Ctrl+Q` on non-empty draft),
 /// and dequeue-to-composer (`Alt+Up` / `Shift+Up`) respecting active [`crate::KeybindingMap`].
+///
+/// Only ordinary prompts enter the steering/follow-up queue; slash commands (`/compact`, `/quit`,
+/// etc.) and inline prefixes (`!`, `!!`, `$`, `$$`, `->`, `.`) execute identically to `Enter`.
 pub(super) fn dispatch_steering_key(
     state: &mut TuiAppState,
     key: KeyEvent,
+    delegate_runtime_slash: bool,
 ) -> Option<KeyDispatchOutcome> {
     let shadowed_by_override = |action: KeyActionId| -> bool {
         !state.keybindings.is_overridden(action)
@@ -54,10 +60,11 @@ pub(super) fn dispatch_steering_key(
     if !shadowed_by_override(KeyActionId::AppMessageSteer)
         && state.keybindings.matches(KeyActionId::AppMessageSteer, key)
     {
-        let queued = queue_draft(state, SteeringKind::Steer);
-        return Some(queued.map_or(KeyDispatchOutcome::None, |(id, text)| {
-            KeyDispatchOutcome::Action(TuiAction::SubmitSteering { id, text })
-        }));
+        return Some(queue_or_submit_draft(
+            state,
+            SteeringKind::Steer,
+            delegate_runtime_slash,
+        ));
     }
 
     if !shadowed_by_override(KeyActionId::AppMessageFollowUp)
@@ -71,12 +78,14 @@ pub(super) fn dispatch_steering_key(
         let turn_active =
             state.dock.active_turn_id.is_some() || state.chrome.turn_started_at_ms.is_some();
         // When a turn is active (or follow-up was rebound away from `Ctrl+Q`), a non-empty draft
-        // queues a follow-up message. When idle on default `Ctrl+Q`, preserve standard quit behavior.
+        // queues an ordinary prompt as a follow-up (or executes a command/inline prefix just like
+        // `Enter`). When idle on default `Ctrl+Q`, preserve standard quit behavior.
         if !state.composer.is_empty() && (turn_active || !is_ctrl_q) {
-            let queued = queue_draft(state, SteeringKind::FollowUp);
-            return Some(queued.map_or(KeyDispatchOutcome::None, |(id, text)| {
-                KeyDispatchOutcome::Action(TuiAction::EnqueueFollowUp { id, text })
-            }));
+            return Some(queue_or_submit_draft(
+                state,
+                SteeringKind::FollowUp,
+                delegate_runtime_slash,
+            ));
         }
         if is_ctrl_q {
             return Some(KeyDispatchOutcome::Quit);
@@ -100,11 +109,55 @@ pub(super) fn dispatch_steering_key(
     None
 }
 
+/// Whether `candidate` is an ordinary user prompt eligible for the steering/follow-up queue
+/// rather than a known slash command or inline prefix (`!`, `!!`, `$`, `$$`, `->`, `.`).
+fn is_queueable_prompt(candidate: &str) -> bool {
+    match parse_composer_submission(candidate) {
+        ComposerSubmission::Prompt(_) => true,
+        ComposerSubmission::SlashCommand(ref trimmed) => trimmed
+            .split_whitespace()
+            .next()
+            .and_then(find_slash_command)
+            .is_none(),
+        ComposerSubmission::Empty
+        | ComposerSubmission::InlineShell { .. }
+        | ComposerSubmission::InlineEval { .. }
+        | ComposerSubmission::YieldQueue { .. }
+        | ComposerSubmission::Continue => false,
+    }
+}
+
+/// Queue an ordinary prompt draft, or handle a slash command / inline prefix identically to
+/// `Enter`.
+fn queue_or_submit_draft(
+    state: &mut TuiAppState,
+    kind: SteeringKind,
+    delegate_runtime_slash: bool,
+) -> KeyDispatchOutcome {
+    let candidate = state.composer.expanded_text();
+    if candidate.trim().is_empty() {
+        return KeyDispatchOutcome::None;
+    }
+    if !is_queueable_prompt(&candidate) {
+        let submitted = state.composer.take_submission();
+        return apply_submitted_text(state, submitted, delegate_runtime_slash);
+    }
+    queue_draft(state, kind, &candidate).map_or(KeyDispatchOutcome::None, |(id, text)| match kind {
+        SteeringKind::Steer => KeyDispatchOutcome::Action(TuiAction::SubmitSteering { id, text }),
+        SteeringKind::FollowUp => {
+            KeyDispatchOutcome::Action(TuiAction::EnqueueFollowUp { id, text })
+        }
+    })
+}
+
 /// Move the draft into the queue. Returns its number and its whole text, or `None` if the draft
 /// stays because it is blank or the queue is full.
-fn queue_draft(state: &mut TuiAppState, kind: SteeringKind) -> Option<(u64, String)> {
-    let candidate = state.composer.expanded_text();
-    if let Some(id) = state.enqueue_steering(kind, &candidate) {
+fn queue_draft(
+    state: &mut TuiAppState,
+    kind: SteeringKind,
+    candidate: &str,
+) -> Option<(u64, String)> {
+    if let Some(id) = state.enqueue_steering(kind, candidate) {
         return Some((id, state.composer.take_submission()));
     }
     if !candidate.trim().is_empty() && state.steering_queue.len() >= MAX_STEERING_QUEUE_ITEMS {
@@ -224,8 +277,10 @@ pub(super) fn dispatch_vim_composer_key(
     if !state.vim.is_enabled() {
         return None;
     }
-    // Honor rebound/unbound `tui.input.submit` on plain `Enter` even in Vim Normal mode.
+    // Honor rebound/unbound `tui.input.submit` on plain `Enter` in Vim Normal mode when no
+    // operator or argument-taking Vim command is pending.
     if state.vim.mode() == VimMode::Normal
+        && !state.vim.has_pending()
         && key.code == KeyCode::Enter
         && key.modifiers.is_empty()
         && !state.keybindings.matches(KeyActionId::TuiInputSubmit, key)
@@ -250,6 +305,15 @@ pub(super) fn dispatch_vim_composer_key(
         }
         VimDispatchResult::Consumed(VimCommandAction::RunSlashCommand(cmd)) => {
             Some(apply_submitted_text(state, cmd, delegate_runtime_slash))
+        }
+        VimDispatchResult::Consumed(VimCommandAction::UnknownCommand(cmd)) => {
+            let safe = sanitize_single_line(&cmd);
+            state.push_notice(
+                NoticeLevel::Warning,
+                "VIM",
+                format!("Unknown Vim command `:{safe}`."),
+            );
+            Some(KeyDispatchOutcome::None)
         }
     }
 }
@@ -355,12 +419,10 @@ fn execute_bound_action(
         }
         KeyActionId::AppLinksHint => {
             let _ = state.toggle_link_hints();
-            if LinkBrowserOverlay::from_transcript(&state.transcript).is_empty() {
-                KeyDispatchOutcome::None
-            } else {
+            if !LinkBrowserOverlay::from_transcript(&state.transcript).is_empty() {
                 state.open_link_browser();
-                KeyDispatchOutcome::Action(TuiAction::OpenLinkBrowser)
             }
+            KeyDispatchOutcome::None
         }
         KeyActionId::AppVimToggle => {
             let enabled = state.toggle_vim_mode();

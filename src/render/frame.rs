@@ -315,6 +315,9 @@ fn lay_out_dock_first(
     draw_dock: impl FnOnce(usize) -> PanelRows,
 ) -> BottomRows {
     let live_meta = state.live_status_metadata();
+    let visual_sel = state
+        .vim
+        .visual_byte_range(state.composer.text(), state.composer.cursor_byte());
     let draw_composer = |budget: usize| {
         render_composer_in_height_with_status(
             theme,
@@ -326,6 +329,7 @@ fn lay_out_dock_first(
             state.chrome.status_bar_preset,
             &state.status_segments,
             &live_meta,
+            visual_sel,
         )
     };
     let wanted_by_composer = draw_composer(IDLE_COMPOSER_ROWS).lines.len();
@@ -393,6 +397,9 @@ fn lay_out_composer_first(
     // 3. Composer with caret-tracking viewport
     let composer_budget = height.saturating_sub(popup_h + dock_reserve);
     let live_meta = state.live_status_metadata();
+    let visual_sel = state
+        .vim
+        .visual_byte_range(state.composer.text(), state.composer.cursor_byte());
     let composer = render_composer_in_height_with_status(
         theme,
         state.chrome.composer_shape,
@@ -403,6 +410,7 @@ fn lay_out_composer_first(
         state.chrome.status_bar_preset,
         &state.status_segments,
         &live_meta,
+        visual_sel,
     );
     let composer_height = composer.lines.len().min(composer_budget);
     let dock_budget = height.saturating_sub(popup_h + composer_height);

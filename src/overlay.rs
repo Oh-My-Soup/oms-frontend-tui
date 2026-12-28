@@ -35,7 +35,7 @@ pub use self::{
     filter::FilterInput,
     history_search::HistorySearchOverlay,
     host_ui::{HostUiDialogState, request_id_of},
-    hotkeys::HotkeysOverlay,
+    hotkeys::{HotkeyOverlayRow, HotkeysOverlay},
     link_browser::{ExtractedLink, LinkBrowserOverlay, MAX_LINK_BROWSER_ITEMS},
     model_picker::{MAX_MODEL_PICKER_ENTRIES, ModelPicker, ModelPickerEntry},
     rewind_overlay::{MAX_REWIND_ENTRIES, RewindEntry, RewindOverlay},

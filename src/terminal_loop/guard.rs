@@ -3,12 +3,13 @@
 use std::io;
 
 use crossterm::{
-    cursor::Show,
+    cursor::{MoveTo, Show},
     event::{
         DisableBracketedPaste, EnableBracketedPaste, KeyboardEnhancementFlags,
         PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
     },
     execute,
+    style::Print,
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
 use ratatui::{Terminal, TerminalOptions, Viewport};
@@ -123,6 +124,15 @@ impl Drop for TerminalGuard {
     }
 }
 
+/// Move the terminal cursor onto a fresh line below an inline viewport ending at `bottom_row`
+/// so subsequent shell output never overwrites the final inline composer border.
+pub(super) fn move_cursor_below_inline_viewport<W: io::Write>(
+    writer: &mut W,
+    bottom_row: u16,
+) -> io::Result<()> {
+    execute!(writer, MoveTo(0, bottom_row), Print("\r\n"))
+}
+
 /// Undo the screen modes of [`TerminalGuard::enter_with_mode`]. The first error does not keep
 /// the others from being undone.
 fn leave_screen(stdout: &mut io::Stdout, viewport_mode: ViewportMode) -> io::Result<()> {
@@ -233,5 +243,14 @@ mod tests {
         assert!(!lacks_true_color(Some("Apple_Terminal"), Some("truecolor")));
         assert!(!lacks_true_color(Some("iTerm.app"), None));
         assert!(!lacks_true_color(None, None));
+    }
+
+    #[test]
+    fn inline_exit_positions_cursor_below_bottom_viewport_row() {
+        let mut out = Vec::new();
+        move_cursor_below_inline_viewport(&mut out, 19).expect("emit inline exit cursor move");
+        let seq = String::from_utf8(out).expect("valid utf8 escape sequence");
+        // ANSI CUP is 1-based (`row 19` -> `20;1H`), followed by `\r\n` onto the row below.
+        assert_eq!(seq, "\x1b[20;1H\r\n");
     }
 }

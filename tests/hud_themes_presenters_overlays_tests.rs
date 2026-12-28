@@ -24,11 +24,12 @@ use oms_frontend_tui::{
     ToolPresenterRegistry, TranscriptEntry, TranscriptGroupItem, TuiAction, TuiAppState,
     ViewportMode, buffer_to_string, builtin_presenter_count, collapse_consecutive_reads,
     detect_light_background_from_colorfgbg, dispatch_terminal_key, emit_terminal_notification,
-    format_terminal_notification, is_notification_suppressed, list_available_themes,
-    load_custom_theme_from_dir, load_theme_by_name, render_oh_my_soup_to_test_buffer,
-    wrap_tmux_passthrough,
+    format_structured_details, format_terminal_notification, is_notification_suppressed,
+    list_available_themes, load_custom_theme_from_dir, load_theme_by_name,
+    render_oh_my_soup_to_test_buffer, wrap_tmux_passthrough,
 };
 use ratatui::style::Modifier;
+use serde_json::json;
 
 fn press(code: KeyCode) -> KeyEvent {
     KeyEvent::new(code, KeyModifiers::NONE)
@@ -262,7 +263,7 @@ fn tool_presenter_registry_covers_forty_builtin_tools_aliases_prefixes_and_read_
         assert_ne!(presented.icon, "");
     }
 
-    // Aliases & prefix routing resolve to specialized presenters
+    // Aliases & prefix routing resolve to specialized presenters using realistic tool payloads
     let mcp_view = completed_tool(
         2,
         "mcp__github__list_prs",
@@ -270,15 +271,38 @@ fn tool_presenter_registry_covers_forty_builtin_tools_aliases_prefixes_and_read_
         vec!["#42"],
     );
     assert_eq!(reg.present(&mcp_view, &theme).presenter_name, "mcp");
-    let edit_view = completed_tool(
-        3,
-        "apply_patch",
-        vec!["path: src/app.rs"],
-        vec!["@@ -1,2 +1,2 @@", "-old line", "+new line"],
-    );
+
+    // Real `edit` payload carries `diff_previews` with `added_lines`/`removed_lines` AND the same
+    // unified diff text in `output_text`: badge must report `+1 -1`, NEVER double-counted `+2 -2`.
+    let edit_details = format_structured_details(&json!({
+        "preview_only": true,
+        "mode": "hashline",
+        "diff_previews": [{
+            "path": "src/app.rs",
+            "added_lines": 1,
+            "removed_lines": 1,
+            "rendered_unified": "--- a/src/app.rs\n+++ b/src/app.rs\n@@ -1,2 +1,2 @@\n-old line\n+new line"
+        }]
+    }));
+    let edit_view = ToolExecutionView {
+        logical_call_id: LogicalCallId::new(3),
+        tool_name: "apply_patch".to_owned(),
+        state: EffectLifecycleState::Completed,
+        progress_messages: Vec::new(),
+        bytes_processed: None,
+        total_bytes: None,
+        output_text: vec![
+            "--- a/src/app.rs\n+++ b/src/app.rs\n@@ -1,2 +1,2 @@\n-old line\n+new line".to_owned(),
+        ],
+        details_lines: edit_details,
+        artifacts: Vec::new(),
+        is_error: false,
+        terminal_summary: Some("completed".to_owned()),
+    };
     let edit_card = reg.present(&edit_view, &theme);
     assert_eq!(edit_card.presenter_name, "edit_file");
-    assert!(edit_card.summary_badges.contains(&"+1 -1".to_owned()));
+    assert_eq!(edit_card.subtitle, "src/app.rs");
+    assert_eq!(edit_card.summary_badges, vec!["+1 -1".to_owned()]);
     assert!(
         edit_card
             .body_lines
@@ -294,31 +318,31 @@ fn tool_presenter_registry_covers_forty_builtin_tools_aliases_prefixes_and_read_
         TranscriptEntry::Tool(completed_tool(
             10,
             "read_file",
-            vec!["path: src/a.rs"],
+            vec!["path: src/a.rs", "bytes_read: 20", "encoding: utf-8"],
             vec!["fn a() {}\nfn a2() {}"],
         )),
         TranscriptEntry::Tool(completed_tool(
             11,
             "read_file",
-            vec!["path: src/b.rs"],
+            vec!["path: src/b.rs", "bytes_read: 10", "encoding: utf-8"],
             vec!["fn b() {}"],
         )),
         TranscriptEntry::Tool(completed_tool(
             12,
             "read_file",
-            vec!["path: src/c.rs"],
+            vec!["path: src/c.rs", "bytes_read: 10", "encoding: utf-8"],
             vec!["fn c() {}"],
         )),
         TranscriptEntry::Tool(completed_tool(
             13,
             "shell",
-            vec!["command: cargo check"],
+            vec!["exit_code: 0", "cwd: /workspace", "sandbox: workspace"],
             vec!["ok"],
         )),
         TranscriptEntry::Tool(completed_tool(
             14,
             "read_file",
-            vec!["path: Cargo.toml"],
+            vec!["path: Cargo.toml", "bytes_read: 9", "encoding: utf-8"],
             vec!["[package]"],
         )),
     ];
@@ -351,7 +375,7 @@ fn tool_presenter_registry_covers_forty_builtin_tools_aliases_prefixes_and_read_
     );
 
     state.toggle_expanded();
-    let expanded_snap = screen(&state, 100, 36);
+    let expanded_snap = screen(&state, 100, 44);
     assert!(
         !expanded_snap.contains("3 collapsed reads"),
         "{expanded_snap}"
@@ -706,10 +730,11 @@ fn context_overlay_branch_graph_btw_copy_extractor_and_link_browser_work_end_to_
         KeyDispatchOutcome::Copy("cargo test --workspace".to_owned())
     );
 
-    // `Alt+O` opens link browser when transcript contains safe links and excludes `javascript:`
+    // `Alt+O` opens link browser locally (without queuing a worker action) when transcript
+    // contains safe links and excludes `javascript:`.
     assert_eq!(
         dispatch_terminal_key(&mut state, alt('o')),
-        KeyDispatchOutcome::Action(TuiAction::OpenLinkBrowser)
+        KeyDispatchOutcome::None
     );
     let link_snap = screen(&state, 96, 24);
     assert!(link_snap.contains("Link Browser (/open)"), "{link_snap}");

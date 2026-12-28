@@ -10,11 +10,135 @@ use super::ComposerEditor;
 use crate::{
     app::TuiAppState,
     autocomplete::{ActiveCompletionPopup, AutocompleteSuggestion, CompletionPopupKind},
-    slash::PopupEntry,
+    overlay::SelectionStep,
+    slash::{PopupEntry, is_complete_without, slash_popup_entries},
     text_layout::clip_to_cols,
     theme::{OmsTheme, SymbolPreset},
     tsp::sanitize_single_line,
 };
+
+impl ComposerEditor {
+    /// Dismiss the active completion popup (`Esc`).
+    pub fn dismiss_popup(&mut self) {
+        self.popup_dismissed = true;
+    }
+
+    /// Whether the popup was explicitly dismissed via `Esc`.
+    pub const fn is_popup_dismissed(&self) -> bool {
+        self.popup_dismissed
+    }
+
+    /// Compute all live-filtered `/` popup entries for the current draft.
+    pub fn matching_popup_items(&self) -> Vec<PopupEntry> {
+        let text = self.doc.text();
+        if self.popup_dismissed || !text.starts_with('/') || text.contains('\n') {
+            return Vec::new();
+        }
+        slash_popup_entries(text)
+    }
+
+    /// Whether the `/` slash-command completion popup is currently visible.
+    pub fn is_slash_popup_open(&self) -> bool {
+        !self.matching_popup_items().is_empty()
+    }
+
+    /// The entry that the popup highlights. `items` are the entries for the draft.
+    ///
+    /// The first one is highlighted without a key only if the draft needs it. If the draft is a
+    /// complete command, `Enter` runs just that.
+    pub(crate) fn highlighted(&self, items: &[PopupEntry]) -> Option<usize> {
+        let last = items.len().checked_sub(1)?;
+        match self.popup_selected {
+            Some(selected) => Some(selected.min(last)),
+            None => (!is_complete_without(self.doc.text(), items)).then_some(0),
+        }
+    }
+
+    /// Move the highlight in the popup (`Up` and `Down`) across `items`.
+    pub(crate) fn popup_step_items(
+        &mut self,
+        items: &[PopupEntry],
+        step: SelectionStep,
+        current: Option<&str>,
+    ) {
+        if items.is_empty() {
+            return;
+        }
+        let next = if let Some(selected) = self.highlighted(items) {
+            step.apply(selected, items.len())
+        } else {
+            let edge = if step == SelectionStep::Previous {
+                SelectionStep::Last
+            } else {
+                SelectionStep::First
+            };
+            current
+                .and_then(|value| {
+                    items
+                        .iter()
+                        .position(|item| item.label.split(' ').next_back() == Some(value))
+                })
+                .unwrap_or_else(|| edge.apply(0, items.len()))
+        };
+        self.popup_selected = Some(next);
+    }
+
+    /// Move the highlight in the `/` popup (`Up` and `Down`). If there is none yet, a list of
+    /// values starts at `current`, the value that is set now.
+    pub fn popup_step(&mut self, step: SelectionStep, current: Option<&str>) {
+        let items = self.matching_popup_items();
+        self.popup_step_items(&items, step, current);
+    }
+
+    /// Autocomplete the highlighted `/` popup entry into the editor (`Tab`).
+    pub fn popup_tab_complete(&mut self) -> bool {
+        let items = self.matching_popup_items();
+        let Some(entry) = self.highlighted(&items).and_then(|index| items.get(index)) else {
+            return false;
+        };
+        self.complete_draft(entry);
+        true
+    }
+
+    /// Accept the `/` popup on `Enter`:
+    /// - If something has to follow the highlighted entry (`/theme` or `/shape` without an
+    ///   argument), expands into `"/theme "` / `"/shape "` and returns `None` so the sub-option
+    ///   picker opens.
+    /// - Otherwise clears the composer and returns the command of the highlighted entry, or the
+    ///   draft if no entry is highlighted.
+    pub fn popup_enter_accept(&mut self) -> Option<String> {
+        let items = self.matching_popup_items();
+        self.popup_enter_accept_items(&items)
+    }
+
+    pub(crate) fn popup_enter_accept_items(&mut self, items: &[PopupEntry]) -> Option<String> {
+        if items.is_empty() {
+            return None;
+        }
+        let entry = self.highlighted(items).and_then(|index| items.get(index));
+        if let Some(entry) = entry.filter(|entry| entry.opens_sub_options) {
+            self.complete_draft(entry);
+            return None;
+        }
+        // `Tab` leaves room for an argument that can be left out.
+        let cmd = entry
+            .map_or(self.doc.text(), |entry| entry.completion.as_str())
+            .trim_end()
+            .to_owned();
+        self.end_undo_group();
+        self.push_history_entry(cmd.clone());
+        self.clear();
+        self.undo_stack.clear();
+        Some(cmd)
+    }
+
+    pub(crate) fn complete_draft(&mut self, entry: &PopupEntry) {
+        self.record_undo();
+        self.doc.set_plain_text(entry.completion.clone());
+        self.cursor_byte = self.doc.text().len();
+        self.after_mutation(true);
+    }
+}
 
 /// Render the `/` slash-command completion popup (`packages/coding-agent/src/ui/styles/composer/popup.ts`).
 pub fn render_slash_popup(

@@ -2,7 +2,7 @@
 //! next/prev match navigation, and scroll restoration.
 
 use super::{SelectionStep, filter::FilterInput};
-use crate::{app::TranscriptEntry, slash::subsequence_score, tsp::sanitize_single_line};
+use crate::{app::TranscriptEntry, tsp::sanitize_single_line};
 
 /// Maximum exact match spans indexed across a transcript (`CS-37`).
 pub const MAX_TRANSCRIPT_SEARCH_MATCHES: usize = 2_048;
@@ -127,8 +127,6 @@ impl TranscriptSearchOverlay {
                 hit.searchable_text
                     .to_ascii_lowercase()
                     .contains(&lower_query)
-                    || subsequence_score(query, &hit.preview).is_some()
-                    || subsequence_score(query, hit.role_label).is_some()
             })
             .collect()
     }

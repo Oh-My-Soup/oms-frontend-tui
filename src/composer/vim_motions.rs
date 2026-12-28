@@ -2,6 +2,8 @@
 
 use unicode_segmentation::UnicodeSegmentation;
 
+use super::editor_motion::is_word_grapheme;
+
 /// Line bounds `(start_byte, end_byte)` for every line in `text` (excluding trailing `\n`).
 pub(super) fn line_spans(text: &str) -> Vec<(usize, usize)> {
     let mut spans = Vec::new();
@@ -147,106 +149,243 @@ pub(super) fn first_non_blank_in(text: &str, line_start: usize, line_end: usize)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CharClass {
+pub(super) enum GraphemeClass {
+    Newline,
     Space,
     Word,
     Punct,
 }
 
-fn classify_char(ch: char) -> CharClass {
-    if ch.is_whitespace() {
-        CharClass::Space
-    } else if ch.is_alphanumeric() || ch == '_' {
-        CharClass::Word
+pub(super) fn classify_grapheme(grapheme: &str) -> GraphemeClass {
+    if grapheme == "\n" || grapheme == "\r\n" || grapheme == "\r" {
+        GraphemeClass::Newline
+    } else if grapheme.chars().all(char::is_whitespace) {
+        GraphemeClass::Space
+    } else if is_word_grapheme(grapheme) {
+        GraphemeClass::Word
     } else {
-        CharClass::Punct
+        GraphemeClass::Punct
     }
 }
 
-/// Vim forward word start motion (`w`), repeated `count` times.
+const fn is_any_whitespace(class: GraphemeClass) -> bool {
+    matches!(class, GraphemeClass::Newline | GraphemeClass::Space)
+}
+
+/// Vim forward word start motion (`w`), repeated `count` times, using grapheme clusters so
+/// combining marks remain part of their word (`CS-85`).
 pub(super) fn motion_w(text: &str, cursor: usize, count: usize) -> usize {
-    let chars: Vec<(usize, char)> = text.char_indices().collect();
-    if chars.is_empty() {
+    let graphemes: Vec<(usize, &str)> = text.grapheme_indices(true).collect();
+    if graphemes.is_empty() {
         return 0;
     }
-    let mut idx = chars
+    let mut idx = graphemes
         .iter()
         .position(|&(off, _)| off >= cursor)
-        .unwrap_or(chars.len());
+        .unwrap_or(graphemes.len());
     for _ in 0..count {
-        if idx >= chars.len() {
+        if idx >= graphemes.len() {
             return text.len();
         }
-        let start_class = chars
+        let start_class = graphemes
             .get(idx)
-            .map_or(CharClass::Space, |&(_, ch)| classify_char(ch));
-        if start_class != CharClass::Space {
-            while let Some(&(_, ch)) = chars.get(idx) {
-                if classify_char(ch) != start_class {
+            .map_or(GraphemeClass::Space, |&(_, grapheme)| {
+                classify_grapheme(grapheme)
+            });
+        if !is_any_whitespace(start_class) {
+            while let Some(&(_, grapheme)) = graphemes.get(idx) {
+                if classify_grapheme(grapheme) != start_class {
                     break;
                 }
                 idx += 1;
             }
         }
-        while let Some(&(_, ch)) = chars.get(idx) {
-            if classify_char(ch) != CharClass::Space {
+        while let Some(&(_, grapheme)) = graphemes.get(idx) {
+            if !is_any_whitespace(classify_grapheme(grapheme)) {
                 break;
             }
             idx += 1;
         }
     }
-    chars.get(idx).map_or(text.len(), |&(off, _)| off)
+    graphemes.get(idx).map_or(text.len(), |&(off, _)| off)
 }
 
-/// Vim backward word start motion (`b`), repeated `count` times.
-pub(super) fn motion_b(text: &str, cursor: usize, count: usize) -> usize {
-    let chars: Vec<(usize, char)> = text.char_indices().collect();
-    if chars.is_empty() || cursor == 0 {
-        return 0;
+/// Vim forward word motion for non-change operators (`dw`, `yw`): stops before `\n` on the
+/// final word of a line so deleting/yanking the last word never joins lines.
+pub(super) fn motion_w_for_operator(text: &str, cursor: usize, count: usize) -> usize {
+    let graphemes: Vec<(usize, &str)> = text.grapheme_indices(true).collect();
+    if graphemes.is_empty() || count == 0 {
+        return cursor.min(text.len());
     }
-    let mut idx = chars
+    let mut idx = graphemes
         .iter()
         .position(|&(off, _)| off >= cursor)
-        .unwrap_or(chars.len());
+        .unwrap_or(graphemes.len());
+    for step in 0..count {
+        if idx >= graphemes.len() {
+            return text.len();
+        }
+        let is_last = step + 1 == count;
+        let start_class = graphemes
+            .get(idx)
+            .map_or(GraphemeClass::Space, |&(_, grapheme)| {
+                classify_grapheme(grapheme)
+            });
+        if start_class == GraphemeClass::Newline {
+            if is_last {
+                break;
+            }
+            idx += 1;
+            continue;
+        }
+        if !is_any_whitespace(start_class) {
+            while let Some(&(_, grapheme)) = graphemes.get(idx) {
+                if classify_grapheme(grapheme) != start_class {
+                    break;
+                }
+                idx += 1;
+            }
+        }
+        while let Some(&(_, grapheme)) = graphemes.get(idx) {
+            let class = classify_grapheme(grapheme);
+            if is_last {
+                // On the final word step, consume only horizontal trailing spaces; stop before `\n`.
+                if class != GraphemeClass::Space {
+                    break;
+                }
+            } else if !is_any_whitespace(class) {
+                break;
+            }
+            idx += 1;
+        }
+    }
+    graphemes.get(idx).map_or(text.len(), |&(off, _)| off)
+}
+
+/// Vim `cw` exclusive end offset: behaves like `ce` (stopping at the end of the word without
+/// deleting trailing whitespace or newlines, and handling single-grapheme words like `"a b"`
+/// without jumping to `"b"`).
+pub(super) fn motion_cw_end(text: &str, cursor: usize, count: usize) -> usize {
+    let graphemes: Vec<(usize, &str)> = text.grapheme_indices(true).collect();
+    if graphemes.is_empty() || count == 0 {
+        return cursor.min(text.len());
+    }
+    let Some(mut idx) = graphemes.iter().position(|&(off, _)| off >= cursor) else {
+        return text.len();
+    };
+    let start_class = graphemes
+        .get(idx)
+        .map_or(GraphemeClass::Space, |&(_, grapheme)| {
+            classify_grapheme(grapheme)
+        });
+    if start_class == GraphemeClass::Newline {
+        return graphemes.get(idx).map_or(text.len(), |&(off, _)| off);
+    }
+    if start_class == GraphemeClass::Space {
+        // On spaces, `cw` deletes the horizontal spaces on the current line up to the next word.
+        while let Some(&(_, grapheme)) = graphemes.get(idx) {
+            if classify_grapheme(grapheme) != GraphemeClass::Space {
+                break;
+            }
+            idx += 1;
+        }
+        if count == 1 {
+            return graphemes.get(idx).map_or(text.len(), |&(off, _)| off);
+        }
+    }
+
+    let remaining = if start_class == GraphemeClass::Space {
+        count.saturating_sub(1)
+    } else {
+        // Advance through the rest of the current word on step 0 without skipping past a 1-char word.
+        let word_class = graphemes
+            .get(idx)
+            .map_or(GraphemeClass::Space, |&(_, grapheme)| {
+                classify_grapheme(grapheme)
+            });
+        while let Some(&(_, grapheme)) = graphemes.get(idx) {
+            if classify_grapheme(grapheme) != word_class {
+                break;
+            }
+            idx += 1;
+        }
+        count.saturating_sub(1)
+    };
+
+    for _ in 0..remaining {
+        while let Some(&(_, grapheme)) = graphemes.get(idx) {
+            if !is_any_whitespace(classify_grapheme(grapheme)) {
+                break;
+            }
+            idx += 1;
+        }
+        let Some(&(_, first_grapheme)) = graphemes.get(idx) else {
+            return text.len();
+        };
+        let word_class = classify_grapheme(first_grapheme);
+        while let Some(&(_, grapheme)) = graphemes.get(idx) {
+            if classify_grapheme(grapheme) != word_class {
+                break;
+            }
+            idx += 1;
+        }
+    }
+    graphemes.get(idx).map_or(text.len(), |&(off, _)| off)
+}
+
+/// Vim backward word start motion (`b`), repeated `count` times (grapheme-aware).
+pub(super) fn motion_b(text: &str, cursor: usize, count: usize) -> usize {
+    let graphemes: Vec<(usize, &str)> = text.grapheme_indices(true).collect();
+    if graphemes.is_empty() || cursor == 0 {
+        return 0;
+    }
+    let mut idx = graphemes
+        .iter()
+        .position(|&(off, _)| off >= cursor)
+        .unwrap_or(graphemes.len());
     for _ in 0..count {
         if idx == 0 {
             return 0;
         }
         idx -= 1;
         while idx > 0 {
-            if chars
+            if graphemes
                 .get(idx)
-                .is_some_and(|&(_, ch)| classify_char(ch) != CharClass::Space)
+                .is_some_and(|&(_, grapheme)| !is_any_whitespace(classify_grapheme(grapheme)))
             {
                 break;
             }
             idx -= 1;
         }
-        let word_class = chars
+        let word_class = graphemes
             .get(idx)
-            .map_or(CharClass::Space, |&(_, ch)| classify_char(ch));
+            .map_or(GraphemeClass::Space, |&(_, grapheme)| {
+                classify_grapheme(grapheme)
+            });
         while idx > 0 {
-            let prev_class = chars
+            let prev_class = graphemes
                 .get(idx - 1)
-                .map_or(CharClass::Space, |&(_, ch)| classify_char(ch));
+                .map_or(GraphemeClass::Space, |&(_, grapheme)| {
+                    classify_grapheme(grapheme)
+                });
             if prev_class != word_class {
                 break;
             }
             idx -= 1;
         }
     }
-    chars.get(idx).map_or(0, |&(off, _)| off)
+    graphemes.get(idx).map_or(0, |&(off, _)| off)
 }
 
-/// Vim forward word end motion (`e`), repeated `count` times.
-/// Returns the byte offset of the last character of the destination word.
+/// Vim forward word end motion (`e`), repeated `count` times (grapheme-aware).
+/// Returns the byte offset of the last grapheme of the destination word.
 pub(super) fn motion_e(text: &str, cursor: usize, count: usize) -> usize {
-    let chars: Vec<(usize, char)> = text.char_indices().collect();
-    if chars.is_empty() {
+    let graphemes: Vec<(usize, &str)> = text.grapheme_indices(true).collect();
+    if graphemes.is_empty() {
         return 0;
     }
-    let last_idx = chars.len().saturating_sub(1);
-    let mut idx = chars
+    let last_idx = graphemes.len().saturating_sub(1);
+    let mut idx = graphemes
         .iter()
         .position(|&(off, _)| off >= cursor)
         .unwrap_or(last_idx);
@@ -256,28 +395,32 @@ pub(super) fn motion_e(text: &str, cursor: usize, count: usize) -> usize {
         }
         idx += 1;
         while idx < last_idx {
-            if chars
+            if graphemes
                 .get(idx)
-                .is_some_and(|&(_, ch)| classify_char(ch) != CharClass::Space)
+                .is_some_and(|&(_, grapheme)| !is_any_whitespace(classify_grapheme(grapheme)))
             {
                 break;
             }
             idx += 1;
         }
-        let word_class = chars
+        let word_class = graphemes
             .get(idx)
-            .map_or(CharClass::Space, |&(_, ch)| classify_char(ch));
+            .map_or(GraphemeClass::Space, |&(_, grapheme)| {
+                classify_grapheme(grapheme)
+            });
         while idx < last_idx {
-            let next_class = chars
+            let next_class = graphemes
                 .get(idx + 1)
-                .map_or(CharClass::Space, |&(_, ch)| classify_char(ch));
+                .map_or(GraphemeClass::Space, |&(_, grapheme)| {
+                    classify_grapheme(grapheme)
+                });
             if next_class != word_class {
                 break;
             }
             idx += 1;
         }
     }
-    chars.get(idx).map_or(text.len(), |&(off, _)| off)
+    graphemes.get(idx).map_or(text.len(), |&(off, _)| off)
 }
 
 /// Linewise byte range covering lines `first_line..=last_line` (inclusive of trailing `\n` when present,

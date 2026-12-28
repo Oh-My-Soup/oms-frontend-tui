@@ -2,15 +2,16 @@
 
 use super::{
     PresentedToolCard, ToolLineKind,
-    builtin::{build_standard_card, count_diff_stats, count_output_lines, detail_value},
+    builtin::{
+        build_standard_card, detail_diff_counts, detail_usize, detail_value, first_edit_target_path,
+    },
 };
 use crate::{app::ToolExecutionView, theme::OmsTheme, tsp::sanitize_single_line};
 
 pub(super) fn present_read_file(tool: &ToolExecutionView, theme: &OmsTheme) -> PresentedToolCard {
-    let lines = count_output_lines(tool);
     let mut badges = Vec::new();
-    if lines > 0 {
-        badges.push(format!("{lines} lines"));
+    if let Some(lines) = detail_usize(tool, &["line_count"]) {
+        badges.push(format_count(lines, "line", "lines"));
     }
     build_standard_card(
         "read_file",
@@ -23,10 +24,9 @@ pub(super) fn present_read_file(tool: &ToolExecutionView, theme: &OmsTheme) -> P
 }
 
 pub(super) fn present_write_file(tool: &ToolExecutionView, theme: &OmsTheme) -> PresentedToolCard {
-    let lines = count_output_lines(tool);
     let mut badges = vec!["write".to_owned()];
-    if lines > 0 {
-        badges.push(format!("{lines} lines"));
+    if let Some(lines) = detail_usize(tool, &["line_count"]) {
+        badges.push(format_count(lines, "line", "lines"));
     }
     build_standard_card(
         "write_file",
@@ -47,10 +47,16 @@ pub(super) fn present_edit_file(tool: &ToolExecutionView, theme: &OmsTheme) -> P
         ToolLineKind::Normal,
         Vec::new(),
     );
-    let (added, removed) = count_diff_stats(&card.body_lines);
-    if added > 0 || removed > 0 {
-        card.summary_badges
-            .insert(0, format!("+{added} -{removed}"));
+    if detail_value(tool, &["path", "file_path", "file"]).is_none() {
+        if let Some(path) = first_edit_target_path(tool) {
+            card.subtitle = sanitize_single_line(path);
+        }
+    }
+    if let Some((added, removed)) = detail_diff_counts(tool) {
+        if added > 0 || removed > 0 {
+            card.summary_badges
+                .insert(0, format!("+{added} -{removed}"));
+        }
     }
     card
 }
@@ -78,19 +84,15 @@ pub(super) fn present_shell(tool: &ToolExecutionView, theme: &OmsTheme) -> Prese
         "shell",
         tool,
         theme,
-        &["command", "cmd"],
+        &["command", "cmd", "cwd"],
         ToolLineKind::Code,
         badges,
     )
 }
 
 pub(super) fn present_grep(tool: &ToolExecutionView, theme: &OmsTheme) -> PresentedToolCard {
-    let hits = count_output_lines(tool);
-    let badges = if hits > 0 {
-        vec![format!("{hits} matches")]
-    } else {
-        Vec::new()
-    };
+    let badges = detail_usize(tool, &["match_count"])
+        .map_or_default(|hits| vec![format_count(hits, "match", "matches")]);
     build_standard_card(
         "grep",
         tool,
@@ -102,12 +104,8 @@ pub(super) fn present_grep(tool: &ToolExecutionView, theme: &OmsTheme) -> Presen
 }
 
 pub(super) fn present_glob(tool: &ToolExecutionView, theme: &OmsTheme) -> PresentedToolCard {
-    let files = count_output_lines(tool);
-    let badges = if files > 0 {
-        vec![format!("{files} files")]
-    } else {
-        Vec::new()
-    };
+    let badges = detail_usize(tool, &["entry_count"])
+        .map_or_default(|files| vec![format_count(files, "file", "files")]);
     build_standard_card(
         "glob",
         tool,
@@ -119,12 +117,8 @@ pub(super) fn present_glob(tool: &ToolExecutionView, theme: &OmsTheme) -> Presen
 }
 
 pub(super) fn present_tree(tool: &ToolExecutionView, theme: &OmsTheme) -> PresentedToolCard {
-    let entries = count_output_lines(tool);
-    let badges = if entries > 0 {
-        vec![format!("{entries} entries")]
-    } else {
-        Vec::new()
-    };
+    let badges = detail_usize(tool, &["entry_count", "total_entries"])
+        .map_or_default(|entries| vec![format_count(entries, "entry", "entries")]);
     build_standard_card(
         "tree",
         tool,
@@ -133,6 +127,14 @@ pub(super) fn present_tree(tool: &ToolExecutionView, theme: &OmsTheme) -> Presen
         ToolLineKind::Path,
         badges,
     )
+}
+
+fn format_count(count: usize, singular: &str, plural: &str) -> String {
+    if count == 1 {
+        format!("1 {singular}")
+    } else {
+        format!("{count} {plural}")
+    }
 }
 
 pub(super) fn present_web_search(tool: &ToolExecutionView, theme: &OmsTheme) -> PresentedToolCard {
@@ -295,9 +297,10 @@ pub(super) fn present_git(tool: &ToolExecutionView, theme: &OmsTheme) -> Present
         ToolLineKind::Normal,
         vec!["git".to_owned()],
     );
-    let (added, removed) = count_diff_stats(&card.body_lines);
-    if added > 0 || removed > 0 {
-        card.summary_badges.push(format!("+{added} -{removed}"));
+    if let Some((added, removed)) = detail_diff_counts(tool) {
+        if added > 0 || removed > 0 {
+            card.summary_badges.push(format!("+{added} -{removed}"));
+        }
     }
     card
 }
@@ -333,9 +336,10 @@ pub(super) fn present_ast_edit(tool: &ToolExecutionView, theme: &OmsTheme) -> Pr
         ToolLineKind::Normal,
         vec!["AST".to_owned()],
     );
-    let (added, removed) = count_diff_stats(&card.body_lines);
-    if added > 0 || removed > 0 {
-        card.summary_badges.push(format!("+{added} -{removed}"));
+    if let Some((added, removed)) = detail_diff_counts(tool) {
+        if added > 0 || removed > 0 {
+            card.summary_badges.push(format!("+{added} -{removed}"));
+        }
     }
     card
 }
@@ -459,9 +463,10 @@ pub(super) fn present_changes(tool: &ToolExecutionView, theme: &OmsTheme) -> Pre
         ToolLineKind::Normal,
         vec!["changes".to_owned()],
     );
-    let (added, removed) = count_diff_stats(&card.body_lines);
-    if added > 0 || removed > 0 {
-        card.summary_badges.push(format!("+{added} -{removed}"));
+    if let Some((added, removed)) = detail_diff_counts(tool) {
+        if added > 0 || removed > 0 {
+            card.summary_badges.push(format!("+{added} -{removed}"));
+        }
     }
     card
 }

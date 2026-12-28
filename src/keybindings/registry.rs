@@ -1,6 +1,6 @@
 //! Active keybinding registry, conflict detection, and binding-aware `/hotkeys` formatting.
 
-use std::{collections::BTreeMap, fs, io::Read, path::Path};
+use std::collections::BTreeMap;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
@@ -290,6 +290,52 @@ pub struct KeybindingConflict {
     pub actions: Vec<KeyActionId>,
 }
 
+/// Structured non-fatal diagnostics produced when loading user `keybindings.yml` text.
+///
+/// Syntax errors, invalid chords, and safety-limit violations fail closed via
+/// [`KeybindingLoadError`]; unrecognized action names and same-scope chord conflicts are returned
+/// here so the host can surface notices without blocking startup.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct KeybindingLoadReport {
+    /// Unrecognized action identifiers ignored during parsing.
+    pub unknown_actions: Vec<String>,
+    /// Active chord conflicts detected after layering overrides onto defaults.
+    pub conflicts: Vec<KeybindingConflict>,
+}
+
+impl KeybindingLoadReport {
+    /// Whether any non-fatal diagnostics (unknown actions or chord conflicts) were detected.
+    pub fn has_warnings(&self) -> bool {
+        !self.unknown_actions.is_empty() || !self.conflicts.is_empty()
+    }
+
+    /// Format concise, single-line warning messages for each unknown action and conflict,
+    /// ready for the host to display as user-facing notices.
+    pub fn warning_messages(&self) -> Vec<String> {
+        let mut out = Vec::with_capacity(self.unknown_actions.len() + self.conflicts.len());
+        for unknown in &self.unknown_actions {
+            out.push(format!(
+                "Unknown keybinding action `{}` was ignored.",
+                sanitize_single_line(unknown)
+            ));
+        }
+        for conflict in &self.conflicts {
+            let names = conflict
+                .actions
+                .iter()
+                .map(|action| action.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            out.push(format!(
+                "Keybinding conflict in {}: {} is bound to {names}.",
+                conflict.scope.label(),
+                sanitize_single_line(&conflict.chord.display_label())
+            ));
+        }
+        out
+    }
+}
+
 /// One row displayed in the binding-aware `/hotkeys` overlay.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HotkeyDisplayRow {
@@ -331,6 +377,9 @@ impl KeybindingMap {
     }
 
     /// Parse a user `keybindings.yml` (or legacy JSON) document and layer overrides on top of defaults.
+    ///
+    /// Performs zero filesystem I/O (`CS-19`): the host reads `~/.oms/keybindings.yml` and passes
+    /// its text here.
     pub fn from_yaml_str(raw: &str) -> Result<Self, KeybindingLoadError> {
         let parsed = parse_keybindings_yaml_or_json(raw)?;
         let mut map = Self::defaults();
@@ -345,27 +394,13 @@ impl KeybindingMap {
         Ok(map)
     }
 
-    /// Load `keybindings.yml` from an explicit file path.
-    ///
-    /// Fails closed on symlinks, non-regular files (directories/FIFOs/devices), TOCTOU file
-    /// swaps, or files exceeding [`super::parser::MAX_KEYBINDINGS_FILE_BYTES`].
-    pub fn load_from_path(path: &Path) -> Result<Self, KeybindingLoadError> {
-        let raw = read_bounded_regular_file(path, super::parser::MAX_KEYBINDINGS_FILE_BYTES)?;
-        Self::from_yaml_str(&raw)
-    }
-
-    /// Load keybindings from a config directory (`keybindings.yml`, then `.yaml`, then legacy `.json`).
-    /// Returns [`Self::defaults`] if no file exists.
-    pub fn load_from_dir(dir: &Path) -> Result<Self, KeybindingLoadError> {
-        for filename in ["keybindings.yml", "keybindings.yaml", "keybindings.json"] {
-            let candidate = dir.join(filename);
-            match fs::symlink_metadata(&candidate) {
-                Ok(_) => return Self::load_from_path(&candidate),
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                Err(err) => return Err(KeybindingLoadError::Io(err.to_string())),
-            }
+    /// Collect structured non-fatal diagnostics (unknown actions and same-scope chord conflicts)
+    /// for this loaded keybinding map.
+    pub fn load_report(&self) -> KeybindingLoadReport {
+        KeybindingLoadReport {
+            unknown_actions: self.unknown_actions.clone(),
+            conflicts: self.detect_conflicts(),
         }
-        Ok(Self::defaults())
     }
 
     /// Override the bindings for a single action programmatically.
@@ -572,54 +607,4 @@ impl KeybindingMap {
         }
         lines.join("\n")
     }
-}
-
-fn read_bounded_regular_file(path: &Path, max_bytes: usize) -> Result<String, KeybindingLoadError> {
-    let sym_meta =
-        fs::symlink_metadata(path).map_err(|err| KeybindingLoadError::Io(err.to_string()))?;
-    if sym_meta.file_type().is_symlink() {
-        return Err(KeybindingLoadError::Io(
-            "refusing to load symlinked keybindings file".to_owned(),
-        ));
-    }
-    if !sym_meta.file_type().is_file() {
-        return Err(KeybindingLoadError::Io(
-            "refusing to load non-regular keybindings file".to_owned(),
-        ));
-    }
-    let file = fs::File::open(path).map_err(|err| KeybindingLoadError::Io(err.to_string()))?;
-    let file_meta = file
-        .metadata()
-        .map_err(|err| KeybindingLoadError::Io(err.to_string()))?;
-    if !file_meta.file_type().is_file() {
-        return Err(KeybindingLoadError::Io(
-            "refusing to load non-regular keybindings file".to_owned(),
-        ));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if sym_meta.dev() != file_meta.dev() || sym_meta.ino() != file_meta.ino() {
-            return Err(KeybindingLoadError::Io(
-                "keybindings file changed while opening".to_owned(),
-            ));
-        }
-    }
-    if file_meta.len() > max_bytes as u64 {
-        return Err(KeybindingLoadError::FileTooLarge);
-    }
-    let initial_cap = usize::try_from(file_meta.len())
-        .unwrap_or(max_bytes)
-        .min(max_bytes);
-    let mut buf = Vec::with_capacity(initial_cap);
-    let read_cap = (max_bytes as u64).saturating_add(1);
-    file.take(read_cap)
-        .read_to_end(&mut buf)
-        .map_err(|err| KeybindingLoadError::Io(err.to_string()))?;
-    if buf.len() > max_bytes {
-        return Err(KeybindingLoadError::FileTooLarge);
-    }
-    String::from_utf8(buf).map_err(|err| {
-        KeybindingLoadError::Io(format!("keybindings file is not valid UTF-8: {err}"))
-    })
 }

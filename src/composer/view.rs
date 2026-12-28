@@ -1,7 +1,7 @@
 //! Drawing of the composer: wrapped draft, visible window and caret.
 
 use ratatui::{
-    style::Style,
+    style::{Modifier, Style},
     text::{Line, Span},
 };
 use unicode_segmentation::UnicodeSegmentation;
@@ -61,14 +61,16 @@ pub fn render_composer_in_height(
         StatusBarPreset::Default,
         &StatusSegmentRegistry::default(),
         &StatusSegmentMetadata::default(),
+        None,
     )
 }
 
 /// Render the active composer shape constrained to `max_height` while applying a customizable
-/// [`StatusBarPreset`], [`StatusSegmentRegistry`], and live [`StatusSegmentMetadata`].
+/// [`StatusBarPreset`], [`StatusSegmentRegistry`], live [`StatusSegmentMetadata`], and optional
+/// Vim Visual-mode byte selection highlight `(start, end)`.
 #[expect(
     clippy::too_many_arguments,
-    reason = "composer rendering requires theme, shape, editor, status inputs, dimensions, and preset metadata"
+    reason = "composer rendering requires theme, shape, editor, status inputs, dimensions, preset metadata, and visual selection"
 )]
 pub(crate) fn render_composer_in_height_with_status(
     theme: &OmsTheme,
@@ -80,6 +82,7 @@ pub(crate) fn render_composer_in_height_with_status(
     preset: StatusBarPreset,
     registry: &StatusSegmentRegistry,
     meta: &StatusSegmentMetadata,
+    visual_selection: Option<(usize, usize)>,
 ) -> RenderedComposer {
     if width < 6 || max_height == Some(0) {
         return RenderedComposer {
@@ -100,6 +103,10 @@ pub(crate) fn render_composer_in_height_with_status(
     let text_style = Style::default().fg(theme.text.to_ratatui()).bg(term_bg);
     let filled_bg = theme.selected_bg.to_ratatui();
     let surface_style = Style::default().fg(theme.text.to_ratatui()).bg(filled_bg);
+    let visual_style = Style::default()
+        .fg(theme.text.to_ratatui())
+        .bg(filled_bg)
+        .add_modifier(Modifier::REVERSED);
 
     // Determine content width inside each shape's horizontal chrome (`shapes.ts`).
     let (content_width, text_col_offset): (usize, usize) = match shape {
@@ -311,7 +318,8 @@ pub(crate) fn render_composer_in_height_with_status(
         }
     };
 
-    let (text, cursor_byte) = draft_around_caret(editor, body_budget);
+    let (text, cursor_byte, window_selection) =
+        draft_around_caret(editor, body_budget, visual_selection);
     let (wrapped_rows, caret_row, caret_col) =
         wrap_editor_lines_with_cursor(&text, cursor_byte, content_width);
     let total_wrapped = wrapped_rows.len();
@@ -333,31 +341,38 @@ pub(crate) fn render_composer_in_height_with_status(
         Vec::with_capacity(kept_top.len() + visible_count + kept_bottom.len());
     lines.extend(kept_top);
 
-    // 4. Render visible content rows
-    for (rel_idx, (row_str, row_w)) in visible_slice.iter().enumerate() {
+    // 4. Render visible content rows (with Vim Visual selection highlight when active)
+    for (rel_idx, row) in visible_slice.iter().enumerate() {
         let is_last_visible = rel_idx + 1 == visible_count;
-        let pad = " ".repeat(content_width.saturating_sub(*row_w));
+        let pad = " ".repeat(content_width.saturating_sub(row.width));
+        let is_surface = matches!(shape, ComposerShapeId::Field | ComposerShapeId::Rail);
+        let row_base_style = if is_surface {
+            surface_style
+        } else {
+            text_style
+        };
+        let content_spans =
+            build_row_content_spans(row, pad, window_selection, row_base_style, visual_style);
 
         match shape {
             ComposerShapeId::Box => {
-                if is_last_visible {
+                let (left, right) = if is_last_visible {
                     // `shapes.ts` lines 234-239: merged bottom border `╰─ <text><pad> ─╯`
-                    let left = format!("{}{} ", box_g.bottom_left, box_g.horizontal);
-                    let right = format!(" {}{}", box_g.horizontal, box_g.bottom_right);
-                    lines.push(Line::from(vec![
-                        Span::styled(left, border_style),
-                        Span::styled(format!("{row_str}{pad}"), text_style),
-                        Span::styled(right, border_style),
-                    ]));
+                    (
+                        format!("{}{} ", box_g.bottom_left, box_g.horizontal),
+                        format!(" {}{}", box_g.horizontal, box_g.bottom_right),
+                    )
                 } else {
-                    let left = format!("{}  ", box_g.vertical);
-                    let right = format!("  {}", box_g.vertical);
-                    lines.push(Line::from(vec![
-                        Span::styled(left, border_style),
-                        Span::styled(format!("{row_str}{pad}"), text_style),
-                        Span::styled(right, border_style),
-                    ]));
-                }
+                    (
+                        format!("{}  ", box_g.vertical),
+                        format!("  {}", box_g.vertical),
+                    )
+                };
+                let mut spans = Vec::with_capacity(content_spans.len() + 2);
+                spans.push(Span::styled(left, border_style));
+                spans.extend(content_spans);
+                spans.push(Span::styled(right, border_style));
+                lines.push(Line::from(spans));
             }
             ComposerShapeId::Band => {
                 let gutter = if rel_idx == 0 {
@@ -365,10 +380,10 @@ pub(crate) fn render_composer_in_height_with_status(
                 } else {
                     "   ".to_owned()
                 };
-                lines.push(Line::from(vec![
-                    Span::styled(gutter, border_style),
-                    Span::styled(format!("{row_str}{pad}"), text_style),
-                ]));
+                let mut spans = Vec::with_capacity(content_spans.len() + 1);
+                spans.push(Span::styled(gutter, border_style));
+                spans.extend(content_spans);
+                lines.push(Line::from(spans));
             }
             ComposerShapeId::Claude | ComposerShapeId::Borderless | ComposerShapeId::Rule => {
                 let gutter = if rel_idx == 0 {
@@ -376,34 +391,39 @@ pub(crate) fn render_composer_in_height_with_status(
                 } else {
                     "  ".to_owned()
                 };
-                lines.push(Line::from(vec![
-                    Span::styled(gutter, border_style),
-                    Span::styled(format!("{row_str}{pad}"), text_style),
-                ]));
+                let mut spans = Vec::with_capacity(content_spans.len() + 1);
+                spans.push(Span::styled(gutter, border_style));
+                spans.extend(content_spans);
+                lines.push(Line::from(spans));
             }
             ComposerShapeId::Pi => {
-                lines.push(Line::from(vec![Span::styled(
-                    format!(" {row_str}{pad} "),
-                    text_style,
-                )]));
+                let mut spans = Vec::with_capacity(content_spans.len() + 2);
+                spans.push(Span::styled(" ".to_owned(), text_style));
+                spans.extend(content_spans);
+                spans.push(Span::styled(" ".to_owned(), text_style));
+                lines.push(Line::from(spans));
             }
             ComposerShapeId::Field => {
                 // `shapes.ts` line 339: `▐` + filled interior + `▌`
-                lines.push(Line::from(vec![
-                    Span::styled("▐".to_owned(), accent_style),
-                    Span::styled(format!(" {row_str}{pad} "), surface_style),
-                    Span::styled("▌".to_owned(), accent_style),
-                ]));
+                let mut spans = Vec::with_capacity(content_spans.len() + 4);
+                spans.push(Span::styled("▐".to_owned(), accent_style));
+                spans.push(Span::styled(" ".to_owned(), surface_style));
+                spans.extend(content_spans);
+                spans.push(Span::styled(" ".to_owned(), surface_style));
+                spans.push(Span::styled("▌".to_owned(), accent_style));
+                lines.push(Line::from(spans));
             }
             ComposerShapeId::Rail => {
                 // `shapes.ts` line 359: `▎` + filled interior
-                lines.push(Line::from(vec![
-                    Span::styled(
-                        "▎".to_owned(),
-                        Style::default().fg(theme.accent.to_ratatui()).bg(filled_bg),
-                    ),
-                    Span::styled(format!(" {row_str}{pad}  "), surface_style),
-                ]));
+                let mut spans = Vec::with_capacity(content_spans.len() + 3);
+                spans.push(Span::styled(
+                    "▎".to_owned(),
+                    Style::default().fg(theme.accent.to_ratatui()).bg(filled_bg),
+                ));
+                spans.push(Span::styled(" ".to_owned(), surface_style));
+                spans.extend(content_spans);
+                spans.push(Span::styled("  ".to_owned(), surface_style));
+                lines.push(Line::from(spans));
             }
         }
     }
@@ -455,39 +475,144 @@ fn render_top_rule_with_chip(
     Line::from(spans)
 }
 
-/// The lines of the draft that can be among the `rows` rows around the caret, and the position of
-/// the caret in them. A line takes at least one row, so `rows` lines in each direction are enough.
+/// One soft-wrapped composer row paired with its byte range inside the sanitized draft window.
+struct WrappedRow {
+    text: String,
+    width: usize,
+    byte_start: usize,
+    byte_end: usize,
+}
+
+fn build_row_content_spans(
+    row: &WrappedRow,
+    pad: String,
+    selection: Option<(usize, usize)>,
+    base_style: Style,
+    visual_style: Style,
+) -> Vec<Span<'static>> {
+    let Some((sel_start, sel_end)) = selection else {
+        return vec![Span::styled(format!("{}{pad}", row.text), base_style)];
+    };
+    if sel_start >= sel_end {
+        return vec![Span::styled(format!("{}{pad}", row.text), base_style)];
+    }
+
+    // Highlight one padding cell on an empty line included in a VisualLine selection.
+    if row.text.is_empty() {
+        if sel_start <= row.byte_start && sel_end > row.byte_start && !pad.is_empty() {
+            let rest = pad.get(1..).unwrap_or("");
+            let mut spans = vec![Span::styled(" ".to_owned(), visual_style)];
+            if !rest.is_empty() {
+                spans.push(Span::styled(rest.to_owned(), base_style));
+            }
+            return spans;
+        }
+        return vec![Span::styled(pad, base_style)];
+    }
+
+    if sel_end <= row.byte_start || sel_start >= row.byte_end {
+        return vec![Span::styled(format!("{}{pad}", row.text), base_style)];
+    }
+
+    let raw_lo = sel_start.saturating_sub(row.byte_start).min(row.text.len());
+    let raw_hi = sel_end.saturating_sub(row.byte_start).min(row.text.len());
+    let lo = row.text.floor_char_boundary(raw_lo);
+    let hi = row.text.ceil_char_boundary(raw_hi).min(row.text.len());
+    if lo >= hi {
+        return vec![Span::styled(format!("{}{pad}", row.text), base_style)];
+    }
+
+    let mut spans = Vec::with_capacity(4);
+    if lo > 0 {
+        if let Some(prefix) = row.text.get(..lo) {
+            spans.push(Span::styled(prefix.to_owned(), base_style));
+        }
+    }
+    if let Some(selected) = row.text.get(lo..hi) {
+        spans.push(Span::styled(selected.to_owned(), visual_style));
+    }
+    if hi < row.text.len() {
+        if let Some(suffix) = row.text.get(hi..) {
+            spans.push(Span::styled(format!("{suffix}{pad}"), base_style));
+            return spans;
+        }
+    }
+    if !pad.is_empty() {
+        spans.push(Span::styled(pad, base_style));
+    }
+    spans
+}
+
+/// The lines of the draft that can be among the `rows` rows around the caret, plus the caret byte
+/// offset and optional Vim Visual selection range translated into that sanitized window.
 ///
 /// The rest of a large paste would otherwise be wrapped again for every frame.
-fn draft_around_caret(editor: &ComposerEditor, rows: usize) -> (String, usize) {
-    let (before, after) = editor
-        .text()
+fn draft_around_caret(
+    editor: &ComposerEditor,
+    rows: usize,
+    visual_selection: Option<(usize, usize)>,
+) -> (String, usize, Option<(usize, usize)>) {
+    let full = editor.text();
+    let (before, after) = full
         .split_at_checked(editor.cursor_byte())
-        .unwrap_or((editor.text(), ""));
-    let start = before
+        .unwrap_or((full, ""));
+    let window_start = before
         .rmatch_indices('\n')
         .nth(rows)
         .map_or(0, |(newline, _)| newline + 1);
-    let end = after
+    let after_end = after
         .match_indices('\n')
         .nth(rows)
         .map_or(after.len(), |(newline, _)| newline);
-    let before = before.get(start..).unwrap_or(before);
-    let after = after.get(..end).unwrap_or(after);
-    let text = sanitize_terminal_text(&format!("{before}{after}"));
-    let cursor_byte = sanitize_terminal_text(before).len().min(text.len());
-    (text, cursor_byte)
+    let window_end = before.len().saturating_add(after_end).min(full.len());
+    let before_win = before.get(window_start..).unwrap_or(before);
+    let after_win = after.get(..after_end).unwrap_or(after);
+    let raw_window = format!("{before_win}{after_win}");
+    let text = sanitize_terminal_text(&raw_window);
+    let cursor_byte = sanitize_terminal_text(before_win).len().min(text.len());
+
+    let mapped_sel = visual_selection.and_then(|(sel_start, sel_end)| {
+        if sel_start >= sel_end || sel_end <= window_start || sel_start >= window_end {
+            return None;
+        }
+        let rel_start = sel_start
+            .max(window_start)
+            .saturating_sub(window_start)
+            .min(raw_window.len());
+        let rel_end = sel_end
+            .min(window_end)
+            .saturating_sub(window_start)
+            .min(raw_window.len());
+        let clean_start = sanitize_terminal_text(
+            raw_window
+                .get(..raw_window.floor_char_boundary(rel_start))
+                .unwrap_or(""),
+        )
+        .len()
+        .min(text.len());
+        let clean_end = sanitize_terminal_text(
+            raw_window
+                .get(..raw_window.floor_char_boundary(rel_end))
+                .unwrap_or(""),
+        )
+        .len()
+        .min(text.len());
+        (clean_start < clean_end).then_some((clean_start, clean_end))
+    });
+
+    (text, cursor_byte, mapped_sel)
 }
 
 fn wrap_editor_lines_with_cursor(
     text: &str,
     cursor_byte: usize,
     max_width: usize,
-) -> (Vec<(String, usize)>, usize, usize) {
+) -> (Vec<WrappedRow>, usize, usize) {
     let width = max_width.max(1);
-    let mut rows: Vec<(String, usize)> = Vec::new();
+    let mut rows: Vec<WrappedRow> = Vec::new();
     let mut current = String::new();
     let mut current_w = 0usize;
+    let mut row_byte_start = 0usize;
 
     let mut caret_row = 0usize;
     let mut caret_col = 0usize;
@@ -497,23 +622,41 @@ fn wrap_editor_lines_with_cursor(
         if is_newline_grapheme(grapheme) {
             if !caret_recorded && byte_idx >= cursor_byte {
                 if current_w >= width && !current.is_empty() {
-                    rows.push((std::mem::take(&mut current), current_w));
+                    rows.push(WrappedRow {
+                        text: std::mem::take(&mut current),
+                        width: current_w,
+                        byte_start: row_byte_start,
+                        byte_end: byte_idx,
+                    });
                     current_w = 0;
+                    row_byte_start = byte_idx;
                 }
                 caret_row = rows.len();
                 caret_col = current_w;
                 caret_recorded = true;
             }
-            rows.push((std::mem::take(&mut current), current_w));
+            rows.push(WrappedRow {
+                text: std::mem::take(&mut current),
+                width: current_w,
+                byte_start: row_byte_start,
+                byte_end: byte_idx,
+            });
             current_w = 0;
+            row_byte_start = byte_idx.saturating_add(grapheme.len());
             continue;
         }
 
         let g_w = UnicodeWidthStr::width(grapheme);
         // Perform soft-wrap check BEFORE recording the caret for this grapheme!
         if current_w + g_w > width && !current.is_empty() {
-            rows.push((std::mem::take(&mut current), current_w));
+            rows.push(WrappedRow {
+                text: std::mem::take(&mut current),
+                width: current_w,
+                byte_start: row_byte_start,
+                byte_end: byte_idx,
+            });
             current_w = 0;
+            row_byte_start = byte_idx;
         }
 
         if !caret_recorded && byte_idx >= cursor_byte {
@@ -530,13 +673,24 @@ fn wrap_editor_lines_with_cursor(
         // When caret sits right after an exactly full visual row, open a real subsequent
         // visual row `(row + 1, 0)` instead of clamping onto the preceding character/border.
         if current_w >= width && !current.is_empty() {
-            rows.push((std::mem::take(&mut current), current_w));
+            rows.push(WrappedRow {
+                text: std::mem::take(&mut current),
+                width: current_w,
+                byte_start: row_byte_start,
+                byte_end: text.len(),
+            });
             current_w = 0;
+            row_byte_start = text.len();
         }
         caret_row = rows.len();
         caret_col = current_w;
     }
-    rows.push((current, current_w));
+    rows.push(WrappedRow {
+        text: current,
+        width: current_w,
+        byte_start: row_byte_start,
+        byte_end: text.len(),
+    });
 
     (rows, caret_row, caret_col)
 }

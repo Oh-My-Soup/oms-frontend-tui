@@ -12,9 +12,10 @@ use oms_contracts::{
 use oms_frontend_tui::{
     ApprovalChoice, ApprovalIndicator, ComposerShapeId, InteractiveRuntimeUpdate,
     InteractiveTuiSession, KeyDispatchOutcome, NoticeLevel, Overlay, SessionEntry, SettingChange,
-    SettingKey, SettingRow, SettingsSnapshot, TerminalInputEvent, TranscriptEntry,
-    TrustedTuiApprovalChannel, TuiAppState, UiChromeConfig, WorkerRequest, buffer_to_string,
-    dispatch_terminal_key, render_oh_my_soup_to_test_buffer,
+    SettingKey, SettingRow, SettingsSnapshot, SlashCommandEffect, TerminalInputEvent,
+    ThinkingEffort, TranscriptEntry, TrustedTuiApprovalChannel, TuiAction, TuiAppState,
+    UiChromeConfig, WorkerRequest, buffer_to_string, dispatch_terminal_key,
+    render_oh_my_soup_to_test_buffer,
 };
 use tokio::sync::mpsc;
 
@@ -1137,11 +1138,117 @@ async fn a_value_that_can_be_left_out_is_never_chosen_for_the_user() {
         harness.press(all_keys()).await;
         let requests = if expected.starts_with("/settings") {
             Vec::new()
+        } else if expected == "/model" {
+            assert!(
+                matches!(
+                    harness.session.state.overlay(),
+                    Some(Overlay::ModelPicker(picker)) if picker.is_persistent()
+                ),
+                "{text} {keys:?}"
+            );
+            vec![WorkerRequest::Action(TuiAction::OpenModelPicker {
+                persistent: true,
+            })]
         } else {
             vec![WorkerRequest::Command(expected.to_owned())]
         };
         assert_eq!(harness.requests(), requests, "{text} {keys:?}");
     }
+}
+
+#[tokio::test]
+async fn bare_model_and_models_commands_open_picker_while_arguments_delegate_to_runtime() {
+    for bare in ["/model", "/models", "/models   "] {
+        let mut harness = Harness::new(8);
+        harness.run(bare).await;
+        assert!(
+            matches!(
+                harness.session.state.overlay(),
+                Some(Overlay::ModelPicker(picker)) if picker.is_persistent()
+            ),
+            "connected runtime `{bare}` should open persistent ModelPicker"
+        );
+        assert_eq!(
+            harness.requests(),
+            vec![WorkerRequest::Action(TuiAction::OpenModelPicker {
+                persistent: true,
+            })],
+            "connected runtime `{bare}` should request OpenModelPicker"
+        );
+    }
+
+    for with_arg in ["/model gpt-5", "/models rainserver/qwen4-fp8-base-vllm"] {
+        let mut harness = Harness::new(8);
+        harness.run(with_arg).await;
+        assert!(
+            harness.session.state.overlay().is_none(),
+            "connected runtime `{with_arg}` must not open ModelPicker"
+        );
+        assert_eq!(
+            harness.requests(),
+            vec![WorkerRequest::Command(with_arg.to_owned())],
+            "connected runtime `{with_arg}` must dispatch RuntimeCommand"
+        );
+    }
+
+    // Offline / no-worker fallback: bare `/model` and `/models` open the picker instead of cycling
+    // thinking effort.
+    for bare in ["/model", "/models"] {
+        let mut state = TuiAppState::oh_my_soup();
+        state.chrome.thinking_effort = ThinkingEffort::Medium;
+        assert_eq!(
+            state.execute_slash_command(bare),
+            SlashCommandEffect::Handled,
+            "offline `{bare}`"
+        );
+        assert!(
+            matches!(
+                state.overlay(),
+                Some(Overlay::ModelPicker(picker)) if picker.is_persistent()
+            ),
+            "offline `{bare}` should open persistent ModelPicker"
+        );
+        assert_eq!(
+            state.chrome.thinking_effort,
+            ThinkingEffort::Medium,
+            "offline `{bare}` must not cycle thinking_effort"
+        );
+    }
+
+    // Offline with standalone terminal key dispatch.
+    for bare in ["/model", "/models"] {
+        let mut state = TuiAppState::oh_my_soup();
+        state.chrome.thinking_effort = ThinkingEffort::Medium;
+        state.composer.set_text(bare);
+        state.composer.dismiss_popup();
+        assert_eq!(
+            dispatch_terminal_key(&mut state, press(KeyCode::Enter)),
+            KeyDispatchOutcome::None
+        );
+        assert!(
+            matches!(
+                state.overlay(),
+                Some(Overlay::ModelPicker(picker)) if picker.is_persistent()
+            ),
+            "standalone `{bare}` should open persistent ModelPicker"
+        );
+        assert_eq!(state.chrome.thinking_effort, ThinkingEffort::Medium);
+    }
+
+    // Offline `/model <arg>` still handles effort and model labels without opening the overlay.
+    let mut offline_arg = TuiAppState::oh_my_soup();
+    assert_eq!(
+        offline_arg.execute_slash_command("/models low"),
+        SlashCommandEffect::Handled
+    );
+    assert!(offline_arg.overlay().is_none());
+    assert_eq!(offline_arg.chrome.thinking_effort, ThinkingEffort::Low);
+    assert_eq!(
+        offline_arg.execute_slash_command("/model custom-model"),
+        SlashCommandEffect::Handled
+    );
+    assert!(offline_arg.overlay().is_none());
+    assert_eq!(offline_arg.chrome.model_label, "custom-model");
 }
 
 #[tokio::test]

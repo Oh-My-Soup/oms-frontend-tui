@@ -407,7 +407,9 @@ impl SettingKey {
             }
             Self::SymbolPreset => "Glyph set for borders, spinners, and icons",
             Self::StatusPreset => "Which telemetry segments appear in the status bar",
-            Self::ViewportMode => "Fullscreen alternate screen or inline scrollback rendering",
+            Self::ViewportMode => {
+                "Fullscreen alternate screen or inline scrollback (takes effect on next start or after Ctrl+G editor)"
+            }
             Self::VimMode => "Enable Vim Normal/Insert/Visual/Command-line composer editing",
             Self::ReadGroupCollapse => "Collapse 2+ consecutive read_file calls into one card",
             Self::DefaultProvider => "Switch with /provider, or set `default_provider` in the file",

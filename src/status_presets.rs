@@ -12,7 +12,7 @@ use unicode_width::UnicodeWidthStr;
 use crate::{
     status_bar::{
         RenderedStatus, StatusAttachment, StatusBarInput, format_context_window,
-        format_workspace_cwd, render_context_gauge_spans, render_status_bar,
+        format_workspace_cwd, render_context_gauge_spans, render_top_rule_chip,
     },
     text_layout::{clip_to_cols, display_width},
     theme::OmsTheme,
@@ -543,9 +543,10 @@ impl StatusSegmentRegistry {
 
 /// Render the status bar honoring `preset`, `registry`, and optional `meta`.
 ///
-/// For `StatusBarPreset::Default` when no Vim badge is active and no segments are disabled,
-/// delegates directly to the base [`render_status_bar`] implementation so pixel-level
-/// layout parity is preserved.
+/// All presets (including [`StatusBarPreset::Default`]) flow through this single unified renderer
+/// with explicit segment survival priority so safety badges (`Approval`), `Brand`, `VimMode`, and
+/// `ModelEffort` always outlast lower-priority segments such as workspace folder (`Cwd`) and
+/// `GitBranch` on narrow terminals (e.g. 60 columns).
 pub fn render_status_bar_with_preset(
     theme: &OmsTheme,
     input: &StatusBarInput<'_>,
@@ -555,12 +556,6 @@ pub fn render_status_bar_with_preset(
     registry: &StatusSegmentRegistry,
     meta: &StatusSegmentMetadata,
 ) -> RenderedStatus {
-    if preset == StatusBarPreset::Default
-        && meta.vim_badge.is_none()
-        && registry.disabled_segments.is_empty()
-    {
-        return render_status_bar(theme, input, attachment, max_width);
-    }
     if max_width == 0 {
         return RenderedStatus {
             spans: Vec::new(),
@@ -568,7 +563,7 @@ pub fn render_status_bar_with_preset(
         };
     }
     if attachment == StatusAttachment::TopRuleChip {
-        return render_status_bar(theme, input, attachment, max_width);
+        return render_top_rule_chip(theme, input, max_width);
     }
 
     let sym = theme.symbols();
@@ -635,9 +630,9 @@ pub fn render_status_bar_with_preset(
         }
     }
 
+    let mut handled_approval_only = false;
     if let Some(appr_idx) = approval_pos {
-        let appr_piece = pieces.get(appr_idx);
-        if let Some((_, appr_spans, req_w)) = appr_piece {
+        if let Some((_, appr_spans, req_w)) = pieces.get(appr_idx) {
             if *req_w + 2 > left_budget {
                 // Only room for the Approval badge itself (clipped only if max_width < badge width).
                 let avail = max_width.saturating_sub(used);
@@ -649,36 +644,70 @@ pub fn render_status_bar_with_preset(
                     spans.push(Span::styled(clipped, badge_style));
                     used += clipped_w;
                 }
-            } else {
-                // Reserve Approval first, then greedily include other segments in preset order
-                // only when they fit alongside the guaranteed unclipped Approval badge.
-                let mut chosen = vec![appr_idx];
-                for idx in 0..pieces.len() {
-                    if idx == appr_idx {
-                        continue;
-                    }
-                    let mut trial = chosen.clone();
-                    let insert_at = trial.partition_point(|&existing| existing < idx);
-                    trial.insert(insert_at, idx);
-                    if left_group_width(&pieces, &trial, sep_w) <= left_budget {
-                        chosen = trial;
-                    }
-                }
-                let (left_spans, left_w) =
-                    assemble_left_group(&pieces, &chosen, pad_style, &sep_str, sep_w, sep_style);
-                spans.extend(left_spans);
-                used += left_w;
+                handled_approval_only = true;
             }
         }
-    } else if left_budget >= 4 && !pieces.is_empty() {
+    }
+
+    if !handled_approval_only && left_budget >= 4 && !pieces.is_empty() {
         let mut chosen = Vec::new();
-        for idx in 0..pieces.len() {
+        if let Some(appr_idx) = approval_pos {
+            chosen.push(appr_idx);
+        }
+
+        // Order candidate segments by survival priority (Approval > Brand > VimMode > ModelEffort >
+        // ContextPercent > Cwd > GitBranch > telemetry) while preserving preset display order in
+        // `chosen`.
+        let mut candidates: Vec<usize> = (0..pieces.len())
+            .filter(|&idx| Some(idx) != approval_pos)
+            .collect();
+        candidates.sort_by_key(|&idx| {
+            let prio = pieces
+                .get(idx)
+                .map_or(u8::MAX, |(seg_id, _, _)| segment_survival_priority(*seg_id));
+            (prio, idx)
+        });
+
+        let mut model_omitted = false;
+        for idx in candidates {
+            let Some((seg_id, _, _)) = pieces.get(idx) else {
+                continue;
+            };
+            let seg_id = *seg_id;
+            if model_omitted && matches!(seg_id, StatusSegmentId::Cwd | StatusSegmentId::GitBranch)
+            {
+                continue;
+            }
             let mut trial = chosen.clone();
-            trial.push(idx);
+            let insert_at = trial.partition_point(|&existing| existing < idx);
+            trial.insert(insert_at, idx);
             if left_group_width(&pieces, &trial, sep_w) <= left_budget {
                 chosen = trial;
+                continue;
+            }
+            if seg_id == StatusSegmentId::ModelEffort {
+                let current_w = left_group_width(&pieces, &chosen, sep_w);
+                let overhead = if chosen.is_empty() { 2 } else { sep_w };
+                let avail = left_budget.saturating_sub(current_w.saturating_add(overhead));
+                if avail >= 6 {
+                    if let Some((_, seg_spans, piece_w)) = pieces.get_mut(idx) {
+                        let full: String = seg_spans.iter().map(|sp| sp.content.as_ref()).collect();
+                        let truncated = clip_to_cols(&full, avail);
+                        let trunc_w = display_width(&truncated);
+                        if trunc_w > 0 {
+                            let model_style = seg_spans.first().map_or(pad_style, |sp| sp.style);
+                            *seg_spans = vec![Span::styled(truncated, model_style)];
+                            *piece_w = trunc_w;
+                            let insert_at = chosen.partition_point(|&existing| existing < idx);
+                            chosen.insert(insert_at, idx);
+                            continue;
+                        }
+                    }
+                }
+                model_omitted = true;
             }
         }
+
         if !chosen.is_empty() {
             let (left_spans, left_w) =
                 assemble_left_group(&pieces, &chosen, pad_style, &sep_str, sep_w, sep_style);
@@ -708,6 +737,25 @@ pub fn render_status_bar_with_preset(
     }
 
     RenderedStatus { spans, width: used }
+}
+
+/// Lower number = higher priority when status bar width is tight (`ModelEffort` outlasts `Cwd`).
+const fn segment_survival_priority(segment: StatusSegmentId) -> u8 {
+    match segment {
+        StatusSegmentId::Approval => 0,
+        StatusSegmentId::Brand => 1,
+        StatusSegmentId::VimMode => 2,
+        StatusSegmentId::ModelEffort => 3,
+        StatusSegmentId::ContextPercent => 4,
+        StatusSegmentId::Cwd => 5,
+        StatusSegmentId::GitBranch => 6,
+        StatusSegmentId::TokensCost => 7,
+        StatusSegmentId::ServiceTier => 8,
+        StatusSegmentId::DaemonMesh => 9,
+        StatusSegmentId::Subagents => 10,
+        StatusSegmentId::Jobs => 11,
+        StatusSegmentId::Throughput => 12,
+    }
 }
 
 fn ensure_approval_segment(segments: &mut Vec<StatusSegmentId>) {

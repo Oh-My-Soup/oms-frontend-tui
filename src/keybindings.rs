@@ -8,5 +8,8 @@ mod registry;
 pub use self::{
     chord::{KeyChord, KeyChordParseError},
     parser::{KeybindingLoadError, MAX_KEYBINDING_ENTRIES, MAX_KEYBINDINGS_FILE_BYTES},
-    registry::{HotkeyDisplayRow, KeyActionId, KeybindingConflict, KeybindingMap, KeybindingScope},
+    registry::{
+        HotkeyDisplayRow, KeyActionId, KeybindingConflict, KeybindingLoadReport, KeybindingMap,
+        KeybindingScope,
+    },
 };

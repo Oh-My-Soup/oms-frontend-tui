@@ -66,6 +66,7 @@ pub const BUILTIN_SLASH_COMMANDS: &[SlashCommandSpec] = &[
         ["🎛", "[M]"],
         "Switch model or reasoning effort",
     )
+    .with_aliases(&["/models"])
     .takes(Optional),
     SlashCommandSpec::local(
         "/shape",
